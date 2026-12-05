@@ -189,19 +189,31 @@ export async function priceConsignment(
 
   /* --- distance ------------------------------------------------------- */
   let distanceKm: number | null = null;
-  if (
+  if (job.billableDistanceM != null) {
+    // Measured when the order was logged (or its pins last moved): no paid lookup.
+    distanceKm = round2(job.billableDistanceM / 1000);
+  } else if (
     job.senderLat != null &&
     job.senderLng != null &&
     job.receiverLat != null &&
     job.receiverLng != null
   ) {
     try {
+      const pins = {
+        senderLat: job.senderLat,
+        senderLng: job.senderLng,
+        receiverLat: job.receiverLat,
+        receiverLng: job.receiverLng,
+      };
       const m = await billableDistanceM(
-        { lat: job.senderLat, lng: job.senderLng },
-        { lat: job.receiverLat, lng: job.receiverLng },
+        { lat: pins.senderLat, lng: pins.senderLng },
+        { lat: pins.receiverLat, lng: pins.receiverLng },
       );
-      if (m != null) distanceKm = round2(m / 1000);
-      else warnings.push('No road route was found, so distance was not charged.');
+      if (m != null) {
+        distanceKm = round2(m / 1000);
+        // Not stored when the order was logged (engine down then): keep it now, once.
+        await repo.storeBillableDistance(job.id, pins, Math.round(m)).catch(() => undefined);
+      } else warnings.push('No road route was found, so distance was not charged.');
     } catch {
       // Degrade rather than fail, the way every other routing caller does.
       warnings.push('The routing engine was unreachable, so distance was not charged.');
@@ -440,12 +452,57 @@ function ratingNotes(
   );
 }
 
-/** Price a batch, one after another so the routing cache earns its keep. */
+/**
+ * A few at a time: one after another made a 30-job batch wait on 30 paid
+ * round trips in a row, and unbounded would hammer the routing budget. The
+ * routing client still shares identical in-flight lookups and caches answers.
+ */
+const PRICE_CONCURRENCY = 4;
+
+/**
+ * Price a batch, in input order. One job that throws (a database blip, a
+ * quote that errors instead of answering) comes back as not priceable with a
+ * reason; it no longer takes the whole batch down with a 500.
+ */
 export async function priceMany(
   jobs: repo.InvoiceableRow[],
   ctx: { taxPct: number },
 ): Promise<PricedJob[]> {
-  const out: PricedJob[] = [];
-  for (const job of jobs) out.push(await priceConsignment(job, ctx));
+  const out: PricedJob[] = new Array<PricedJob>(jobs.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const i = next++;
+      const job = jobs[i]!;
+      try {
+        out[i] = await priceConsignment(job, ctx);
+      } catch (err) {
+        console.error('[pricing] could not price', job.orderNo, err);
+        out[i] = unpriceable(job, 'Could not be priced just now (a lookup failed). Try again.');
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PRICE_CONCURRENCY, jobs.length) }, worker));
   return out;
+}
+
+function unpriceable(job: repo.InvoiceableRow, problem: string): PricedJob {
+  return {
+    consignmentId: job.id,
+    orderNo: job.orderNo,
+    ok: false,
+    problem,
+    rateCardId: null,
+    levyPct: 0,
+    distanceKm: null,
+    waitMinutes: null,
+    baseAmount: 0,
+    serviceAmount: 0,
+    levyAmount: 0,
+    taxAmount: 0,
+    grandTotal: 0,
+    ratingNotes: '',
+    lines: [],
+    warnings: [],
+  };
 }

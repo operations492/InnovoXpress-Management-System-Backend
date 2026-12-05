@@ -27,6 +27,14 @@ export const get = asyncHandler(async (req, res) => {
   res.status(200).json(await service.getInvoice(req.params.id as string));
 });
 
+export const candidates = asyncHandler(async (req, res) => {
+  res.status(200).json(await service.listInvoiceCandidates(req.body));
+});
+
+export const priceJobs = asyncHandler(async (req, res) => {
+  res.status(200).json(await service.priceJobs(req.body));
+});
+
 export const preview = asyncHandler(async (req, res) => {
   res.status(200).json(await service.previewInvoice(req.body));
 });

@@ -183,7 +183,8 @@ routes → controller → service → repository → Prisma
 - **`locations`** has no routes file; its handlers are mounted by `drivers.routes.ts`.
 
 Cross-module imports that exist and are tolerated: `locations.service → drivers.repository`,
-`routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`),
+`routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
+order's billable distance is measured once, when it is logged),
 `documents.service → pod.storage` (the POD report embeds proof files; a second Supabase download
 helper aimed at the same bucket would be worse), `consignments.repository` has its own
 `findDriverById`. Do not add more.
@@ -207,6 +208,11 @@ logged.
   call `getHours()`/`getDate()`/`setHours()` on a moment, because the server's own zone is UTC on
   Render. `/api/auth/me` returns `timeZone` and both apps show and accept times in it. Calendar-day
   values (card dates, invoice/due dates) are midnight UTC and are read with `dayOf`, never zoned.
+- **Billable distance is stored on the order.** `consignments.billableDistanceM` (metres, Google
+  Routes, avoid tolls, pickup pin → delivery pin) is measured once, without blocking, right after an
+  order is logged, and nulled + re-measured only when a pin moves. Invoice pricing reads it; only an
+  order with none (engine down at logging time) is looked up live, and then stored. Column added by
+  `prisma/sql/billableDistance.sql`.
 - **Order numbers** are `{CLIENTCODE}-{YYYYMMDD}-{0001}`, allocated by one atomic upsert on
   `order_counters` **before and outside** the insert transaction. Holding that lock for a whole
   transaction made concurrent creates queue and time out. A failed insert burns a number; gaps are fine.

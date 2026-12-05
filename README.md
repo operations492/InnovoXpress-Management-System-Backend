@@ -903,6 +903,29 @@ network call, and a pre-flight read rejects a wrong status before the upload sta
 
 ---
 
+### Invoicing — list first, price only what is ticked
+
+Pricing a job costs a paid Google Routes lookup, so the console never prices a whole window:
+
+- `POST /api/invoices/candidates` `{ clientId, from, to }` — the delivered, uninvoiced jobs, **listed
+  and not priced** (one query, instant). Capped at 500 with `truncated` set when more matched; a
+  reversed range is a 400.
+- `POST /api/invoices/price-jobs` `{ clientId, consignmentIds (≤50), invoiceId? }` — prices just those
+  jobs, at the invoice's stored tax rate when `invoiceId` is given. Ids no longer invoiceable come
+  back in `unavailable`. Nothing is stored. (`/preview` still exists and still prices everything.)
+- **Create and add are all-or-nothing.** Any ticked job that is no longer invoiceable is a 409 naming
+  it; any that will not price is a 400 naming it. Nothing is dropped silently.
+- **One transaction each.** `createInvoiceWithLines` writes header, lines and totals together (a clash
+  no longer leaves an empty invoice). `addLinesLocked` locks the invoice row and re-checks it is still
+  OPEN after pricing. `refreshTotals` locks the row too, so concurrent edits cannot write stale sums.
+- **A job claimed by two operators at once** is a 409 that says so, not "Duplicate value".
+- **The distance is stored on the order** (`consignments.billableDistanceM`): measured once when the
+  order is logged and again only when a pin moves, so pricing a job normally costs no Google call at
+  all. An order without one (engine down at logging) is looked up at pricing and stored then.
+- `priceMany` prices four at a time, and one job that throws comes back unpriceable instead of
+  failing the batch. Pricing warnings (e.g. "routing engine unreachable, distance not charged") are
+  kept in the line's `ratingNotes`.
+
 ### Time zone — one variable, read everywhere
 
 The database stores **moments** (UTC). Every rule that cares about a *time of day* or a *calendar

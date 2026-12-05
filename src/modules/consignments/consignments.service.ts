@@ -15,6 +15,7 @@ import type {
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
 import { sendPush } from '../../utils/push.js';
 import * as repo from './consignments.repository.js';
+import { refreshBillableDistance } from './consignments.distance.js';
 
 export interface Actor {
   id: string;
@@ -380,6 +381,9 @@ export async function createConsignment(input: CreateConsignmentInput, actor: Ac
         },
       },
   });
+
+  // Measure the billable distance once, now, without holding up the save.
+  void refreshBillableDistance(created.id);
 
   return getConsignment(created.id);
 }
@@ -783,6 +787,19 @@ export async function updateConsignment(
       ? null
       : await resolveServices(input.additionalServiceIds);
 
+  // A moved pin voids the stored distance in the same write, so a stale figure
+  // can never be billed; it is measured again just after. (A block sent
+  // without lat/lng clears that pin, which counts as a move.)
+  const pinMoved = (
+    sent: { lat?: number; lng?: number } | undefined,
+    lat: number | null,
+    lng: number | null,
+  ) => sent !== undefined && ((sent.lat ?? null) !== lat || (sent.lng ?? null) !== lng);
+  const pinsMoved =
+    pinMoved(input.sender, existing.senderLat, existing.senderLng) ||
+    pinMoved(input.receiver, existing.receiverLat, existing.receiverLng);
+  if (pinsMoved) data.billableDistanceM = null;
+
   await repo.updateConsignmentTx({
     id,
     data,
@@ -792,6 +809,8 @@ export async function updateConsignment(
   // Replaces the whole set, including with nothing: the form sends the
   // tick-list as it stands, so an empty array legitimately means "none left".
   if (serviceIds !== null) await repo.replaceServices(id, serviceIds);
+
+  if (pinsMoved) void refreshBillableDistance(id);
 
   return getConsignment(id);
 }

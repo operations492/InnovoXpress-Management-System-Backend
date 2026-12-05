@@ -45,7 +45,10 @@ export function errorHandler(
 
   if (err instanceof Prisma.PrismaClientKnownRequestError) {
     if (err.code === 'P2002') {
-      const target = (err.meta?.target as string[] | undefined)?.join(', ') ?? 'field';
+      // `target` is an array from most drivers and a string from some; never
+      // let formatting the error throw inside the error handler.
+      const raw = err.meta?.target;
+      const target = Array.isArray(raw) ? raw.join(', ') : typeof raw === 'string' ? raw : 'field';
       return res
         .status(409)
         .json({ error: { code: 'CONFLICT', message: `Duplicate value for ${target}` } });

@@ -4,8 +4,10 @@ import type {
   AddLinesInput,
   CreateInvoiceInput,
   EditLineInput,
+  InvoiceCandidatesInput,
   ListInvoicesQuery,
   PreviewInvoiceInput,
+  PriceJobsInput,
   UpdateFinanceSettingsInput,
   UpdateInvoiceInput,
 } from '../../schemas/invoice.schema.js';
@@ -208,6 +210,122 @@ export async function updateFinanceSettings(input: UpdateFinanceSettingsInput) {
   return getFinanceSettings();
 }
 
+/* ---------------------------------------------------- list, then price */
+
+/** How many candidates one list returns; past it the screen says "narrow the dates". */
+const CANDIDATE_LIMIT = 500;
+
+/**
+ * What could go on an invoice for this customer, LISTED and not priced.
+ *
+ * Pricing costs a paid routing lookup per job, so the list no longer prices
+ * anything: it is one query and comes back at once. The operator ticks jobs and
+ * only those are priced (`priceJobs`). Every eligible job is listed — none is
+ * hidden for being hard to price; that is found out when it is ticked.
+ */
+export async function listInvoiceCandidates(input: InvoiceCandidatesInput) {
+  const client = await repo.findClientById(input.clientId);
+  if (!client) throw AppError.badRequest('That customer does not exist');
+
+  // Bare days are whole business days; an explicit moment ("last 24 hours") is exact.
+  const from = rangeStart(input.from);
+  const to = rangeEnd(input.to);
+  if (from > to) throw AppError.badRequest('The start date must not be after the end date.');
+
+  const rows = await repo.findInvoiceableConsignments({
+    clientId: input.clientId,
+    from,
+    to,
+    take: CANDIDATE_LIMIT + 1,
+  });
+  const shown = rows.slice(0, CANDIDATE_LIMIT);
+
+  return {
+    client: { id: client.id, name: client.name, code: client.code, taxExempt: client.taxExempt },
+    jobs: shown.map((j) => ({ consignmentId: j.id, orderNo: j.orderNo, ...summaryOf(j) })),
+    /** More than `limit` jobs matched; the oldest `limit` are listed. */
+    truncated: rows.length > CANDIDATE_LIMIT,
+    limit: CANDIDATE_LIMIT,
+  };
+}
+
+/**
+ * Price just these jobs — the ones an operator ticked — exactly as they would
+ * go on the invoice. Nothing is stored.
+ *
+ * With `invoiceId` the jobs are priced for that existing invoice, at the tax
+ * rate it was raised with; otherwise for a new one, at today's rate.
+ * Ids that are no longer invoiceable (billed meanwhile, another customer's,
+ * not delivered) are returned in `unavailable` rather than dropped silently.
+ */
+export async function priceJobs(input: PriceJobsInput) {
+  let taxPct: number;
+  if (input.invoiceId) {
+    const inv = await invoiceOr404(input.invoiceId);
+    if (inv.client.id !== input.clientId) {
+      throw AppError.badRequest('That invoice belongs to another customer');
+    }
+    taxPct = Number(inv.taxPct);
+  } else {
+    const client = await repo.findClientById(input.clientId);
+    if (!client) throw AppError.badRequest('That customer does not exist');
+    const settings = await repo.getSettings();
+    taxPct = client.taxExempt ? 0 : Number(settings.taxPct);
+  }
+
+  const wanted = unique(input.consignmentIds);
+  const rows = await repo.findInvoiceableConsignments({ clientId: input.clientId, ids: wanted });
+  const found = new Set(rows.map((r) => r.id));
+  const priced = await priceMany(rows, { taxPct });
+
+  return {
+    taxPct,
+    jobs: priced.map((p, i) => ({ ...p, ...summaryOf(rows[i]!) })),
+    unavailable: wanted.filter((id) => !found.has(id)),
+  };
+}
+
+const unique = (ids: string[]) => [...new Set(ids)];
+
+/**
+ * Refuse, naming them, when any asked-for job is no longer invoiceable. Before,
+ * such jobs were dropped and the rest went on quietly — an invoice short of
+ * jobs the operator ticked, with nothing said.
+ */
+async function refuseUnavailable(wanted: string[], jobs: { id: string }[]) {
+  if (jobs.length === wanted.length) return;
+  const have = new Set(jobs.map((j) => j.id));
+  const gone = wanted.filter((id) => !have.has(id));
+  const names = await repo.findOrderNumbers(gone);
+  const which = names.length > 0 ? names.join(', ') : `${gone.length} job(s)`;
+  throw AppError.conflict(
+    `${which} can no longer be invoiced: already on an invoice, not delivered, or another customer's. Refresh the list and try again.`,
+  );
+}
+
+/** Refuse, naming them, when any ticked job came back unpriceable. Nothing goes on. */
+function refuseUnpriced(priced: PricedJob[]) {
+  const bad = priced.filter((p) => !p.ok);
+  if (bad.length === 0) return;
+  throw AppError.badRequest(
+    `Could not price ${bad.map((p) => `${p.orderNo} (${p.problem ?? 'unknown reason'})`).join('; ')}. Untick ${bad.length === 1 ? 'it' : 'them'} or fix and try again.`,
+  );
+}
+
+/**
+ * Two operators putting the same job on two invoices at once: the database's
+ * unique rule stops the second, which used to surface as "Duplicate value for
+ * consignmentId". Say what happened instead.
+ */
+function explainRace(err: unknown): unknown {
+  if ((err as { code?: string } | null)?.code === 'P2002') {
+    return AppError.conflict(
+      'One of those jobs was put on another invoice while this was being priced. Refresh the list and try again.',
+    );
+  }
+  return err;
+}
+
 /* ----------------------------------------------------------- preview */
 
 /**
@@ -284,25 +402,19 @@ export async function createInvoice(input: CreateInvoiceInput, actorId: string) 
    * that means every id was wrong, already billed, or not delivered, and
    * silently handing back an empty invoice would look like it had worked.
    */
-  const wanted = input.consignmentIds;
+  const wanted = unique(input.consignmentIds);
 
   const jobs =
     wanted.length === 0
       ? []
       : await repo.findInvoiceableConsignments({ clientId: input.clientId, ids: wanted });
-
-  if (wanted.length > 0 && jobs.length === 0) {
-    throw AppError.badRequest(
-      'None of those jobs can be invoiced — they must be delivered and not already on an invoice.',
-    );
-  }
+  // Every ticked job goes on, or none does and the operator is told which.
+  await refuseUnavailable(wanted, jobs);
 
   const settings = await repo.getSettings();
   const taxPct = client.taxExempt ? 0 : Number(settings.taxPct);
-  const priced = jobs.length === 0 ? [] : (await priceMany(jobs, { taxPct })).filter((p) => p.ok);
-  if (wanted.length > 0 && priced.length === 0) {
-    throw AppError.badRequest('None of those jobs could be priced. See the preview for why.');
-  }
+  const priced = jobs.length === 0 ? [] : await priceMany(jobs, { taxPct });
+  refuseUnpriced(priced);
 
   // Both are calendar days (midnight UTC), so they print the same day on any
   // machine; "today" is the business's today, not the server's.
@@ -312,20 +424,25 @@ export async function createInvoice(input: CreateInvoiceInput, actorId: string) 
   // The number is taken outside the insert on purpose; see the repository.
   const number = await repo.nextInvoiceNumber();
 
-  const created = await repo.createInvoice({
-    number,
-    clientId: client.id,
-    invoiceDate,
-    dueDate,
-    status: 'OPEN',
-    taxPct,
-    createdById: actorId,
-    ...(input.notes ? { notes: input.notes } : {}),
-  });
-
-  if (priced.length > 0) {
-    await repo.createLines(priced.map((p) => lineCreate(created.id, p)));
-    await repo.refreshTotals(created.id);
+  // Header, lines and totals in one transaction: a clash on any job leaves
+  // no empty invoice behind.
+  let created: { id: string };
+  try {
+    created = await repo.createInvoiceWithLines(
+      {
+        number,
+        clientId: client.id,
+        invoiceDate,
+        dueDate,
+        status: 'OPEN',
+        taxPct,
+        createdById: actorId,
+        ...(input.notes ? { notes: input.notes } : {}),
+      },
+      (invoiceId) => priced.map((p) => lineCreate(invoiceId, p)),
+    );
+  } catch (err) {
+    throw explainRace(err);
   }
 
   return toInvoiceDto(await invoiceOr404(created.id));
@@ -344,7 +461,10 @@ function lineCreate(invoiceId: string, p: PricedJob): Prisma.InvoiceLineUnchecke
     levyAmount: p.levyAmount,
     taxAmount: p.taxAmount,
     grandTotal: p.grandTotal,
-    ratingNotes: p.ratingNotes,
+    // Warnings travel with the line. "The routing engine was unreachable, so
+    // distance was not charged" used to be shown once and thrown away, leaving
+    // an under-billed line with nothing on it to say why.
+    ratingNotes: [p.ratingNotes, ...p.warnings.map((w) => `! ${w}`)].filter(Boolean).join('\n'),
     priceLines: { create: p.lines.map(priceLineCreate) },
   };
 }
@@ -412,23 +532,26 @@ export async function addLines(id: string, input: AddLinesInput) {
   const row = await invoiceOr404(id);
   mustBeOpen(row);
 
-  const jobs = await repo.findInvoiceableConsignments({
-    clientId: row.client.id,
-    ids: input.consignmentIds,
-  });
-  if (jobs.length === 0) {
-    throw AppError.badRequest(
-      'None of those jobs can be added — they must be delivered, belong to this customer, and not already be on an invoice.',
+  const wanted = unique(input.consignmentIds);
+  const jobs = await repo.findInvoiceableConsignments({ clientId: row.client.id, ids: wanted });
+  await refuseUnavailable(wanted, jobs);
+
+  const priced = await priceMany(jobs, { taxPct: Number(row.taxPct) });
+  refuseUnpriced(priced);
+
+  // Pricing took a while: re-check the invoice under a lock before writing.
+  try {
+    await repo.addLinesLocked(
+      id,
+      priced.map((p) => lineCreate(id, p)),
+      (status) => {
+        if (status === null) throw AppError.notFound('That invoice was deleted meanwhile');
+        mustBeOpen({ status, number: row.number });
+      },
     );
+  } catch (err) {
+    throw explainRace(err);
   }
-
-  const priced = (await priceMany(jobs, { taxPct: Number(row.taxPct) })).filter((p) => p.ok);
-  if (priced.length === 0) {
-    throw AppError.badRequest('None of those jobs could be priced.');
-  }
-
-  await repo.createLines(priced.map((p) => lineCreate(id, p)));
-  await repo.refreshTotals(id);
   return toInvoiceDto(await invoiceOr404(id));
 }
 

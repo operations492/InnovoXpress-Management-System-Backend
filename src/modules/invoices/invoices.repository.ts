@@ -192,6 +192,68 @@ export function recordSend(data: {
 
 /* ---------------------------------------------------------------- lines */
 
+/**
+ * Generous on purpose: a big billing run inserts hundreds of lines, each with
+ * its own breakdown. Nothing slow (no pricing, no Google) happens inside.
+ */
+const LINE_TX_TIMEOUT_MS = 60_000;
+
+/**
+ * Raise an invoice and its lines as ONE unit. Before, the header was written
+ * first and the lines after it, so a job claimed by someone else in between
+ * left an empty invoice behind and burned its number on a retry.
+ */
+export function createInvoiceWithLines(
+  data: Prisma.InvoiceUncheckedCreateInput,
+  lines: (invoiceId: string) => Prisma.InvoiceLineUncheckedCreateInput[],
+) {
+  return prisma.$transaction(
+    async (tx) => {
+      const created = await tx.invoice.create({ data, select: { id: true } });
+      const rows = lines(created.id);
+      for (const row of rows) await tx.invoiceLine.create({ data: row, select: { id: true } });
+      if (rows.length > 0) await refreshTotals(created.id, tx);
+      return created;
+    },
+    { timeout: LINE_TX_TIMEOUT_MS },
+  );
+}
+
+/**
+ * Add lines to an existing invoice under a lock on its row, re-checking its
+ * status AFTER the lock: pricing runs before this and takes a while, and an
+ * invoice approved, closed or deleted in that time must not take new jobs.
+ * `guard` gets the live status (null = the invoice is gone) and throws to refuse.
+ */
+export function addLinesLocked(
+  invoiceId: string,
+  rows: Prisma.InvoiceLineUncheckedCreateInput[],
+  guard: (status: string | null) => void,
+) {
+  return prisma.$transaction(
+    async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ status: string }>>`
+        SELECT status::text AS status FROM invoices WHERE id = ${invoiceId} FOR UPDATE
+      `;
+      guard(locked[0]?.status ?? null);
+      for (const data of rows) await tx.invoiceLine.create({ data, select: { id: true } });
+      await refreshTotals(invoiceId, tx);
+    },
+    { timeout: LINE_TX_TIMEOUT_MS },
+  );
+}
+
+/** Order numbers for ids, so a refusal can name the jobs instead of counting them. */
+export async function findOrderNumbers(ids: string[]): Promise<string[]> {
+  if (ids.length === 0) return [];
+  const rows = await prisma.consignment.findMany({
+    where: { id: { in: ids } },
+    select: { orderNo: true },
+    orderBy: { orderNo: 'asc' },
+  });
+  return rows.map((r) => r.orderNo);
+}
+
 export function createLines(rows: Prisma.InvoiceLineUncheckedCreateInput[]) {
   // One line at a time rather than createMany: each carries its own price
   // lines, and a nested write keeps a job and its breakdown in one statement
@@ -227,9 +289,21 @@ export function replaceLinePrices(
   ]);
 }
 
-/** Recompute an invoice's headline totals from the lines beneath it. */
-export async function refreshTotals(invoiceId: string) {
-  const sum = await prisma.invoiceLine.aggregate({
+/**
+ * Recompute an invoice's headline totals from the lines beneath it.
+ *
+ * Under a lock on the invoice row: two changes landing together (an add and a
+ * remove) used to sum and write separately, so the slower could write totals
+ * that missed the other's change. Serialised, each sums what is committed.
+ */
+export async function refreshTotals(
+  invoiceId: string,
+  tx?: Prisma.TransactionClient,
+): Promise<{ id: string }> {
+  if (!tx) return prisma.$transaction((t) => refreshTotals(invoiceId, t));
+
+  await tx.$queryRaw`SELECT id FROM invoices WHERE id = ${invoiceId} FOR UPDATE`;
+  const sum = await tx.invoiceLine.aggregate({
     where: { invoiceId },
     _sum: {
       baseAmount: true,
@@ -240,7 +314,7 @@ export async function refreshTotals(invoiceId: string) {
     },
   });
 
-  return prisma.invoice.update({
+  return tx.invoice.update({
     where: { id: invoiceId },
     data: {
       baseTotal: sum._sum.baseAmount ?? 0,
@@ -250,6 +324,22 @@ export async function refreshTotals(invoiceId: string) {
       grandTotal: sum._sum.grandTotal ?? 0,
     },
     select: { id: true },
+  });
+}
+
+/**
+ * Keep a distance pricing had to look up live (the engine was down when the
+ * order was logged), so the order never costs a lookup again. Guarded on the
+ * same pins and on nothing stored yet.
+ */
+export function storeBillableDistance(
+  id: string,
+  pins: { senderLat: number; senderLng: number; receiverLat: number; receiverLng: number },
+  metres: number,
+) {
+  return prisma.consignment.updateMany({
+    where: { id, ...pins, billableDistanceM: null },
+    data: { billableDistanceM: metres },
   });
 }
 
@@ -267,6 +357,8 @@ export function findInvoiceableConsignments(args: {
   from?: Date;
   to?: Date;
   ids?: string[];
+  /** Row cap; the candidate list asks for one more than it shows to know it was cut. */
+  take?: number;
 }) {
   return prisma.consignment.findMany({
     where: {
@@ -279,7 +371,7 @@ export function findInvoiceableConsignments(args: {
         : {}),
     },
     orderBy: { deliveredAt: 'asc' },
-    take: 500,
+    take: args.take ?? 500,
     select: {
       id: true,
       orderNo: true,
@@ -295,6 +387,7 @@ export function findInvoiceableConsignments(args: {
       receiverPostcode: true,
       receiverLat: true,
       receiverLng: true,
+      billableDistanceM: true,
       pickupAfter: true,
       deliverBefore: true,
       serviceLevelId: true,
@@ -338,6 +431,7 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
       receiverPostcode: true,
       receiverLat: true,
       receiverLng: true,
+      billableDistanceM: true,
       pickupAfter: true,
       deliverBefore: true,
       serviceLevelId: true,

@@ -25,6 +25,33 @@ const ids = z.array(id).min(1).max(500);
  */
 const maybeIds = z.array(id).max(500);
 
+/**
+ * The delivered, uninvoiced jobs in a window, LISTED but not priced: no paid
+ * routing lookups, so the list is instant. Pricing is asked for separately,
+ * for only the jobs an operator ticks (`priceJobsSchema`).
+ */
+export const invoiceCandidatesSchema = z
+  .object({
+    clientId: id,
+    /** Inclusive both ends, judged on the delivery date in the business zone. */
+    from: z.coerce.date(),
+    to: z.coerce.date(),
+  })
+  .strict();
+
+/**
+ * Price just these jobs, as they would go on an invoice. Capped per call so a
+ * ticked screenful is priced in small batches the screen can show as they land.
+ */
+export const priceJobsSchema = z
+  .object({
+    clientId: id,
+    consignmentIds: z.array(id).min(1).max(50),
+    /** Price for this existing invoice (its stored tax rate) instead of a new one. */
+    invoiceId: id.optional(),
+  })
+  .strict();
+
 /** Which delivered, uninvoiced jobs could go on an invoice for this customer. */
 export const previewInvoiceSchema = z
   .object({
@@ -139,6 +166,8 @@ export const updateFinanceSettingsSchema = z
   .strict();
 
 export type PreviewInvoiceInput = z.infer<typeof previewInvoiceSchema>;
+export type InvoiceCandidatesInput = z.infer<typeof invoiceCandidatesSchema>;
+export type PriceJobsInput = z.infer<typeof priceJobsSchema>;
 export type CreateInvoiceInput = z.infer<typeof createInvoiceSchema>;
 export type UpdateInvoiceInput = z.infer<typeof updateInvoiceSchema>;
 export type AddLinesInput = z.infer<typeof addLinesSchema>;

@@ -10,6 +10,8 @@ import {
   invoiceLineParamSchema,
   listInvoicesQuerySchema,
   previewInvoiceSchema,
+  invoiceCandidatesSchema,
+  priceJobsSchema,
   sendInvoiceSchema,
   updateFinanceSettingsSchema,
   updateInvoiceSchema,
@@ -48,6 +50,19 @@ router.get('/', requireMinRole('operator'), validate(listInvoicesQuerySchema, 'q
  * every candidate on the way through; nothing is created or stored.
  */
 router.post('/preview', requireMinRole('operator'), validate(previewInvoiceSchema), controller.preview);
+
+/*
+ * The instant list, then the prices. The console lists candidates with no
+ * paid lookups and prices only the jobs an operator ticks. POSTs for the same
+ * reason as /preview: a body, and nothing created.
+ */
+router.post(
+  '/candidates',
+  requireMinRole('operator'),
+  validate(invoiceCandidatesSchema),
+  controller.candidates,
+);
+router.post('/price-jobs', requireMinRole('operator'), validate(priceJobsSchema), controller.priceJobs);
 
 router.post('/', requireMinRole('operator'), validate(createInvoiceSchema), controller.create);
 

@@ -530,6 +530,13 @@ model Consignment {
   receiverLat Float?
   receiverLng Float?
 
+  /// Billable road distance pickup pin -> delivery pin, in metres: Google Routes,
+  /// driving, avoiding tolls. Worked out once when the order is logged and again
+  /// only when a pin moves (nulled in the same update), so invoicing reads it
+  /// instead of paying for a lookup every time. Null until known. Added by
+  /// prisma/sql/billableDistance.sql.
+  billableDistanceM Int?
+
   // --- scheduling ---
   /// Four planning windows, all REQUIRED and all ordered by CHECK constraints:
   /// pickupBefore >= pickupAfter, deliverBefore >= deliverAfter, and

@@ -286,7 +286,41 @@ export function findForUpdate(id: string) {
       clientReference: true,
       status: true,
       driverId: true,
+      // To tell whether an edit moved a pin, which voids the stored distance.
+      senderLat: true,
+      senderLng: true,
+      receiverLat: true,
+      receiverLng: true,
     },
+  });
+}
+
+/** The pins an order's billable distance is measured between, and what is stored. */
+export function findDistancePins(id: string) {
+  return prisma.consignment.findUnique({
+    where: { id },
+    select: {
+      senderLat: true,
+      senderLng: true,
+      receiverLat: true,
+      receiverLng: true,
+      billableDistanceM: true,
+    },
+  });
+}
+
+/**
+ * Store a measured distance — only if the pins are still the ones measured and
+ * nothing is stored yet, so a pin moved meanwhile never inherits a stale figure.
+ */
+export function storeBillableDistance(
+  id: string,
+  pins: { senderLat: number; senderLng: number; receiverLat: number; receiverLng: number },
+  metres: number,
+) {
+  return prisma.consignment.updateMany({
+    where: { id, ...pins, billableDistanceM: null },
+    data: { billableDistanceM: metres },
   });
 }
 
