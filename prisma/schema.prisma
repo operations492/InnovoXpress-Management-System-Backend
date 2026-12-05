@@ -412,6 +412,12 @@ model User {
   /// exactly right for a browser-only operator.
   pushToken String?
 
+  /// A driver's app password, sealed (AES-256-GCM, src/utils/secretBox.ts) so an
+  /// admin can read it back on the Drivers page; the key is only in the server's
+  /// environment. Null for staff, and for drivers whose password predates this.
+  /// Added by prisma/sql/driverAppPassword.sql.
+  appPasswordEnc String?
+
   /// Where this person's profile photo sits in the private `avatars` bucket —
   /// a bucket-relative key like `b3f1…/avatar.jpg`, never a URL.
   ///

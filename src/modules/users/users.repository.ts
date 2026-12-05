@@ -48,6 +48,8 @@ export function createProfile(data: {
   name: string;
   role: UserRole;
   driverId: string | null;
+  /** Sealed driver app password (utils/secretBox); never set for staff. */
+  appPasswordEnc?: string | null;
 }) {
   return prisma.user.create({ data, select: listSelect });
 }
@@ -57,6 +59,24 @@ export function updateProfile(
   data: { email?: string; name?: string; role?: UserRole; active?: boolean },
 ) {
   return prisma.user.update({ where: { id }, data, select: listSelect });
+}
+
+/** Replace (or clear) the sealed copy of a driver's app password. */
+export function setAppPassword(id: string, appPasswordEnc: string | null) {
+  return prisma.user.update({ where: { id }, data: { appPasswordEnc }, select: { id: true } });
+}
+
+/** A roster driver with their login, including the sealed password. Admin reads only. */
+export function findDriverLogin(driverId: string) {
+  return prisma.driver.findUnique({
+    where: { id: driverId },
+    select: {
+      id: true,
+      name: true,
+      code: true,
+      user: { select: { id: true, email: true, appPasswordEnc: true } },
+    },
+  });
 }
 
 export function deleteProfile(id: string) {
@@ -83,6 +103,8 @@ export function createDriver(data: {
   name: string;
   code?: string;
   mobile?: string;
+  /** The roster's contact email: the generated sign-in address. */
+  email?: string;
   mapColorIndex?: number;
 }) {
   return prisma.driver.create({ data, select: { id: true, name: true, code: true } });

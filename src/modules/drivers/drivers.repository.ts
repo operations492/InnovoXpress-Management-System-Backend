@@ -25,6 +25,7 @@ export function findDriversWithLoad(where: Prisma.DriverWhereInput) {
       shiftStartedAt: true,
       shiftEndedAt: true,
       photoPath: true,
+      user: { select: { email: true } },
       _count: {
         select: {
           consignments: { where: { status: { not: ConsignmentStatus.DELIVERED } } },

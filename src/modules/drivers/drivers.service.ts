@@ -47,6 +47,8 @@ export async function listDrivers(query: DriversQuery) {
         // console can say "off shift since 18:40" rather than just "off shift".
         shiftEndedAt: d.shiftEndedAt,
         activeLoad: d._count.consignments,
+        /** The app sign-in address; null only for a driver with no login. */
+        loginEmail: d.user?.email ?? null,
         photoUrl: await signedUrl(d.photoPath),
       })),
     ),

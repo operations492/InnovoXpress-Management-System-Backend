@@ -51,7 +51,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
 | Planned routes | One active plan per driver; sequence stored, line regenerated; reorder with optimistic locking; optimise preview |
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
-| Users | Admin-only accounts on Supabase Auth; driver accounts linked to roster rows |
+| Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
 | Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it) |
 | Reference | One call that fills every console dropdown |

@@ -4,7 +4,14 @@ import { AppError } from '../../utils/httpError.js';
 import { forgetProfile } from '../../middleware/auth.js';
 import * as repo from './users.repository.js';
 import { nextColorIndex } from '../map/map.service.js';
-import type { CreateUserInput, UpdateUserInput, UsersQuery } from '../../schemas/user.schema.js';
+import type {
+  CreateDriverAccountInput,
+  CreateUserInput,
+  UpdateUserInput,
+  UsersQuery,
+} from '../../schemas/user.schema.js';
+import { seal, unseal } from '../../utils/secretBox.js';
+import { generatePassword, loginEmailFor } from '../../utils/driverLogin.js';
 
 /**
  * User administration.
@@ -75,65 +82,143 @@ export async function unlinkedDrivers() {
 /* create                                                              */
 /* ------------------------------------------------------------------ */
 
+/** A staff account. Drivers are created by createDriverAccount, login included. */
 export async function create(input: CreateUserInput) {
   if (await repo.findByEmail(input.email)) {
     throw AppError.conflict('That email already has an account');
   }
+  const profile = await createLogin({
+    email: input.email,
+    password: input.password,
+    name: input.name,
+    role: input.role,
+    driverId: null,
+  });
+  return toDto(profile);
+}
 
-  // Resolve the driver first: cheaper to fail here than after creating a login.
-  let driverId: string | null = null;
-  let createdDriverId: string | null = null;
-
-  if (input.role === 'driver') {
-    if (input.driverId) {
-      const driver = await repo.findDriverById(input.driverId);
-      if (!driver) throw AppError.badRequest('Unknown driver');
-      if (driver.user) throw AppError.conflict(`${driver.name} already has a login`);
-      if (!driver.active) throw AppError.badRequest(`${driver.name} is not an active driver`);
-      driverId = driver.id;
-    } else if (input.newDriver) {
-      // Claim a map colour up front so the read path never has to fall back to
-      // hashing the id. The palette is deliberately NOT unique: once all eight
-      // slots are taken the least-used one is reused, so a ninth driver still
-      // gets created rather than the create failing.
-      const mapColorIndex = await nextColorIndex();
-      const created = await repo.createDriver({ ...input.newDriver, mapColorIndex });
-      driverId = created.id;
-      createdDriverId = created.id;
-    }
-  }
-
+/**
+ * The Supabase account plus our profile row, or neither. Without the rollback
+ * the account would exist in Supabase, sign in, and resolve to no profile — a
+ * ghost that fails every request with a confusing 403.
+ */
+async function createLogin(input: {
+  email: string;
+  password: string;
+  name: string;
+  role: UserRole;
+  driverId: string | null;
+  appPasswordEnc?: string | null;
+}) {
   const { data, error } = await supabase.auth.admin.createUser({
     email: input.email,
     password: input.password,
     // Nobody ever receives a confirmation mail: these addresses are handed out
     // by an admin, and a courier should not need an inbox to start work.
     email_confirm: true,
-    app_metadata: { role: input.role, driver_id: driverId },
+    app_metadata: { role: input.role, driver_id: input.driverId },
     user_metadata: { name: input.name },
   });
-
   if (error || !data.user) {
-    if (createdDriverId) await repo.deleteDriver(createdDriverId).catch(() => {});
     throw AppError.badRequest(`Could not create the login: ${error?.message ?? 'unknown error'}`);
   }
-
   try {
-    const profile = await repo.createProfile({
+    return await repo.createProfile({
       id: data.user.id,
       email: input.email,
       name: input.name,
       role: input.role,
-      driverId,
+      driverId: input.driverId,
+      appPasswordEnc: input.appPasswordEnc ?? null,
     });
-    return toDto(profile);
   } catch (e) {
-    // Without this the account exists in Supabase, can sign in, and resolves to
-    // no profile — a ghost that fails every request with a confusing 403.
     await supabase.auth.admin.deleteUser(data.user.id).catch(() => {});
-    if (createdDriverId) await repo.deleteDriver(createdDriverId).catch(() => {});
     throw e;
   }
+}
+
+/** The first generated address no profile holds yet: drv-009@…, then drv-009-2@… */
+async function freeLoginEmail(codeOrName: string) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const email = loginEmailFor(codeOrName, attempt);
+    if (!(await repo.findByEmail(email))) return email;
+  }
+  throw AppError.conflict('Could not find a free sign-in address for that driver code');
+}
+
+/**
+ * Add a driver: the roster row and their app login together, with a generated
+ * address and password — so a driver who cannot sign in (and so can never clock
+ * on or be given work) can no longer be created. The password is returned once
+ * here and kept sealed so an admin can read it again from the Drivers page.
+ */
+export async function createDriverAccount(input: CreateDriverAccountInput) {
+  const email = await freeLoginEmail(input.code);
+  const password = generatePassword();
+
+  // Claim a map colour up front so the read path never has to fall back to
+  // hashing the id. The palette is deliberately NOT unique: once all eight slots
+  // are taken the least-used one is reused, so a ninth driver is still created.
+  const mapColorIndex = await nextColorIndex();
+  // A duplicate code is a unique violation, answered as a 409 by the error handler.
+  const driver = await repo.createDriver({
+    name: input.name,
+    code: input.code,
+    mobile: input.mobile,
+    email,
+    mapColorIndex,
+  });
+
+  try {
+    await createLogin({
+      email,
+      password,
+      name: input.name,
+      role: 'driver',
+      driverId: driver.id,
+      appPasswordEnc: seal(password),
+    });
+  } catch (e) {
+    await repo.deleteDriver(driver.id).catch(() => {});
+    throw e;
+  }
+  return { driverId: driver.id, email, password };
+}
+
+/** A driver's sign-in, for the Drivers page. `password` is null if not on record. */
+export async function driverCredentials(driverId: string) {
+  const d = await repo.findDriverLogin(driverId);
+  if (!d) throw AppError.notFound('Driver not found');
+  if (!d.user) return { email: null, password: null };
+  return { email: d.user.email, password: unseal(d.user.appPasswordEnc) };
+}
+
+/**
+ * Generate a fresh password (and keep it sealed). A driver somehow left without
+ * a login gets one here, so this is also the way to repair such a row.
+ */
+export async function resetDriverPassword(driverId: string) {
+  const d = await repo.findDriverLogin(driverId);
+  if (!d) throw AppError.notFound('Driver not found');
+  const password = generatePassword();
+
+  if (!d.user) {
+    const email = await freeLoginEmail(d.code ?? d.name);
+    await createLogin({
+      email,
+      password,
+      name: d.name,
+      role: 'driver',
+      driverId: d.id,
+      appPasswordEnc: seal(password),
+    });
+    return { email, password };
+  }
+
+  const { error } = await supabase.auth.admin.updateUserById(d.user.id, { password });
+  if (error) throw AppError.badRequest(`Could not set the password: ${error.message}`);
+  await repo.setAppPassword(d.user.id, seal(password));
+  return { email: d.user.email, password };
 }
 
 /* ------------------------------------------------------------------ */
@@ -173,6 +258,14 @@ export async function update(id: string, input: UpdateUserInput, actorId: string
       ...(input.password ? { password: input.password } : {}),
     });
     if (error) throw AppError.badRequest(`Could not update the login: ${error.message}`);
+  }
+
+  // Keep the readable copy in step: a driver's password stays visible to admins;
+  // a login that stops being a driver's keeps none.
+  if (input.password && existing.role === 'driver' && (input.role ?? 'driver') === 'driver') {
+    await repo.setAppPassword(id, seal(input.password));
+  } else if (input.role && input.role !== 'driver' && existing.role === 'driver') {
+    await repo.setAppPassword(id, null);
   }
 
   const profile = await repo.updateProfile(id, {

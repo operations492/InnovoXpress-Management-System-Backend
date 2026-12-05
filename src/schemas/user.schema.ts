@@ -14,54 +14,33 @@ const trimmed = (max: number) => z.string().trim().max(max);
  */
 const password = z.string().min(8, 'Password must be at least 8 characters').max(72);
 
-/** Details for a courier who is not yet on the roster. */
-const newDriverSchema = z
-  .object({
-    name: trimmed(120).min(1, 'Driver name is required'),
-    code: trimmed(20).optional(),
-    mobile: trimmed(40).optional(),
-  })
-  .strict();
-
+/**
+ * A staff account (admin or operator). Drivers are not created here: a driver
+ * and their app login are made together on the Drivers page
+ * (POST /api/users/drivers), with a generated address and password, so there is
+ * no way left to end up with a courier who cannot sign in.
+ */
 export const createUserSchema = z
   .object({
     email: z.email().max(160),
     password,
     name: trimmed(120).min(1, 'Name is required'),
     role: z.enum(UserRole),
-
-    /** Give an existing roster driver a login. */
-    driverId: z.string().min(1).optional(),
-    /** …or create the roster row at the same time. */
-    newDriver: newDriverSchema.optional(),
   })
   .strict()
-  .superRefine((v, ctx) => {
-    if (v.role === 'driver') {
-      // Exactly one of the two, or the account resolves to no driver — and a
-      // driver token with no driverId fails every driver route.
-      if (!v.driverId && !v.newDriver) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['driverId'],
-          message: 'A driver account must link an existing driver or create a new one',
-        });
-      }
-      if (v.driverId && v.newDriver) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['driverId'],
-          message: 'Link an existing driver or create a new one, not both',
-        });
-      }
-    } else if (v.driverId || v.newDriver) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['role'],
-        message: 'Only a driver account can be linked to a driver record',
-      });
-    }
+  .refine((v) => v.role !== 'driver', {
+    path: ['role'],
+    message: 'Drivers are added on the Drivers page, which creates their login too',
   });
+
+/** A driver and their app login in one step. The email and password are generated. */
+export const createDriverAccountSchema = z
+  .object({
+    name: trimmed(120).min(1, 'Name is required'),
+    code: trimmed(20).min(1, 'Driver code is required'),
+    mobile: trimmed(40).min(1, 'Mobile is required'),
+  })
+  .strict();
 
 export const updateUserSchema = z
   .object({
@@ -88,5 +67,6 @@ export const userIdParamSchema = z.object({ id: z.string().min(1) }).strict();
 export const shiftSchema = z.object({ onShift: z.boolean() }).strict();
 
 export type CreateUserInput = z.infer<typeof createUserSchema>;
+export type CreateDriverAccountInput = z.infer<typeof createDriverAccountSchema>;
 export type UpdateUserInput = z.infer<typeof updateUserSchema>;
 export type UsersQuery = z.infer<typeof usersQuerySchema>;

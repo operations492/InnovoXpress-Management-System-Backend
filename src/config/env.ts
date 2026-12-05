@@ -36,6 +36,14 @@ const envSchema = z.object({
   DRIVER_DOCS_MAX_BYTES: z.coerce.number().int().positive().default(10_485_760),
   /// Must outlast the console roster poll, or faces go blank between refetches.
   DRIVER_DOCS_SIGNED_URL_TTL: z.coerce.number().int().positive().default(3_600),
+  /** Domain of the generated driver sign-in addresses; no mailbox needs to exist. */
+  DRIVER_LOGIN_DOMAIN: z.string().min(3).default('drivers.innovoxpress.com'),
+  /**
+   * Key that seals driver app passwords at rest. Optional: unset, it is derived
+   * from SUPABASE_SERVICE_ROLE_KEY. Changing it makes stored passwords unreadable
+   * (admins then generate new ones).
+   */
+  DRIVER_PASSWORD_KEY: z.string().min(16).optional(),
 
   /// Release letters attached to an order. A fourth private bucket for the same
   /// reason the third one exists: this is customer paperwork, not evidence, and

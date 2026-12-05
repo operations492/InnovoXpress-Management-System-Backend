@@ -4,7 +4,6 @@ import { requireDriver, requireMinRole } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 import { driversQuerySchema } from '../../schemas/assignment.schema.js';
 import {
-  createDriverSchema,
   driverDocKindParamSchema,
   driverIdParamSchema,
   latestLocationsQuerySchema,
@@ -79,7 +78,8 @@ router.get(
 // The Drivers tab owns the roster. Reads are operator+, writes are admin.
 router.get('/:id', requireMinRole('operator'), validate(driverIdParamSchema, 'params'), controller.get);
 
-router.post('/', requireMinRole('admin'), validate(createDriverSchema), controller.create);
+// No POST here any more: a driver is created together with their app login by
+// POST /api/users/drivers, so a driver who cannot sign in cannot be made.
 
 router.patch(
   '/:id',

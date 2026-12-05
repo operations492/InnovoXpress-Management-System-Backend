@@ -169,7 +169,7 @@ the same body, so ids cannot be probed. Chat applies the same idea with `require
 |---|---|---|---|
 | Employed | `drivers.active` | admin (`PATCH /api/users/:id`) | deactivating also clocks off and stamps `shiftEndedAt` if a shift was open |
 | On shift | `drivers.onShift` + `shiftStartedAt` / `shiftEndedAt` | driver (`POST /api/drivers/me/shift`) | assignable only while on shift |
-| Has login | `users.driverId` | admin (`POST /api/users`) | one login per driver |
+| Has login | `users.driverId` | admin (`POST /api/users/drivers`, created with the driver) | one login per driver; generated email + password |
 
 Shift rules (raw SQL in `users.service.setShift`, because the update depends on the current row): clock
 on sets `shiftStartedAt = now(), shiftEndedAt = null`; clock off sets `shiftEndedAt = now()` only if
@@ -675,8 +675,11 @@ The Drivers tab owns the roster. Reads are operator+, writes are admin.
 | Method | Path | Who | Body | Notes |
 |---|---|---|---|---|
 | GET | `/api/drivers/:id` | operator+ | | one driver with live load, linked login and signed document links |
-| POST | `/api/drivers` | admin | `{ name, code?, mobile?, email? }` | 201; claims a `mapColorIndex` least-used-first; duplicate `code` is a 409 |
+| ~~POST~~ | ~~`/api/drivers`~~ | — | — | **Removed** — use `POST /api/users/drivers`, which creates the login too. Was: 201; claims a `mapColorIndex` least-used-first; duplicate `code` is a 409 |
 | PATCH | `/api/drivers/:id` | admin | `{ name?, code?, mobile?, email?, active? }` | deactivating closes an open shift and stamps `shiftEndedAt` |
+| POST | `/api/users/drivers` | admin | `{ name, code, mobile }` | Creates the roster row **and** its app login in one step. Email is generated from the code (`drv-009@drivers.innovoxpress.com`, suffixed if taken), password is generated (`k7mp-r4xq-h9tw`). Returns `{ driverId, email, password }`, `no-store`. Rolls the driver back if the login fails. `POST /api/drivers` no longer exists, so a driver who cannot sign in cannot be made |
+| GET | `/api/users/drivers/:id/credentials` | admin | | `{ email, password }`; `password` is null when none is on record (set before this existed, or sealed under another key). `no-store` |
+| POST | `/api/users/drivers/:id/password` | admin | | Generates a new password (creating the login if missing) and returns `{ email, password }` |
 | DELETE | `/api/drivers/:id` | admin | | **409 once they have any consignment or proof.** Moved from `/api/users/drivers/:id`, which still works and calls the same function |
 | GET | `/api/drivers/:id/documents` | operator+ | | `{ driverId, photoUrl, idCardUrl }`, both signed, null when absent |
 | POST | `/api/drivers/:id/documents/:kind` | admin | multipart, field `file` | `kind` is `photo` or `id-card`; PNG/JPEG/WebP by magic bytes |
