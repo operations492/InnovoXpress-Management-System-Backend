@@ -13,7 +13,10 @@ export type DocumentWithSignatures = Prisma.OrderDocumentGetPayload<{
 }>;
 
 export function consignmentExists(id: string) {
-  return prisma.consignment.findUnique({ where: { id }, select: { id: true, driverId: true } });
+  return prisma.consignment.findUnique({
+    where: { id },
+    select: { id: true, driverId: true, status: true },
+  });
 }
 
 export function listForConsignment(consignmentId: string) {

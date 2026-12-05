@@ -1,4 +1,4 @@
-import { OrderDocumentKind, PodLeg } from '@prisma/client';
+import { ConsignmentStatus, OrderDocumentKind, PodLeg } from '@prisma/client';
 import { AppError } from '../../utils/httpError.js';
 import { sniffImage, sniffPdf } from '../../utils/imageSniff.js';
 import type { DocFlagsInput } from '../../schemas/orderDoc.schema.js';
@@ -39,6 +39,14 @@ const SLUGS: Record<OrderDocumentKind, string> = {
  * signature that can never appear on the document it belongs to.
  */
 const SIGNATURE_MIMES = new Set(['image/png', 'image/jpeg']);
+
+/** Statuses from which the goods have been collected: the pickup stop is over. */
+const PICKUP_DONE: ReadonlySet<ConsignmentStatus> = new Set<ConsignmentStatus>([
+  ConsignmentStatus.PICKED_UP,
+  ConsignmentStatus.EN_ROUTE_TO_DELIVERY,
+  ConsignmentStatus.AT_DELIVERY,
+  ConsignmentStatus.DELIVERED,
+]);
 
 async function docOr404(consignmentId: string, kind: OrderDocumentKind) {
   const order = await repo.consignmentExists(consignmentId);
@@ -156,7 +164,26 @@ export async function setFlags(
   kind: OrderDocumentKind,
   flags: DocFlagsInput,
 ) {
-  const { doc } = await docOr404(consignmentId, kind);
+  const { order, doc } = await docOr404(consignmentId, kind);
+
+  // A stop the driver has finished can no longer show or sign anything, so its
+  // ticks are frozen. Re-sending the current values is fine (the console sends
+  // all four); only an actual change is refused. Uploading stays open always.
+  const changes = (sent: boolean | undefined, current: boolean) =>
+    sent !== undefined && sent !== current;
+  if (
+    PICKUP_DONE.has(order.status) &&
+    (changes(flags.showAtPickup, doc.showAtPickup) || changes(flags.signAtPickup, doc.signAtPickup))
+  ) {
+    throw AppError.conflict('The pickup is already done, so its pickup settings can no longer change');
+  }
+  if (
+    order.status === ConsignmentStatus.DELIVERED &&
+    (changes(flags.showAtDelivery, doc.showAtDelivery) ||
+      changes(flags.signAtDelivery, doc.signAtDelivery))
+  ) {
+    throw AppError.conflict('The order is delivered, so its drop-off settings can no longer change');
+  }
 
   const signAtPickup = flags.signAtPickup ?? doc.signAtPickup;
   const signAtDelivery = flags.signAtDelivery ?? doc.signAtDelivery;
