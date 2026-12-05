@@ -746,7 +746,7 @@ The POD report is separate for a different reason: it does not exist until the j
 
 The module is `src/modules/documents/`: `documents.render.ts` holds the drawing and touches no
 database (a row, a barcode buffer and any images in, a PDF out, which is what makes the layout
-testable), `documents.brand.ts` holds the palette, the wordmark and the shared formatters, and
+testable), `documents.brand.ts` holds the palette, the logo (`backend/assets/logo.png`, drawn on every PDF; git-ignore has an exception for it) and the shared formatters, and
 `documents.service.ts` loads the row, fetches the proof images and streams the result. All three
 URLs live under `/api/consignments/:id` because the document is about an order, the same reasoning
 as `routing`.

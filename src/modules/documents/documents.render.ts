@@ -110,7 +110,8 @@ export function drawLabel(
 
   doc.lineWidth(0.8).strokeColor(RULE).rect(14, 14, 259.6, 403.6).stroke();
 
-  wordmark(doc, 20, 24, 19);
+  // Capped so it stops short of the date / order column at x 118.
+  wordmark(doc, 20, 24, 19, 92);
 
   // Date / consignment number / service, stacked top-right. Flowed rather than
   // pinned: an Innovo order number is 17 characters where the reference's was 7.
@@ -599,9 +600,7 @@ export function drawPodReport(doc: PDFKit.PDFDocument, o: PrintableConsignment, 
 
   const right = A4[0] - POD_M;
 
-  // Header: the wordmark left, the title centred, the company block right -
-  // where the reference puts a logo raster, we draw type, as both other
-  // documents already do.
+  // Header: the logo left, the title centred, the company block right.
   wordmark(doc, 20, 20, 19);
   flow(doc, 'POD Report', 0, 36, A4[0], 23, REG, INK, 'center');
 

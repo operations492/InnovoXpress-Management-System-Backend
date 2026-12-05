@@ -5,6 +5,8 @@
  * one place: these appear on paper a customer keeps, so they are the one thing
  * here that must never drift between the label and the docket.
  */
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { businessDate, dayOf, zonedParts } from '../../utils/businessTime.js';
 
 export const COMPANY = {
@@ -49,8 +51,45 @@ export const RULE = '#222222';
 export const REG = 'Helvetica';
 export const BOLD = 'Helvetica-Bold';
 
-/** The two-tone wordmark, drawn as type so no image asset has to ship. */
-export function wordmark(doc: PDFKit.PDFDocument, x: number, y: number, size: number) {
+/**
+ * The Innovo logo (the same file as the console's), read once at start-up.
+ * Three levels up is backend/ both from src/modules/documents (tsx) and from
+ * dist/modules/documents (production), which is where assets/ lives.
+ */
+const LOGO: Buffer | null = (() => {
+  try {
+    return readFileSync(fileURLToPath(new URL('../../../assets/logo.png', import.meta.url)));
+  } catch {
+    return null;
+  }
+})();
+/** backend/assets/logo.png is 385 x 72. */
+const LOGO_RATIO = 385 / 72;
+
+/**
+ * The logo at the top of every printed document: invoice, labels, docket and
+ * POD report. `size` keeps the scale the call sites were written for; `maxWidth`
+ * caps it where a column sits beside it (the 4x6 label). If the image is ever
+ * missing from a deploy, the typed wordmark is drawn instead, so a document
+ * still has a header rather than failing.
+ */
+export function wordmark(
+  doc: PDFKit.PDFDocument,
+  x: number,
+  y: number,
+  size: number,
+  maxWidth?: number,
+) {
+  if (LOGO) {
+    let h = size * 1.25;
+    let w = h * LOGO_RATIO;
+    if (maxWidth && w > maxWidth) {
+      w = maxWidth;
+      h = w / LOGO_RATIO;
+    }
+    doc.image(LOGO, x, y, { width: w, height: h });
+    return;
+  }
   doc.font(BOLD).fontSize(size).fillColor(NAVY).text('INN', x, y, { continued: true });
   doc.fillColor(ORANGE).text('O', { continued: true });
   doc.fillColor(NAVY).text('VO');

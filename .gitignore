@@ -71,3 +71,6 @@ scratch/
 # prisma/sql/         — CHECK constraints, RLS lockdown and the retention job
 # .env.example        — the template, with placeholder values only
 lfsa000b21a_e/
+
+# ...except the logo the printed documents draw (documents.brand.ts).
+!assets/logo.png
