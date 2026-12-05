@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { businessHoursSchema } from './catalog.schema.js';
 
 /*
  * A rate card and the five numbers that price one route through it.
@@ -51,6 +52,11 @@ export const updateRateCardSchema = z
     memo: memo.nullable().optional(),
     active: z.boolean().optional(),
     levyPct: percent.optional(),
+    /**
+     * This customer's hours for the After hours charge, replaced wholesale. A
+     * null window (or `hours: null`) means the After hours service's own hours.
+     */
+    hours: businessHoursSchema.nullable().optional(),
   })
   .strict()
   .refine((v) => Object.keys(v).length > 0, { message: 'Nothing to update' });

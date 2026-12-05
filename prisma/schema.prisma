@@ -1162,6 +1162,15 @@ model RateCard {
   /// Stored as a percentage (50 means 50%), 0 means the card carries no levy.
   levyPct Decimal @default(0) @db.Decimal(5, 2)
 
+  /// This customer's business hours for the After hours charge, "HH:MM".
+  /// A null pair means the After hours service's own hours for those days, the
+  /// way a blank price means the standard price. Each window is a pair or
+  /// neither (CHECK in prisma/sql/rateCardHours.sql).
+  weekdayFrom String?
+  weekdayTo   String?
+  weekendFrom String?
+  weekendTo   String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

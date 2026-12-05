@@ -100,6 +100,32 @@ function outsideHours(
   return now < from || now > to;
 }
 
+interface HoursWindows {
+  weekdayFrom: string | null;
+  weekdayTo: string | null;
+  weekendFrom: string | null;
+  weekendTo: string | null;
+}
+
+/**
+ * Which business hours decide After hours for this job.
+ *
+ * The customer's card wins window by window; a window the card leaves blank
+ * falls back to the After hours service's own, the same way a blank price on
+ * a card means the standard price. So a card can move only its weekday hours
+ * and still inherit the standard weekend.
+ */
+function effectiveHours(service: HoursWindows, card: HoursWindows | null): HoursWindows {
+  const weekday = card?.weekdayFrom && card.weekdayTo ? card : service;
+  const weekend = card?.weekendFrom && card.weekendTo ? card : service;
+  return {
+    weekdayFrom: weekday.weekdayFrom,
+    weekdayTo: weekday.weekdayTo,
+    weekendFrom: weekend.weekendFrom,
+    weekendTo: weekend.weekendTo,
+  };
+}
+
 /* ------------------------------------------------------------ pricing */
 
 /**
@@ -135,18 +161,23 @@ export async function priceConsignment(
 
   const on = job.deliveredAt ?? new Date();
 
-  if (!job.receiverPostcode) {
-    return blank('No delivery postcode, so no zone and no rate.');
-  }
-  if (!job.serviceLevelId) {
-    return blank('No service level on this job.');
-  }
-
   const cards = await repo.findActiveCardFor(job.clientId, on);
   // More than one is prevented by an exclusion constraint on active cards, so
   // taking the first is belt and braces rather than a real choice. None is not
   // a failure any more: the job is priced by hand instead (see below).
   const card = cards[0] ?? null;
+
+  /*
+   * A postcode and a service level are what a CARD prices from: the zone comes
+   * from the one and the rate row from the other. A job priced by hand needs
+   * neither, so they are demanded only when there is a card. Checked here,
+   * before the metered distance call, so a job that cannot be quoted costs
+   * nothing to find out.
+   */
+  const NO_POSTCODE = 'No delivery postcode, so no zone and no rate.';
+  const NO_SERVICE_LEVEL = 'No service level on this job.';
+  if (card && !job.receiverPostcode) return blank(NO_POSTCODE);
+  if (card && !job.serviceLevelId) return blank(NO_SERVICE_LEVEL);
 
   const warnings: string[] = [];
 
@@ -208,7 +239,8 @@ export async function priceConsignment(
      * OR, charged once: a run that starts late and finishes later is still one
      * trip, and billing both ends would charge twice for the same evening.
      */
-    if (outsideHours(job.pickupAfter, afterHours) || outsideHours(job.deliverBefore, afterHours)) {
+    const hours = effectiveHours(afterHours, card);
+    if (outsideHours(job.pickupAfter, hours) || outsideHours(job.deliverBefore, hours)) {
       extras.push(afterHours.id);
       afterHoursApplies = true;
     }
@@ -217,11 +249,13 @@ export async function priceConsignment(
   /* --- no rate card: priced by hand ------------------------------------- */
   /*
    * A customer with no active card can still be billed. The job goes onto the
-   * invoice at $0 with no card attached (`rateCardId: null` is the marker), a
-   * $0 Base rate and each service the operator ticked, all editable, and the
-   * operator types the prices in the invoice's price panel. Approval refuses
-   * while such a job is still at $0, so one cannot be billed for nothing by
+   * invoice with no card attached (`rateCardId: null` is the marker), a $0
+   * Base rate and each service the operator ticked at its standard price (or
+   * $0 without one), all editable, and the operator types the rest in the
+   * invoice's price panel. Approval refuses while such a job is still at $0
+   * in total, so one cannot be billed for nothing by
    * accident. Distance and waiting were still measured above, to price from.
+   * No postcode or service level is needed here: nothing is looked up.
    *
    * After hours is NOT listed: it is a system charge, which is never editable,
    * and with no card there is no price for it. A warning says it applies; the
@@ -239,22 +273,43 @@ export async function priceConsignment(
         sortOrder: 0,
         editable: true,
       },
-      ...job.services.map(
-        (s, i): PricedLine => ({
+      // A ticked service starts at its standard price when it has one (the
+      // same `defaultRate` a card falls back to), and at $0 only when it has
+      // none. Either way the operator may still change it.
+      ...job.services.map((s, i): PricedLine => {
+        const std = s.additionalService.defaultRate;
+        return {
           kind: 'SERVICE',
           key: `service:${s.additionalServiceId}`,
           label: s.additionalService.name,
-          detail: enterByHand,
-          amount: 0,
+          detail: std == null ? enterByHand : 'standard price, no rate card',
+          amount: std == null ? 0 : round2(Number(std)),
           sortOrder: 10 + i,
           editable: true,
-        }),
-      ),
+        };
+      }),
     ];
+
+    // Tax exactly as `editLine` recomputes it, so the first hand edit does not
+    // shift a total the operator never touched. No card means no levy.
+    const serviceAmount = round2(lines.reduce((sum, l) => sum + l.amount, 0));
+    const taxAmount = ctx.taxPct > 0 ? round2((serviceAmount * ctx.taxPct) / 100) : 0;
+    if (taxAmount !== 0) {
+      lines.push({
+        kind: 'TAX',
+        key: 'tax',
+        label: 'Tax',
+        detail: `${ctx.taxPct}% of ${serviceAmount.toFixed(2)} sub total`,
+        amount: taxAmount,
+        sortOrder: 950,
+        editable: false,
+      });
+    }
+
     const day = on.toISOString().slice(0, 10);
     const handWarnings = [
       ...warnings,
-      'No rate card: this job goes on at $0. Enter its prices by hand on the invoice.',
+      'No rate card: enter this job\'s base rate by hand on the invoice. Ticked services start at their standard price, or $0 where they have none.',
       ...(afterHoursApplies
         ? ['Booked outside business hours: add the after-hours charge as a manual line if it applies.']
         : []),
@@ -269,10 +324,10 @@ export async function priceConsignment(
       distanceKm,
       waitMinutes,
       baseAmount: 0,
-      serviceAmount: 0,
+      serviceAmount,
       levyAmount: 0,
-      taxAmount: 0,
-      grandTotal: 0,
+      taxAmount,
+      grandTotal: round2(serviceAmount + taxAmount),
       ratingNotes: [
         `No active rate card for this customer on ${day}.`,
         'Priced by hand on the invoice.',
@@ -284,6 +339,11 @@ export async function priceConsignment(
   }
 
   /* --- the quote -------------------------------------------------------- */
+  // Already refused above, before the distance call; repeated so the types
+  // narrow, since TypeScript cannot see through the `card &&` guards.
+  if (!job.receiverPostcode) return blank(NO_POSTCODE);
+  if (!job.serviceLevelId) return blank(NO_SERVICE_LEVEL);
+
   const quote = await quoteRateCard(card.id, {
     deliveryPostalCode: job.receiverPostcode,
     serviceLevelId: job.serviceLevelId,

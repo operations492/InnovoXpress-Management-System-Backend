@@ -24,6 +24,9 @@ const SQL_FILES = [
   'consignmentServices.sql',
   'walkIn.sql',
   'invoiceSends.sql',
+  'rateCardHours.sql',
+  'financeGuards.sql',
+  'fsaBoundaries.sql',
 ];
 
 /**

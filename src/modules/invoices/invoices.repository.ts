@@ -305,7 +305,7 @@ export function findInvoiceableConsignments(args: {
       // the rate card at the moment the job is invoiced.
       // The name is for jobs with no rate card: their ticked services are
       // listed at $0 for the operator to price by hand.
-      services: { select: { additionalServiceId: true, additionalService: { select: { name: true } } } },
+      services: { select: { additionalServiceId: true, additionalService: { select: { name: true, defaultRate: true } } } },
     },
   });
 }
@@ -346,7 +346,7 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
       items: { select: { qty: true, weightLb: true } },
       // The name is for jobs with no rate card: their ticked services are
       // listed at $0 for the operator to price by hand.
-      services: { select: { additionalServiceId: true, additionalService: { select: { name: true } } } },
+      services: { select: { additionalServiceId: true, additionalService: { select: { name: true, defaultRate: true } } } },
     },
   });
   return rows[0] ?? null;
@@ -359,7 +359,18 @@ export function findActiveCardFor(clientId: string, on: Date) {
   return prisma.rateCard.findMany({
     where: { clientId, active: true, validFrom: { lte: on }, validTo: { gte: on } },
     orderBy: { validFrom: 'desc' },
-    select: { id: true, name: true, levyPct: true, currency: true, zoneListId: true },
+    select: {
+      id: true,
+      name: true,
+      levyPct: true,
+      currency: true,
+      zoneListId: true,
+      // This customer's own After hours windows, if any (null = standard).
+      weekdayFrom: true,
+      weekdayTo: true,
+      weekendFrom: true,
+      weekendTo: true,
+    },
   });
 }
 

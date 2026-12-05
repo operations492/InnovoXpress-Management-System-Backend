@@ -51,7 +51,7 @@ const clock = z
  * a client's address does — null clears both windows. Each window is set as a
  * pair or not at all: half a window cannot say when the working day ends.
  */
-const hours = z
+export const businessHoursSchema = z
   .object({
     weekdayFrom: clock.nullable().default(null),
     weekdayTo: clock.nullable().default(null),
@@ -83,7 +83,7 @@ export const updateAdditionalServiceSchema = z
     active: z.boolean().optional(),
     defaultRate: defaultRate.nullable().optional(),
     /** Only a system-added charge keeps these; the service refuses them otherwise. */
-    hours: hours.nullable().optional(),
+    hours: businessHoursSchema.nullable().optional(),
   })
   .strict()
   .refine((v) => Object.keys(v).length > 0, { message: 'Nothing to update' });

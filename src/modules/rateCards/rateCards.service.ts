@@ -43,6 +43,13 @@ function toCardDto(row: repo.CardRow) {
     memo: row.memo,
     // Prisma hands Decimal back as an object; the API has always spoken numbers.
     levyPct: Number(row.levyPct),
+    /** After hours windows for this customer; a null pair uses the service's own. */
+    hours: {
+      weekdayFrom: row.weekdayFrom,
+      weekdayTo: row.weekdayTo,
+      weekendFrom: row.weekendFrom,
+      weekendTo: row.weekendTo,
+    },
     rateCount: row._count.rates,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -159,6 +166,15 @@ export async function updateRateCard(id: string, input: UpdateRateCardInput) {
       ...(input.memo !== undefined ? { memo: input.memo } : {}),
       ...(input.active !== undefined ? { active: input.active } : {}),
       ...(input.levyPct !== undefined ? { levyPct: input.levyPct } : {}),
+      // Replaced wholesale; `hours: null` clears both windows back to standard.
+      ...(input.hours !== undefined
+        ? {
+            weekdayFrom: input.hours?.weekdayFrom ?? null,
+            weekdayTo: input.hours?.weekdayTo ?? null,
+            weekendFrom: input.hours?.weekendFrom ?? null,
+            weekendTo: input.hours?.weekendTo ?? null,
+          }
+        : {}),
     }),
   );
 }
