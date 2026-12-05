@@ -9,6 +9,7 @@ import {
   NAVY,
   REG,
   fmtDate,
+  fmtDay,
   wordmark,
 } from '../documents/documents.brand.js';
 import { A4, flow, rule } from '../documents/documents.render.js';
@@ -244,8 +245,8 @@ function letterhead(doc: PDFKit.PDFDocument, inv: Invoice): number {
   let my = Math.max(iy, by) + 14;
   const facts: [string, string][] = [
     ['Invoice Number', inv.number],
-    ['Invoice Date', fmtDate(new Date(inv.invoiceDate))],
-    ['Due Date', fmtDate(new Date(inv.dueDate))],
+    ['Invoice Date', fmtDay(new Date(inv.invoiceDate))],
+    ['Due Date', fmtDay(new Date(inv.dueDate))],
   ];
   for (const [k, v] of facts) {
     one(doc, k, RIGHT - 230, my, 120, 9, BOLD, NAVY);

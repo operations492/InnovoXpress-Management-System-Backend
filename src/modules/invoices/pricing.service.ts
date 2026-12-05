@@ -2,6 +2,7 @@ import type { PriceLineKind } from '@prisma/client';
 import { quoteRateCard, type QuoteLine } from '../rateCards/rateCards.service.js';
 import { billableDistanceM } from '../routing/routing.google.js';
 import * as repo from './invoices.repository.js';
+import { businessDate, businessToday, zonedParts } from '../../utils/businessTime.js';
 
 /** One row of the breakdown, ready to be stored or shown. */
 export interface PricedLine {
@@ -90,13 +91,15 @@ function outsideHours(
     weekendTo: string | null;
   },
 ): boolean {
-  const day = at.getDay();
-  const weekend = day === 0 || day === 6;
+  // The business's clock, not the server's: on a UTC host a 5 PM Toronto
+  // pickup would otherwise read as 10 PM and be charged as after hours.
+  const clock = zonedParts(at);
+  const weekend = clock.weekday === 0 || clock.weekday === 6;
   const from = minutesOfDay(weekend ? hours.weekendFrom : hours.weekdayFrom);
   const to = minutesOfDay(weekend ? hours.weekendTo : hours.weekdayTo);
   if (from === null || to === null) return false;
 
-  const now = at.getHours() * 60 + at.getMinutes();
+  const now = clock.hour * 60 + clock.minute;
   return now < from || now > to;
 }
 
@@ -161,7 +164,10 @@ export async function priceConsignment(
 
   const on = job.deliveredAt ?? new Date();
 
-  const cards = await repo.findActiveCardFor(job.clientId, on);
+  // Cards are valid for whole calendar days, so ask with the business DAY the
+  // job was delivered on, not the moment: a job delivered at 8 PM on a card's
+  // last day is still that card's.
+  const cards = await repo.findActiveCardFor(job.clientId, businessToday(on));
   // More than one is prevented by an exclusion constraint on active cards, so
   // taking the first is belt and braces rather than a real choice. None is not
   // a failure any more: the job is priced by hand instead (see below).
@@ -306,7 +312,7 @@ export async function priceConsignment(
       });
     }
 
-    const day = on.toISOString().slice(0, 10);
+    const day = businessDate(on);
     const handWarnings = [
       ...warnings,
       'No rate card: enter this job\'s base rate by hand on the invoice. Ticked services start at their standard price, or $0 where they have none.',

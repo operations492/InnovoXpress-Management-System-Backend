@@ -5,6 +5,7 @@
  * one place: these appear on paper a customer keeps, so they are the one thing
  * here that must never drift between the label and the docket.
  */
+import { businessDate, dayOf, zonedParts } from '../../utils/businessTime.js';
 
 export const COMPANY = {
   name: 'Innovo Xpress Inc',
@@ -60,17 +61,27 @@ export function wordmark(doc: PDFKit.PDFDocument, x: number, y: number, size: nu
     .text('XPRESS', x + 1, y + size * 1.05, { characterSpacing: size * 0.13 });
 }
 
-/** `2026-10-19`. Dates on paperwork are read, not parsed — keep them ISO. */
+/**
+ * `2026-10-19` — the business day a MOMENT fell on (createdAt, deliveredAt …),
+ * in BUSINESS_TIME_ZONE. Dates on paperwork are read, not parsed — keep them ISO.
+ */
 export function fmtDate(d: Date): string {
-  return d.toISOString().slice(0, 10);
+  return businessDate(d);
 }
 
-/** `4:30 PM` — local time, because a cut-off time is read by someone standing there. */
+/**
+ * `2026-10-19` for a CALENDAR DAY value (an invoice date, a card's validity),
+ * which is stored as midnight UTC and must never be shifted by a zone.
+ */
+export function fmtDay(d: Date): string {
+  return dayOf(d);
+}
+
+/** `4:30 PM` in BUSINESS_TIME_ZONE, because a cut-off time is read by someone standing there. */
 export function fmtTime(d: Date): string {
-  let h = d.getHours();
-  const ampm = h >= 12 ? 'PM' : 'AM';
-  h = h % 12 || 12;
-  return `${h}:${String(d.getMinutes()).padStart(2, '0')} ${ampm}`;
+  const { hour, minute } = zonedParts(d);
+  const ampm = hour >= 12 ? 'PM' : 'AM';
+  return `${hour % 12 || 12}:${String(minute).padStart(2, '0')} ${ampm}`;
 }
 
 export function fmtDateTime(d: Date): string {

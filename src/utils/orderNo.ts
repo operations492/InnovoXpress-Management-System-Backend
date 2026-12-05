@@ -1,11 +1,13 @@
 import type { Prisma } from '@prisma/client';
+import { businessDate } from './businessTime.js';
 
-/** YYYYMMDD in server-local time. */
+/**
+ * YYYYMMDD on the business's calendar (BUSINESS_TIME_ZONE), not the server's:
+ * on a UTC host an order logged at 8 PM in Toronto would otherwise be dated
+ * tomorrow.
+ */
 export function dateKeyOf(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}${m}${day}`;
+  return businessDate(d).replaceAll('-', '');
 }
 
 /**

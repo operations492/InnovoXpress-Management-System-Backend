@@ -168,14 +168,14 @@ the same body, so ids cannot be probed. Chat applies the same idea with `require
 | State | Column | Set by | Meaning |
 |---|---|---|---|
 | Employed | `drivers.active` | admin (`PATCH /api/users/:id`) | deactivating also clocks off and stamps `shiftEndedAt` if a shift was open |
-| On shift | `drivers.onShift` + `shiftStartedAt` / `shiftEndedAt` | driver (`POST /api/drivers/me/shift`), pg_cron at 04:00 | assignable only while on shift |
+| On shift | `drivers.onShift` + `shiftStartedAt` / `shiftEndedAt` | driver (`POST /api/drivers/me/shift`) | assignable only while on shift |
 | Has login | `users.driverId` | admin (`POST /api/users`) | one login per driver |
 
 Shift rules (raw SQL in `users.service.setShift`, because the update depends on the current row): clock
 on sets `shiftStartedAt = now(), shiftEndedAt = null`; clock off sets `shiftEndedAt = now()` only if
 currently on shift and leaves `shiftStartedAt` alone; re-tapping the same button changes nothing. Only
-the latest shift is kept. The 04:00 job stamps `shiftEndedAt` at the driver's **last GPS ping** of that
-shift, falling back to `now()`.
+the latest shift is kept. There is no nightly auto clock-off: the 04:00 job was removed on purpose, and
+`SELECT reset_driver_shifts();` (kept as a manual tool) closes every open shift at each driver's last GPS ping.
 
 ---
 
@@ -189,7 +189,7 @@ All paths below are prefixed `/api` unless stated. All require `authenticate` un
 | Method | Path | Who | Returns |
 |---|---|---|---|
 | GET | `/health` (no prefix, no auth) | anyone | `{ status: "ok" }` after `SELECT 1` |
-| GET | `/auth/me` | any signed-in user | profile + driver row (see §3) |
+| GET | `/auth/me` | any signed-in user | `{ user, timeZone }` — profile + driver row (see §3), and the business's IANA zone, which both apps adopt at sign-in |
 
 ### 4.2 Reference — `GET /reference` (operator+)
 
@@ -883,7 +883,7 @@ client keeps a slow poll underneath.
 | Job | Schedule | Does |
 |---|---|---|
 | `prune_driver_locations` | `17 3 * * *` (03:17 daily) | `DELETE FROM driver_locations WHERE recordedAt < now() − 7 days` |
-| `reset_driver_shifts` | `0 4 * * *` (04:00 daily) | every on-shift driver: `onShift = false`, `shiftEndedAt = max(recordedAt)` of their pings since `shiftStartedAt`, else `now()`; `shiftStartedAt` untouched |
+| ~~`reset_driver_shifts`~~ | **not scheduled** (removed on purpose) | the function remains for manual use: every on-shift driver gets `onShift = false`, `shiftEndedAt = max(recordedAt)` of their pings since `shiftStartedAt`, else `now()` |
 
 ---
 
@@ -902,6 +902,28 @@ bucket is private and reads are signed URLs only. Both files are validated by ma
 network call, and a pre-flight read rejects a wrong status before the upload starts.
 
 ---
+
+### Time zone — one variable, read everywhere
+
+The database stores **moments** (UTC). Every rule that cares about a *time of day* or a *calendar
+date* reads it in `BUSINESS_TIME_ZONE` through `src/utils/businessTime.ts`, never the server's own
+zone (Render runs in UTC, which made a 5 PM Toronto pickup read as 10 PM):
+
+- **After hours** (`pricing.service.ts`) — weekday/weekend and the HH:MM windows on the business clock.
+- **Order numbers** (`utils/orderNo.ts`) — the `YYYYMMDD` is the business day.
+- **Printed paperwork** (`documents.brand.ts`) — `fmtDate`/`fmtTime` are business time; `fmtDay`
+  prints a calendar-day value (invoice and due dates) unshifted.
+- **Ranges** — a bare day sent as a bound (`2026-08-13`) means the whole *business* day
+  (`rangeStart`/`rangeEnd`): the consignment list's `from`/`to`/`deliverBy`, the invoice preview's
+  delivered window. An explicit moment is honoured exactly.
+- **Calendar days** — rate-card `validFrom`/`validTo` and invoice `invoiceDate`/`dueDate` are days,
+  stored as midnight UTC and compared as days: a job delivered at 8 PM on a card's last day is still
+  that card's. A new invoice is dated the business's today.
+
+`/api/auth/me` returns the zone and both apps format and accept every time in it, so a laptop or
+phone set to another zone still shows Toronto time. Switching the business to Pakistan is
+`BUSINESS_TIME_ZONE=Asia/Karachi` and a restart. pg_cron still runs in UTC; its only job
+(location pruning) does not care.
 
 ## 7. Configuration
 
@@ -936,6 +958,7 @@ network call, and a pre-flight read rejects a wrong status before the upload sta
 | `PORT` | `4000` | |
 | `NODE_ENV` | `development` | `test` opens CORS |
 | `CORS_ORIGINS` | `http://localhost:5173` | comma-separated allowlist |
+| `BUSINESS_TIME_ZONE` | `America/Toronto` | the one zone every time of day and calendar date is read in (see §6). `Asia/Karachi` for Pakistan. Validated as an IANA name at boot |
 
 There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is stale (it still lists
 `JWT_SECRET` / `JWT_EXPIRES_IN` and lacks the Supabase keys); trust this table.

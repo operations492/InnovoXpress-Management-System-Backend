@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
+import { dayOf, endOfBusinessDay, startOfBusinessDay } from '../../utils/businessTime.js';
 
 export const cardSelect = {
   id: true,
@@ -112,7 +113,10 @@ export async function countCardUsage(card: {
   validFrom: Date;
   validTo: Date;
 }) {
-  const end = new Date(card.validTo.getTime() + 24 * 60 * 60 * 1000);
+  // The card's days are business days: from 00:00 on validFrom to the last
+  // moment of validTo, in BUSINESS_TIME_ZONE.
+  const start = startOfBusinessDay(dayOf(card.validFrom));
+  const end = endOfBusinessDay(dayOf(card.validTo));
   const [invoiceLines, unbilledJobs] = await Promise.all([
     prisma.invoiceLine.count({ where: { rateCardId: card.id } }),
     prisma.consignment.count({
@@ -120,7 +124,7 @@ export async function countCardUsage(card: {
         clientId: card.clientId,
         status: 'DELIVERED',
         invoiceLine: null,
-        deliveredAt: { gte: card.validFrom, lt: end },
+        deliveredAt: { gte: start, lte: end },
       },
     }),
   ]);

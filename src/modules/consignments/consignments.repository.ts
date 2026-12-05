@@ -2,6 +2,7 @@ import type { ConsignmentStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
 import { AppError } from '../../utils/httpError.js';
 import { generateOrderNo } from '../../utils/orderNo.js';
+import { rangeEnd, rangeStart } from '../../utils/businessTime.js';
 import { MAP_TAB_STATUSES } from '../../constants/mapTabs.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
 
@@ -85,16 +86,9 @@ export function findFullById(id: string): Promise<FullConsignment | null> {
  * as given — only a bare date is widened.
  */
 function inclusiveEnd(d: Date): Date {
-  const isMidnight =
-    d.getUTCHours() === 0 &&
-    d.getUTCMinutes() === 0 &&
-    d.getUTCSeconds() === 0 &&
-    d.getUTCMilliseconds() === 0;
-  if (!isMidnight) return d;
-
-  const end = new Date(d);
-  end.setUTCHours(23, 59, 59, 999);
-  return end;
+  // The day it names is a BUSINESS day (BUSINESS_TIME_ZONE), not a UTC one:
+  // "created on the 13th" means the 13th as the office lived it.
+  return rangeEnd(d);
 }  
 
 export function buildWhere(q: ListConsignmentsQuery): Prisma.ConsignmentWhereInput {
@@ -123,7 +117,7 @@ export function buildWhere(q: ListConsignmentsQuery): Prisma.ConsignmentWhereInp
 
   if (q.from || q.to) {
     where.createdAt = {
-      ...(q.from ? { gte: q.from } : {}),
+      ...(q.from ? { gte: rangeStart(q.from) } : {}),
       ...(q.to ? { lte: inclusiveEnd(q.to) } : {}),
     };
   }

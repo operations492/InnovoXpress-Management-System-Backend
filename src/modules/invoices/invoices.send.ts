@@ -1,6 +1,6 @@
 import { AppError } from '../../utils/httpError.js';
 import { mailConfigured, sendMail } from '../../utils/mailer.js';
-import { BILLING, COMPANY, fmtDate } from '../documents/documents.brand.js';
+import { BILLING, COMPANY, fmtDay } from '../documents/documents.brand.js';
 import type { SendInvoiceInput } from '../../schemas/invoice.schema.js';
 import * as repo from './invoices.repository.js';
 import * as service from './invoices.service.js';
@@ -77,8 +77,8 @@ export async function sendInvoice(id: string, input: SendInvoiceInput, actorId: 
   const text = [
     `Hello ${inv.client.name},`,
     '',
-    `Please find attached invoice ${inv.number}, dated ${fmtDate(new Date(inv.invoiceDate))}, ` +
-      `for ${money(inv.grandTotal)}, due on ${fmtDate(new Date(inv.dueDate))}.`,
+    `Please find attached invoice ${inv.number}, dated ${fmtDay(new Date(inv.invoiceDate))}, ` +
+      `for ${money(inv.grandTotal)}, due on ${fmtDay(new Date(inv.dueDate))}.`,
     ...(input.message?.trim() ? ['', input.message.trim()] : []),
     '',
     'Payment methods:',

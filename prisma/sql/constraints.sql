@@ -126,13 +126,16 @@ SELECT cron.schedule(
 -- ---------------------------------------------------------------------------
 -- Clock everyone off overnight
 -- ---------------------------------------------------------------------------
--- `onShift` is what makes a driver assignable, and it is set by the driver from
--- their phone. A shift does not carry across days, and a courier who forgets to
--- tap "off shift" must not appear available all week — an operator would keep
--- assigning work to someone who went home on Tuesday.
+-- Closing forgotten shifts — NO LONGER SCHEDULED.
 --
--- This is the same class of problem that makes "delete the driver when he is
--- inactive" unsafe: a stale flag is indistinguishable from a true one.
+-- This used to run every night at 04:00 (pg_cron) and clock off every driver
+-- still on shift. It was removed on purpose: shifts now end only when the
+-- driver clocks off (or an admin deactivates them), so a driver who forgets to
+-- clock off stays on shift, and assignable, until they do. The schedule is
+-- removed below so re-running this file can never bring it back.
+--
+-- The function is kept as a manual tool: `SELECT reset_driver_shifts();` closes
+-- every open shift at each driver's last GPS ping, if that is ever wanted.
 
 -- The close time is stamped here too, so an auto-closed shift is still a shift
 -- with two ends. 04:00 is a fiction — nobody stopped working then — so prefer the
@@ -166,8 +169,8 @@ AS $$
   WHERE d."onShift" = true;
 $$;
 
-SELECT cron.schedule(
-  'reset-driver-shifts',
-  '0 4 * * *',             -- 04:00 daily, before any realistic start of shift
-  $$SELECT reset_driver_shifts()$$
-);
+-- Removed on purpose (see above). Unschedule rather than schedule, idempotently:
+-- a database that still has the job loses it, one that never had it is unchanged.
+SELECT cron.unschedule(jobid)
+  FROM cron.job
+ WHERE jobname = 'reset-driver-shifts';

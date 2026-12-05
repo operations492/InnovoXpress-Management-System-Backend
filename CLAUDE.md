@@ -45,7 +45,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Release letter | Optional document per order (PDF or image), uploaded by operators, readable by the assigned driver on a signed link |
 | POD coordinates | Every proof keeps the driver's live position and its device fix time, snapshotted at capture — the phone sends nothing new |
 | Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
-| Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, nightly auto clock-off at the last GPS ping, photo + ID card |
+| Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
 | GPS | Batched pings; live position table + significant-movement history; 7-day retention |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
@@ -149,8 +149,8 @@ in `users.service`. `public.users` is a **profile** keyed by the same uuid holdi
 ### The driver lifecycle — three separate states
 - `active` — employment, admin-set. Deactivating also clocks the driver off.
 - `onShift` — clocked in, driver-set from the phone. `shiftStartedAt` / `shiftEndedAt` are the window of
-  the current or last shift; `shiftEndedAt` is null exactly while a shift is open. A pg_cron job at
-  **04:00** clocks everyone off and stamps `shiftEndedAt` at their **last GPS ping**, not at 04:00.
+  the current or last shift; `shiftEndedAt` is null exactly while a shift is open. There is **no** nightly
+  auto clock-off (removed on purpose): a shift ends only when the driver clocks off or is deactivated.
 - Having a login — admin-set, once.
 
 **Assignment refuses an off-shift driver with a 409** (`assignDriver`, bulk assign, route creation). The
@@ -201,6 +201,12 @@ logged.
 
 ## 7. Data rules everything depends on
 
+- **One business time zone.** `BUSINESS_TIME_ZONE` (default `America/Toronto`, `Asia/Karachi` for
+  Pakistan) is the only zone any rule reads time in: after hours, the date in an order number, printed
+  times, invoice day ranges, rate-card validity. `src/utils/businessTime.ts` holds the helpers; never
+  call `getHours()`/`getDate()`/`setHours()` on a moment, because the server's own zone is UTC on
+  Render. `/api/auth/me` returns `timeZone` and both apps show and accept times in it. Calendar-day
+  values (card dates, invoice/due dates) are midnight UTC and are read with `dayOf`, never zoned.
 - **Order numbers** are `{CLIENTCODE}-{YYYYMMDD}-{0001}`, allocated by one atomic upsert on
   `order_counters` **before and outside** the insert transaction. Holding that lock for a whole
   transaction made concurrent creates queue and time out. A failed insert burns a number; gaps are fine.

@@ -245,15 +245,13 @@ model Driver {
   active Boolean @default(true)
 
   /// Availability, set by the driver from their phone. True = clocked in and
-  /// assignable right now. Reset to false nightly by a pg_cron job, because a
-  /// shift does not carry across days and a forgotten button must not leave
-  /// someone looking available all week.
+  /// assignable right now. There is no nightly reset (removed on purpose): it
+  /// stays true until the driver clocks off or an admin deactivates them.
   /// The window of the *current* shift while `onShift`, and of the last one once
   /// it closes — `shiftStartedAt` is deliberately NOT cleared on clock-off, since
   /// a close time with no matching open time cannot tell you how long anyone
   /// worked. `shiftEndedAt` is null exactly while a shift is open, and is stamped
-  /// once when it closes: by the driver, by an admin deactivating them, or by the
-  /// nightly job. Re-tapping a button never moves either timestamp.
+  /// once when it closes: by the driver, or by an admin deactivating them. Re-tapping a button never moves either timestamp.
   ///
   /// This is the latest shift only. Full history would need its own append-only
   /// table; nothing asks for that yet.

@@ -9,6 +9,7 @@ import type {
   UpdateRateCardInput,
 } from '../../schemas/rateCard.schema.js';
 import * as repo from './rateCards.repository.js';
+import { businessDate, businessToday } from '../../utils/businessTime.js';
 import * as zones from '../zones/zones.service.js';
 
 /*
@@ -364,11 +365,14 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
 
   const warnings: string[] = [];
   const on = input.on ?? new Date();
+  // Compare whole business days: validFrom/validTo are calendar days, so a
+  // moment late on the last day must still count as that day.
+  const onDay = businessToday(on);
   if (!card.active) {
     warnings.push('This card is disabled, so a live job would not be priced from it.');
-  } else if (on < card.validFrom || on > card.validTo) {
+  } else if (onDay < card.validFrom || onDay > card.validTo) {
     warnings.push(
-      `This card only covers ${dayOf(card.validFrom)} to ${dayOf(card.validTo)}, so it would not apply on ${dayOf(on)}.`,
+      `This card only covers ${dayOf(card.validFrom)} to ${dayOf(card.validTo)}, so it would not apply on ${businessDate(on)}.`,
     );
   }
 

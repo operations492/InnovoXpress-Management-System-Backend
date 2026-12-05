@@ -354,7 +354,11 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
 
 /* ------------------------------------------------------ pricing inputs */
 
-/** The active rate card for this client on this day, if there is exactly one. */
+/**
+ * The active rate card for this client on this day, if there is exactly one.
+ * `on` is a CALENDAR DAY (midnight UTC, see `businessToday`), not a moment: the
+ * card columns are dates, and a moment late on the last day would miss it.
+ */
 export function findActiveCardFor(clientId: string, on: Date) {
   return prisma.rateCard.findMany({
     where: { clientId, active: true, validFrom: { lte: on }, validTo: { gte: on } },

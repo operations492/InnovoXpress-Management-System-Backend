@@ -151,6 +151,29 @@ const envSchema = z.object({
   SMTP_PASS: z.string().default(''),
   /** The From line, e.g. "Innovo Xpress <noreply@innovoxpress.com>". Defaults to SMTP_USER. */
   SMTP_FROM: z.string().default(''),
+
+  /**
+   * The one time zone the business runs on, as an IANA name. Every time of day
+   * the system reasons about (after hours, the date in an order number, what a
+   * label prints, which day an invoice covers) is read in this zone, and both
+   * apps show and accept times in it — never in the server's or the device's
+   * own zone. Change it here and the whole system follows: "Asia/Karachi" for
+   * Pakistan. Stored moments stay UTC; only their reading changes.
+   */
+  BUSINESS_TIME_ZONE: z
+    .string()
+    .default('America/Toronto')
+    .refine(
+      (tz) => {
+        try {
+          new Intl.DateTimeFormat('en-CA', { timeZone: tz });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      { message: 'Not a time zone Node knows, e.g. America/Toronto or Asia/Karachi' },
+    ),
 });
 
 const parsed = envSchema.safeParse(process.env);

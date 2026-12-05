@@ -10,6 +10,15 @@ import type {
   UpdateInvoiceInput,
 } from '../../schemas/invoice.schema.js';
 import * as repo from './invoices.repository.js';
+import {
+  addDays,
+  businessToday,
+  dayOf,
+  dayValue,
+  isDayValue,
+  rangeEnd,
+  rangeStart,
+} from '../../utils/businessTime.js';
 import { priceMany, type PricedJob, type PricedLine } from './pricing.service.js';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -216,15 +225,15 @@ export async function previewInvoice(input: PreviewInvoiceInput) {
   const settings = await repo.getSettings();
   const taxPct = client.taxExempt ? 0 : Number(settings.taxPct);
 
-  // Inclusive of the whole closing day: an operator picking "to the 7th" means
-  // everything delivered on the 7th, not everything up to midnight entering it.
-  const to = new Date(input.to);
-  to.setHours(23, 59, 59, 999);
-
+  // Whole business days, both ends inclusive, in BUSINESS_TIME_ZONE: an
+  // operator picking "the 1st to the 7th" means everything delivered from
+  // 00:00 on the 1st to the last moment of the 7th, Toronto time, not UTC.
+  // The picker sends plain days, which arrive here as midnight UTC; an
+  // explicit moment ("last 24 hours") is honoured exactly.
   const jobs = await repo.findInvoiceableConsignments({
     clientId: input.clientId,
-    from: input.from,
-    to,
+    from: rangeStart(input.from),
+    to: rangeEnd(input.to),
   });
   const priced = await priceMany(jobs, { taxPct });
 
@@ -295,9 +304,10 @@ export async function createInvoice(input: CreateInvoiceInput, actorId: string) 
     throw AppError.badRequest('None of those jobs could be priced. See the preview for why.');
   }
 
-  const invoiceDate = input.invoiceDate ?? new Date();
-  const dueDate = new Date(invoiceDate);
-  dueDate.setDate(dueDate.getDate() + client.paymentTermsDays);
+  // Both are calendar days (midnight UTC), so they print the same day on any
+  // machine; "today" is the business's today, not the server's.
+  const invoiceDate = input.invoiceDate ?? businessToday();
+  const dueDate = dayValue(addDays(dayOf(invoiceDate), client.paymentTermsDays));
 
   // The number is taken outside the insert on purpose; see the repository.
   const number = await repo.nextInvoiceNumber();
@@ -357,8 +367,19 @@ export async function listInvoices(q: ListInvoicesQuery) {
   const where: Prisma.InvoiceWhereInput = {
     ...(q.clientId ? { clientId: q.clientId } : {}),
     ...(q.status ? { status: q.status } : {}),
+    // invoiceDate is a calendar day, so "to the 7th" runs up to (not into) the
+    // 8th — which also catches older invoices stamped with a time on the 7th.
     ...(q.from || q.to
-      ? { invoiceDate: { ...(q.from ? { gte: q.from } : {}), ...(q.to ? { lte: q.to } : {}) } }
+      ? {
+          invoiceDate: {
+            ...(q.from ? { gte: q.from } : {}),
+            ...(q.to
+              ? isDayValue(q.to)
+                ? { lt: dayValue(addDays(dayOf(q.to), 1)) }
+                : { lte: q.to }
+              : {}),
+          },
+        }
       : {}),
     ...(q.q
       ? {

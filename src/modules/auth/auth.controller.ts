@@ -2,11 +2,14 @@ import type { Request, Response } from 'express';
 import * as authService from './auth.service.js';
 import { AppError } from '../../utils/httpError.js';
 import type { PushTokenBody } from '../../schemas/push.schema.js';
+import { BUSINESS_TIME_ZONE } from '../../utils/businessTime.js';
 
 export async function me(req: Request, res: Response) {
   if (!req.user) throw AppError.unauthorized();
   const user = await authService.me(req.user.id);
-  res.status(200).json({ user });
+  // Both apps read this once at sign-in and show and accept every time in it,
+  // so a phone or PC set to another zone still shows Toronto time.
+  res.status(200).json({ user, timeZone: BUSINESS_TIME_ZONE });
 }
 
 export async function setPushToken(req: Request, res: Response) {
