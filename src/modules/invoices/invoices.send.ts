@@ -44,6 +44,7 @@ function explain(e: unknown): string {
   if (/ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN/i.test(raw)) {
     return `The mail server could not be reached (${raw.split('\n')[0]}). Check SMTP_HOST and SMTP_PORT.`;
   }
+  if (/^Resend/.test(raw)) return raw.split('\n')[0];
   return `The mail server refused the message: ${raw.split('\n')[0]}`;
 }
 
@@ -62,7 +63,7 @@ export async function sendInvoice(id: string, input: SendInvoiceInput, actorId: 
     throw new AppError(
       503,
       'EMAIL_NOT_CONFIGURED',
-      'Email is not set up on the server yet. Add SMTP_HOST, SMTP_USER and SMTP_PASS to the backend .env.',
+      'Email is not set up on the server yet. Add RESEND_API_KEY and EMAIL_FROM (or SMTP_HOST, SMTP_USER and SMTP_PASS) to the backend environment.',
     );
   }
 

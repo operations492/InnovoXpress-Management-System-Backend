@@ -160,6 +160,16 @@ const envSchema = z.object({
   /** The From line, e.g. "Innovo Xpress <noreply@innovoxpress.com>". Defaults to SMTP_USER. */
   SMTP_FROM: z.string().default(''),
 
+  /*
+   * Resend (resend.com) — email over HTTPS instead of SMTP. Use it where SMTP
+   * ports are blocked, as they are on Render's free plan (sends time out). When
+   * RESEND_API_KEY is set it is used and the SMTP_* settings are ignored. The
+   * From address must be on a domain verified in Resend.
+   */
+  RESEND_API_KEY: z.string().default(''),
+  /** From line for any provider, e.g. "Innovo Xpress <billing@innovoxpress.com>". Falls back to SMTP_FROM, then SMTP_USER. */
+  EMAIL_FROM: z.string().default(''),
+
   /**
    * The one time zone the business runs on, as an IANA name. Every time of day
    * the system reasons about (after hours, the date in an order number, what a
