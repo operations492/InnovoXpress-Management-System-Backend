@@ -76,7 +76,8 @@ export async function sendInvoice(id: string, input: SendInvoiceInput, actorId: 
 
   const subject = `Invoice ${inv.number} from ${COMPANY.name}`;
   const text = [
-    `Hello ${inv.client.name},`,
+    // The Bill To name: the override on a cash sale, otherwise the customer.
+    `Hello ${inv.billTo.name},`,
     '',
     `Please find attached invoice ${inv.number}, dated ${fmtDay(new Date(inv.invoiceDate))}, ` +
       `for ${money(inv.grandTotal)}, due on ${fmtDay(new Date(inv.dueDate))}.`,

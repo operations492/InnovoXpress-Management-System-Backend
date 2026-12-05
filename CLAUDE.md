@@ -213,6 +213,10 @@ logged.
   order is logged, and nulled + re-measured only when a pin moves. Invoice pricing reads it; only an
   order with none (engine down at logging time) is looked up live, and then stored. Column added by
   `prisma/sql/billableDistance.sql`.
+- **Waiting is billed at one stop per order.** `consignments.waitBasis` is `PICKUP` or `DELIVERY`
+  (default; `prisma/sql/waitBasis.sql`). A stop's wait runs from the newest "arrived" event to that
+  stop's proof (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf` in `pricing.service.ts`.
+  Switched on the invoice screens; locked once the job's invoice is approved.
 - **Order numbers** are `{CLIENTCODE}-{YYYYMMDD}-{0001}`, allocated by one atomic upsert on
   `order_counters` **before and outside** the insert transaction. Holding that lock for a whole
   transaction made concurrent creates queue and time out. A failed insert burns a number; gaps are fine.

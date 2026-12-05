@@ -63,16 +63,17 @@ const emailAddress = z
   .trim()
   .toLowerCase()
   .max(160)
-  .regex(/^[^@s]+@[^@s]+.[^@s]+$/, 'Invalid email');
+  .regex(/^[^@\s]+@[^@\s]+\.[^@\s]+$/, 'Invalid email');
 
 /**
  * Who receives this customer's invoices: the MAIN email (To) and any number of
- * extra recipients (Cc, up to 10). Separate from the address on purpose, so a
+ * extra recipients (Cc, up to 50). Separate from the address on purpose, so a
  * customer can be invoiced without a pickup address on file.
  */
 const invoiceRecipients = {
   email: emailAddress.nullable().optional(),
-  ccEmails: z.array(emailAddress).max(10, 'At most 10 Cc addresses').optional(),
+  // 50: the most Cc addresses one invoice email accepts (sendInvoiceSchema).
+  ccEmails: z.array(emailAddress).max(50, 'At most 50 Cc addresses').optional(),
 };
 
 export const createClientSchema = z

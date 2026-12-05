@@ -87,6 +87,12 @@ export const repriceLine = asyncHandler(async (req, res) => {
     .json(await service.repriceLine(req.params.id as string, req.params.lineId as string));
 });
 
+export const setWaitBasis = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(await service.setWaitBasis(req.params.consignmentId as string, req.body));
+});
+
 /* ---------------------------------------------------------------- email */
 
 export const send = asyncHandler(async (req, res) => {

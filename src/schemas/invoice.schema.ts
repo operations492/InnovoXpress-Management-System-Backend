@@ -77,12 +77,48 @@ export const createInvoiceSchema = z
  * against a decision, and burying that in a generic PATCH makes it look like
  * an ordinary field change.
  */
+/** Blank and absent both mean "not given"; stored as null. */
+const optionalLine = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullable()
+    .optional()
+    .transform((v) => v || null);
+
+/**
+ * A Bill To for one invoice. Only the name is required: a cash sale may have
+ * no address worth printing. Address text is not validated, as everywhere else.
+ */
+export const billToOverrideSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Name is required').max(160),
+    line1: optionalLine(200),
+    line2: optionalLine(200),
+    city: optionalLine(80),
+    province: optionalLine(40),
+    postcode: optionalLine(20),
+    email: z
+      .string()
+      .trim()
+      .toLowerCase()
+      .max(160)
+      .refine((v) => v === '' || /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v), 'Invalid email')
+      .nullable()
+      .optional()
+      .transform((v) => v || null),
+  })
+  .strict();
+
 export const updateInvoiceSchema = z
   .object({
     status: z.enum(['OPEN', 'CLOSED']).optional(),
     invoiceDate: z.coerce.date().optional(),
     dueDate: z.coerce.date().optional(),
     notes: z.string().trim().max(2000).nullable().optional(),
+    /** Bill To for this invoice only; null goes back to the customer's saved details. */
+    billTo: billToOverrideSchema.nullable().optional(),
   })
   .strict();
 
@@ -142,15 +178,21 @@ export const listInvoicesQuerySchema = z
 
 export const invoiceIdParamSchema = z.object({ id }).strict();
 export const invoiceLineParamSchema = z.object({ id, lineId: id }).strict();
+export const invoiceJobParamSchema = z.object({ consignmentId: id }).strict();
+
+/** Which stop a job's waiting time is billed at. */
+export const setWaitBasisSchema = z
+  .object({ waitBasis: z.enum(['PICKUP', 'DELIVERY']) })
+  .strict();
 
 /**
- * Emailing an approved invoice. Up to five addresses each in To and Cc — a
- * customer's accounts team, not a mailing list.
+ * Emailing an approved invoice. Up to 50 addresses each in To and Cc: the most
+ * one email accepts from the provider (Resend).
  */
 export const sendInvoiceSchema = z
   .object({
-    to: z.array(z.email()).min(1, 'Add at least one recipient').max(5),
-    cc: z.array(z.email()).max(5).optional(),
+    to: z.array(z.email()).min(1, 'Add at least one recipient').max(50),
+    cc: z.array(z.email()).max(50).optional(),
     /** An optional line added to the email body above the payment details. */
     message: z.string().trim().max(2000).optional(),
   })
@@ -170,8 +212,10 @@ export type InvoiceCandidatesInput = z.infer<typeof invoiceCandidatesSchema>;
 export type PriceJobsInput = z.infer<typeof priceJobsSchema>;
 export type CreateInvoiceInput = z.infer<typeof createInvoiceSchema>;
 export type UpdateInvoiceInput = z.infer<typeof updateInvoiceSchema>;
+export type BillToOverrideInput = z.infer<typeof billToOverrideSchema>;
 export type AddLinesInput = z.infer<typeof addLinesSchema>;
 export type EditLineInput = z.infer<typeof editLineSchema>;
 export type ListInvoicesQuery = z.infer<typeof listInvoicesQuerySchema>;
 export type UpdateFinanceSettingsInput = z.infer<typeof updateFinanceSettingsSchema>;
 export type SendInvoiceInput = z.infer<typeof sendInvoiceSchema>;
+export type SetWaitBasisInput = z.infer<typeof setWaitBasisSchema>;

@@ -916,6 +916,16 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
 - `POST /api/invoices/price-jobs` `{ clientId, consignmentIds (≤50), invoiceId? }` — prices just those
   jobs, at the invoice's stored tax rate when `invoiceId` is given. Ids no longer invoiceable come
   back in `unavailable`. Nothing is stored. (`/preview` still exists and still prices everything.)
+- `PATCH /api/invoices/:id` also takes `billTo: { name, line1?, line2?, city?, province?, postcode?, email? } | null`
+  — a Bill To for **this invoice only** (cash sale, head office). Stored on `invoices.billTo*`
+  (`prisma/sql/invoiceBillTo.sql`); `billTo` in every invoice payload, the PDF and the email
+  greeting use it, `billToOverride` echoes what was typed. Its email replaces only the default To;
+  Cc stays the customer's. `null` goes back to the customer. Refused once approved.
+- `PUT /api/invoices/jobs/:consignmentId/wait-basis` `{ waitBasis: 'PICKUP' | 'DELIVERY' }` — which
+  stop's waiting is billed (stored on the order, `consignments.waitBasis`, default `DELIVERY`). A
+  job on an invoice that is not approved is re-priced at once (hand-priced lines only move their
+  minutes); an approved invoice is a 409. Returns `{ consignmentId, waitBasis, invoice | null }`.
+  Candidates, priced jobs and invoice lines all carry `pickupWaitMinutes` / `deliveryWaitMinutes`.
 - **Create and add are all-or-nothing.** Any ticked job that is no longer invoiceable is a 409 naming
   it; any that will not price is a 400 naming it. Nothing is dropped silently.
 - **One transaction each.** `createInvoiceWithLines` writes header, lines and totals together (a clash

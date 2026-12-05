@@ -239,6 +239,7 @@ function letterhead(doc: PDFKit.PDFDocument, inv: Invoice): number {
   by = flow(doc, 'BILL TO', M, by, 260, 7, BOLD, MUTED);
   by = flow(doc, inv.billTo.name, M, by + 2, 260, 12, BOLD, NAVY);
   if (inv.billTo.line1) by = flow(doc, inv.billTo.line1, M, by + 1, 260, 9, REG, INK);
+  if (inv.billTo.line2) by = flow(doc, inv.billTo.line2, M, by, 260, 9, REG, INK);
   if (inv.billTo.cityLine) by = flow(doc, inv.billTo.cityLine, M, by, 260, 9, REG, INK);
 
   // Invoice facts, right, label : value.

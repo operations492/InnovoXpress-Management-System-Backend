@@ -57,6 +57,13 @@ export const invoiceListSelect = {
   taxTotal: true,
   grandTotal: true,
   notes: true,
+  billToName: true,
+  billToLine1: true,
+  billToLine2: true,
+  billToCity: true,
+  billToProvince: true,
+  billToPostcode: true,
+  billToEmail: true,
   createdAt: true,
   approvedAt: true,
   client: {
@@ -115,6 +122,7 @@ const lineSelect = {
       status: true,
       deliveredAt: true,
       pickedUpAt: true,
+      waitBasis: true,
       createdAt: true,
       senderName: true,
       senderLine1: true,
@@ -389,6 +397,8 @@ export function findInvoiceableConsignments(args: {
       receiverLat: true,
       receiverLng: true,
       billableDistanceM: true,
+      waitBasis: true,
+      pickedUpAt: true,
       pickupAfter: true,
       deliverBefore: true,
       serviceLevelId: true,
@@ -433,6 +443,8 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
       receiverLat: true,
       receiverLng: true,
       billableDistanceM: true,
+      waitBasis: true,
+      pickedUpAt: true,
       pickupAfter: true,
       deliverBefore: true,
       serviceLevelId: true,
@@ -495,19 +507,82 @@ export function findAfterHoursService() {
  * that moved the job to AT_DELIVERY. Either end missing means no waiting was
  * recorded, which is different from a wait of zero but bills the same.
  */
-export async function findWaitWindow(consignmentId: string) {
-  const [arrived, proof] = await Promise.all([
-    prisma.trackingEvent.findFirst({
-      where: { consignmentId, toStatus: 'AT_DELIVERY' },
-      orderBy: { recordedAt: 'desc' },
-      select: { recordedAt: true },
+export type WaitWindow = {
+  pickupArrivedAt: Date | null;
+  pickupProvedAt: Date | null;
+  deliveryArrivedAt: Date | null;
+  deliveryProvedAt: Date | null;
+};
+
+/** The same, for both stops of many jobs in two queries (the invoice screens list dozens). */
+export async function findWaitWindows(ids: string[]): Promise<Map<string, WaitWindow>> {
+  const out = new Map<string, WaitWindow>();
+  if (ids.length === 0) return out;
+  for (const id of ids) {
+    out.set(id, {
+      pickupArrivedAt: null,
+      pickupProvedAt: null,
+      deliveryArrivedAt: null,
+      deliveryProvedAt: null,
+    });
+  }
+  const [events, proofs] = await Promise.all([
+    prisma.trackingEvent.findMany({
+      where: { consignmentId: { in: ids }, toStatus: { in: ['AT_PICKUP', 'AT_DELIVERY'] } },
+      select: { consignmentId: true, toStatus: true, recordedAt: true },
     }),
-    prisma.proofOfDelivery.findFirst({
-      where: { consignmentId, leg: 'DELIVERY' },
-      select: { capturedAt: true },
+    prisma.proofOfDelivery.findMany({
+      where: { consignmentId: { in: ids } },
+      select: { consignmentId: true, leg: true, capturedAt: true },
     }),
   ]);
-  return { arrivedAt: arrived?.recordedAt ?? null, provedAt: proof?.capturedAt ?? null };
+  const newest = (a: Date | null, b: Date) => (a && a >= b ? a : b);
+  for (const e of events) {
+    const w = out.get(e.consignmentId);
+    if (!w) continue;
+    if (e.toStatus === 'AT_PICKUP') w.pickupArrivedAt = newest(w.pickupArrivedAt, e.recordedAt);
+    else w.deliveryArrivedAt = newest(w.deliveryArrivedAt, e.recordedAt);
+  }
+  for (const p of proofs) {
+    const w = out.get(p.consignmentId);
+    if (!w) continue;
+    if (p.leg === 'PICKUP') w.pickupProvedAt = newest(w.pickupProvedAt, p.capturedAt);
+    else w.deliveryProvedAt = newest(w.deliveryProvedAt, p.capturedAt);
+  }
+  return out;
+}
+
+/** What the wait-basis switch needs: the job, and the invoice it is on, if any. */
+export function findWaitBasisTarget(id: string) {
+  return prisma.consignment.findUnique({
+    where: { id },
+    select: {
+      id: true,
+      waitBasis: true,
+      pickedUpAt: true,
+      deliveredAt: true,
+      invoiceLine: {
+        select: {
+          id: true,
+          rateCardId: true,
+          invoice: { select: { id: true, status: true, number: true } },
+        },
+      },
+    },
+  });
+}
+
+export function setWaitBasis(id: string, waitBasis: 'PICKUP' | 'DELIVERY') {
+  return prisma.consignment.update({ where: { id }, data: { waitBasis }, select: { id: true } });
+}
+
+/** A hand-priced line: only the minutes it shows follow the switch; its amounts are the operator's. */
+export function setLineWaitMinutes(lineId: string, waitMinutes: number | null) {
+  return prisma.invoiceLine.update({
+    where: { id: lineId },
+    data: { waitMinutes },
+    select: { id: true },
+  });
 }
 
 export function findClientById(id: string) {

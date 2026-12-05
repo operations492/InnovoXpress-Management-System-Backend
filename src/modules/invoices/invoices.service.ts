@@ -2,12 +2,14 @@ import type { Prisma } from '@prisma/client';
 import { AppError } from '../../utils/httpError.js';
 import type {
   AddLinesInput,
+  BillToOverrideInput,
   CreateInvoiceInput,
   EditLineInput,
   InvoiceCandidatesInput,
   ListInvoicesQuery,
   PreviewInvoiceInput,
   PriceJobsInput,
+  SetWaitBasisInput,
   UpdateFinanceSettingsInput,
   UpdateInvoiceInput,
 } from '../../schemas/invoice.schema.js';
@@ -21,15 +23,16 @@ import {
   rangeEnd,
   rangeStart,
 } from '../../utils/businessTime.js';
-import { priceMany, type PricedJob, type PricedLine } from './pricing.service.js';
+import { priceMany, waitsOf, type PricedJob, type PricedLine } from './pricing.service.js';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const num = (d: Prisma.Decimal | number | null) => (d === null ? null : Number(d));
 
 /* ---------------------------------------------------------------- DTOs */
 
-function toLineDto(row: repo.InvoiceLineRow) {
+function toLineDto(row: repo.InvoiceLineRow, w?: repo.WaitWindow) {
   const c = row.consignment;
+  const waits = waitsOf(w, c);
   return {
     id: row.id,
     consignment: {
@@ -39,6 +42,8 @@ function toLineDto(row: repo.InvoiceLineRow) {
       status: c.status,
       deliveredAt: c.deliveredAt,
       pickedUpAt: c.pickedUpAt,
+      /** Which stop's wait is billed: 'PICKUP' or 'DELIVERY'. */
+      waitBasis: c.waitBasis,
       date: c.createdAt,
       sender: {
         name: c.senderName,
@@ -66,6 +71,9 @@ function toLineDto(row: repo.InvoiceLineRow) {
     levyPct: Number(row.levyPct),
     distanceKm: num(row.distanceKm),
     waitMinutes: row.waitMinutes,
+    /** Both stops' waits, live, so the switch shows what each choice would bill. */
+    pickupWaitMinutes: waits.pickup,
+    deliveryWaitMinutes: waits.delivery,
     baseAmount: Number(row.baseAmount),
     serviceAmount: Number(row.serviceAmount),
     levyAmount: Number(row.levyAmount),
@@ -86,21 +94,67 @@ function toLineDto(row: repo.InvoiceLineRow) {
   };
 }
 
-function toInvoiceDto(row: repo.InvoiceListRow | repo.InvoiceDetailRow) {
+/**
+ * Who the invoice is addressed to: the override typed on this invoice when
+ * there is one, otherwise the customer's saved details. Cc stays the
+ * customer's either way; the override's email (if any) replaces only the To.
+ */
+function billToOf(row: repo.InvoiceListRow) {
+  const c = row.client;
+  if (row.billToName) {
+    return {
+      name: row.billToName,
+      email: row.billToEmail ?? c.email,
+      ccEmails: c.ccEmails,
+      line1: row.billToLine1,
+      line2: row.billToLine2,
+      cityLine: [row.billToCity, row.billToPostcode, row.billToProvince].filter(Boolean).join(', '),
+    };
+  }
+  return {
+    name: c.name,
+    email: c.email,
+    ccEmails: c.ccEmails,
+    line1: c.line1,
+    line2: null as string | null,
+    cityLine: [c.city, c.postcode, c.province].filter(Boolean).join(', '),
+  };
+}
+
+function billToColumns(b: BillToOverrideInput | null) {
+  return {
+    billToName: b?.name ?? null,
+    billToLine1: b?.line1 ?? null,
+    billToLine2: b?.line2 ?? null,
+    billToCity: b?.city ?? null,
+    billToProvince: b?.province ?? null,
+    billToPostcode: b?.postcode ?? null,
+    billToEmail: b?.email ?? null,
+  };
+}
+
+function toInvoiceDto(
+  row: repo.InvoiceListRow | repo.InvoiceDetailRow,
+  waits?: Map<string, repo.WaitWindow>,
+) {
   const detail = 'lines' in row ? row.lines : null;
   return {
     id: row.id,
     number: row.number,
     client: { id: row.client.id, name: row.client.name, code: row.client.code },
-    billTo: {
-      name: row.client.name,
-      email: row.client.email,
-      ccEmails: row.client.ccEmails,
-      line1: row.client.line1,
-      cityLine: [row.client.city, row.client.postcode, row.client.province]
-        .filter(Boolean)
-        .join(', '),
-    },
+    billTo: billToOf(row),
+    /** What was typed for this invoice only, or null when the customer's details print. */
+    billToOverride: row.billToName
+      ? {
+          name: row.billToName,
+          line1: row.billToLine1,
+          line2: row.billToLine2,
+          city: row.billToCity,
+          province: row.billToProvince,
+          postcode: row.billToPostcode,
+          email: row.billToEmail,
+        }
+      : null,
     invoiceDate: row.invoiceDate,
     dueDate: row.dueDate,
     status: row.status,
@@ -124,7 +178,7 @@ function toInvoiceDto(row: repo.InvoiceListRow | repo.InvoiceDetailRow) {
      */
     ...(detail
       ? {
-          lines: detail.map(toLineDto),
+          lines: detail.map((l) => toLineDto(l, waits?.get(l.consignment.id))),
           sends:
             'sends' in row
               ? row.sends.map((s) => ({
@@ -165,6 +219,13 @@ function levyByRate(lines: repo.InvoiceDetailRow['lines']) {
 }
 
 /* ------------------------------------------------------------ guards */
+
+/** One invoice as the detail screen shows it, with each job's waits at both stops. */
+async function detailDto(id: string) {
+  const row = await invoiceOr404(id);
+  const waits = await repo.findWaitWindows(row.lines.map((l) => l.consignment.id));
+  return toInvoiceDto(row, waits);
+}
 
 async function invoiceOr404(id: string) {
   const row = await repo.findInvoiceById(id);
@@ -240,10 +301,15 @@ export async function listInvoiceCandidates(input: InvoiceCandidatesInput) {
     take: CANDIDATE_LIMIT + 1,
   });
   const shown = rows.slice(0, CANDIDATE_LIMIT);
+  const waits = await repo.findWaitWindows(shown.map((j) => j.id));
 
   return {
     client: { id: client.id, name: client.name, code: client.code, taxExempt: client.taxExempt },
-    jobs: shown.map((j) => ({ consignmentId: j.id, orderNo: j.orderNo, ...summaryOf(j) })),
+    jobs: shown.map((j) => ({
+      consignmentId: j.id,
+      orderNo: j.orderNo,
+      ...summaryOf(j, waits.get(j.id)),
+    })),
     /** More than `limit` jobs matched; the oldest `limit` are listed. */
     truncated: rows.length > CANDIDATE_LIMIT,
     limit: CANDIDATE_LIMIT,
@@ -277,11 +343,14 @@ export async function priceJobs(input: PriceJobsInput) {
   const wanted = unique(input.consignmentIds);
   const rows = await repo.findInvoiceableConsignments({ clientId: input.clientId, ids: wanted });
   const found = new Set(rows.map((r) => r.id));
-  const priced = await priceMany(rows, { taxPct });
+  const [priced, waits] = await Promise.all([
+    priceMany(rows, { taxPct }),
+    repo.findWaitWindows(rows.map((r) => r.id)),
+  ]);
 
   return {
     taxPct,
-    jobs: priced.map((p, i) => ({ ...p, ...summaryOf(rows[i]!) })),
+    jobs: priced.map((p, i) => ({ ...p, ...summaryOf(rows[i]!, waits.get(rows[i]!.id)) })),
     unavailable: wanted.filter((id) => !found.has(id)),
   };
 }
@@ -364,8 +433,13 @@ export async function previewInvoice(input: PreviewInvoiceInput) {
   };
 }
 
-function summaryOf(job: repo.InvoiceableRow) {
+function summaryOf(job: repo.InvoiceableRow, w?: repo.WaitWindow) {
+  const waits = waitsOf(w, job);
   return {
+    /** Which stop's wait is billed, and what each stop would bill. */
+    waitBasis: job.waitBasis,
+    pickupWaitMinutes: waits.pickup,
+    deliveryWaitMinutes: waits.delivery,
     clientReference: job.clientReference,
     deliveredAt: job.deliveredAt,
     senderName: job.senderName,
@@ -446,7 +520,7 @@ export async function createInvoice(input: CreateInvoiceInput, actorId: string) 
     throw explainRace(err);
   }
 
-  return toInvoiceDto(await invoiceOr404(created.id));
+  return detailDto(created.id);
 }
 
 function lineCreate(invoiceId: string, p: PricedJob): Prisma.InvoiceLineUncheckedCreateInput {
@@ -513,11 +587,11 @@ export async function listInvoices(q: ListInvoicesQuery) {
       : {}),
   };
 
-  return (await repo.listInvoices(where)).map(toInvoiceDto);
+  return (await repo.listInvoices(where)).map((r) => toInvoiceDto(r));
 }
 
 export async function getInvoice(id: string) {
-  return toInvoiceDto(await invoiceOr404(id));
+  return detailDto(id);
 }
 
 /* ------------------------------------------------------------ mutate */
@@ -525,8 +599,12 @@ export async function getInvoice(id: string) {
 export async function updateInvoice(id: string, input: UpdateInvoiceInput) {
   const row = await invoiceOr404(id);
   mustBeEditable(row);
-  await repo.updateInvoice(id, input);
-  return toInvoiceDto(await invoiceOr404(id));
+  const { billTo, ...rest } = input;
+  await repo.updateInvoice(id, {
+    ...rest,
+    ...(billTo !== undefined ? billToColumns(billTo) : {}),
+  });
+  return detailDto(id);
 }
 
 export async function addLines(id: string, input: AddLinesInput) {
@@ -553,7 +631,7 @@ export async function addLines(id: string, input: AddLinesInput) {
   } catch (err) {
     throw explainRace(err);
   }
-  return toInvoiceDto(await invoiceOr404(id));
+  return detailDto(id);
 }
 
 export async function removeLine(id: string, lineId: string) {
@@ -565,7 +643,7 @@ export async function removeLine(id: string, lineId: string) {
 
   await repo.deleteLine(lineId);
   await repo.refreshTotals(id);
-  return toInvoiceDto(await invoiceOr404(id));
+  return detailDto(id);
 }
 
 /**
@@ -711,7 +789,7 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
     rebuilt,
   );
   await repo.refreshTotals(id);
-  return toInvoiceDto(await invoiceOr404(id));
+  return detailDto(id);
 }
 
 /** Throw away the hand edits on one job and ask the rate card again. */
@@ -757,10 +835,55 @@ export async function repriceLine(id: string, lineId: string) {
     p.lines.map(priceLineCreate),
   );
   await repo.refreshTotals(id);
-  return toInvoiceDto(await invoiceOr404(id));
+  return detailDto(id);
 }
 
 /* ----------------------------------------------------------- approval */
+
+/* -------------------------------------------------------- waiting stop */
+
+/**
+ * Bill a job's waiting time at its pickup or at its drop-off.
+ *
+ * Stored on the order, so a job not yet on an invoice is simply priced the new
+ * way next time it is priced (the console asks again). On an invoice that is
+ * not approved the line is re-priced at once; an approved invoice is locked,
+ * like every other figure on it. If that re-price is refused, the choice is put
+ * back, so the order and its invoice line never disagree about which stop.
+ */
+export async function setWaitBasis(consignmentId: string, input: SetWaitBasisInput) {
+  const job = await repo.findWaitBasisTarget(consignmentId);
+  if (!job) throw AppError.notFound('Order not found');
+  const line = job.invoiceLine;
+  if (line) mustBeEditable(line.invoice);
+
+  const changed = job.waitBasis !== input.waitBasis;
+  if (changed) await repo.setWaitBasis(job.id, input.waitBasis);
+  const result = (invoice: Awaited<ReturnType<typeof detailDto>> | null) => ({
+    consignmentId: job.id,
+    waitBasis: input.waitBasis,
+    invoice,
+  });
+  if (!line) return result(null);
+
+  // Priced from a card: re-price the line so the waiting charge follows.
+  if (line.rateCardId) {
+    try {
+      return result(await repriceLine(line.invoice.id, line.id));
+    } catch (err) {
+      if (changed) await repo.setWaitBasis(job.id, job.waitBasis === 'PICKUP' ? 'PICKUP' : 'DELIVERY');
+      throw err;
+    }
+  }
+
+  // Priced by hand: the amounts are the operator's; only the minutes shown follow.
+  const waits = waitsOf((await repo.findWaitWindows([job.id])).get(job.id), job);
+  await repo.setLineWaitMinutes(
+    line.id,
+    input.waitBasis === 'PICKUP' ? waits.pickup : waits.delivery,
+  );
+  return result(await detailDto(line.invoice.id));
+}
 
 export async function approveInvoice(id: string, actorId: string) {
   const row = await invoiceOr404(id);
@@ -786,7 +909,7 @@ export async function approveInvoice(id: string, actorId: string) {
     approvedBy: { connect: { id: actorId } },
     approvedAt: new Date(),
   });
-  return toInvoiceDto(await invoiceOr404(id));
+  return detailDto(id);
 }
 
 /**
@@ -808,7 +931,7 @@ export async function unapproveInvoice(id: string) {
     approvedBy: { disconnect: true },
     approvedAt: null,
   });
-  return toInvoiceDto(await invoiceOr404(id));
+  return detailDto(id);
 }
 
 export async function deleteInvoice(id: string) {

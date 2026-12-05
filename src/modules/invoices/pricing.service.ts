@@ -139,6 +139,28 @@ function effectiveHours(service: HoursWindows, card: HoursWindows | null): Hours
  * priced comes back with `ok: false` and a sentence saying why, rather than
  * throwing — a billing run of fifty jobs must not be stopped by one of them.
  */
+/**
+ * How long the driver waited at each stop, in whole minutes: from the newest
+ * "arrived" tap to the proof for that stop. `pickedUpAt` / `deliveredAt` are
+ * the fallbacks because they are stamped in the very transaction that stores
+ * the proof, so a job whose photo was since replaced still has its wait. Null
+ * means no wait was recorded (an end is missing), which bills the same as zero.
+ */
+export function waitsOf(
+  w: repo.WaitWindow | undefined,
+  job: { pickedUpAt: Date | null; deliveredAt: Date | null },
+): { pickup: number | null; delivery: number | null } {
+  const span = (from: Date | null | undefined, to: Date | null | undefined) => {
+    if (!from || !to) return null;
+    // A negative gap means the clocks disagree, not that time ran backwards.
+    return Math.max(0, Math.round((to.getTime() - from.getTime()) / 60000));
+  };
+  return {
+    pickup: span(w?.pickupArrivedAt, w?.pickupProvedAt ?? job.pickedUpAt),
+    delivery: span(w?.deliveryArrivedAt, w?.deliveryProvedAt ?? job.deliveredAt),
+  };
+}
+
 export async function priceConsignment(
   job: repo.InvoiceableRow,
   ctx: { taxPct: number },
@@ -223,20 +245,16 @@ export async function priceConsignment(
   }
 
   /* --- waiting -------------------------------------------------------- */
-  let waitMinutes: number | null = null;
-  const wait = await repo.findWaitWindow(job.id);
+  // Billed at ONE stop, chosen per order (`waitBasis`, drop-off by default)
+  // and switchable on the invoice screen until the invoice is approved.
+  const waits = waitsOf((await repo.findWaitWindows([job.id])).get(job.id), job);
+  const waitMinutes = job.waitBasis === 'PICKUP' ? waits.pickup : waits.delivery;
   /*
    * The wait ends when the proof lands. `deliveredAt` is the fallback because
    * it is stamped inside the very transaction that stores the proof, so the
    * two cannot disagree — and a job whose photo has since been replaced, or
    * one delivered before proof capture existed, still bills its waiting time.
    */
-  const endedAt = wait.provedAt ?? job.deliveredAt;
-  if (wait.arrivedAt && endedAt) {
-    const mins = Math.round((endedAt.getTime() - wait.arrivedAt.getTime()) / 60000);
-    // A negative gap means the clocks disagree, not that time ran backwards.
-    waitMinutes = mins > 0 ? mins : 0;
-  }
 
   /* --- accessorials ------------------------------------------------------ */
   // What the operator ticked when the order was logged. Names were stored;
@@ -349,7 +367,7 @@ export async function priceConsignment(
       ratingNotes: [
         `No active rate card for this customer on ${day}.`,
         'Priced by hand on the invoice.',
-        `Distance ${distanceKm ?? 'not measured'} km · waiting ${waitMinutes ?? 'not measured'} min.`,
+        `Distance ${distanceKm ?? 'not measured'} km · waiting ${waitMinutes ?? 'not measured'} min${job.waitBasis === 'PICKUP' ? ' at pickup' : ''}.`,
       ].join('\n'),
       lines,
       warnings: handWarnings,

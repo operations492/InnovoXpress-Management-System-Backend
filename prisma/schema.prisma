@@ -547,6 +547,10 @@ model Consignment {
   /// instead of paying for a lookup every time. Null until known. Added by
   /// prisma/sql/billableDistance.sql.
   billableDistanceM Int?
+  /// Which stop's waiting time is billed: "PICKUP" or "DELIVERY" (the default).
+  /// Switched per job on the invoice screen until its invoice is approved.
+  /// Added by prisma/sql/waitBasis.sql (with a CHECK on the two values).
+  waitBasis String @default("DELIVERY")
 
   // --- scheduling ---
   /// Four planning windows, all REQUIRED and all ordered by CHECK constraints:
@@ -1343,6 +1347,18 @@ model Invoice {
   grandTotal   Decimal @default(0) @db.Decimal(12, 2)
 
   notes String?
+
+  /// A Bill To for this invoice only (a cash sale, or "bill head office this
+  /// time"). A null name means no override: the customer's saved details print.
+  /// Written and cleared together. Added by prisma/sql/invoiceBillTo.sql.
+  billToName     String?
+  billToLine1    String?
+  billToLine2    String?
+  billToCity     String?
+  billToProvince String?
+  billToPostcode String?
+  /// Where the invoice is emailed instead of the customer's main email.
+  billToEmail    String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
