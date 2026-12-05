@@ -206,7 +206,8 @@ export async function updateFinanceSettings(input: UpdateFinanceSettingsInput) {
  *
  * Jobs that cannot be priced are returned too, with the reason, rather than
  * being filtered out. A job silently missing from a billing run is how revenue
- * goes astray; a job listed with "no active rate card" gets fixed.
+ * goes astray; a job listed with "no delivery postcode" gets fixed. (No rate
+ * card is not a failure: such a job comes back OK at $0, to be priced by hand.)
  */
 export async function previewInvoice(input: PreviewInvoiceInput) {
   const client = await repo.findClientById(input.clientId);
@@ -585,6 +586,13 @@ export async function repriceLine(id: string, lineId: string) {
 
   const [p] = await priceMany([job], { taxPct: Number(row.taxPct) });
   if (!p.ok) throw AppError.conflict(p.problem ?? 'That job could not be re-priced.');
+  // Still no card: "re-pricing" would only reset the hand-entered prices to $0.
+  // Once the customer has an active card, Reprice prices it from that card.
+  if (p.rateCardId === null) {
+    throw AppError.conflict(
+      `There is still no active rate card for this customer, so ${p.orderNo} is priced by hand. Edit its prices instead.`,
+    );
+  }
 
   await repo.replaceLinePrices(
     lineId,
@@ -616,6 +624,16 @@ export async function approveInvoice(id: string, actorId: string) {
   }
   if (row.lines.length === 0) {
     throw AppError.conflict('An invoice with no jobs on it cannot be approved.');
+  }
+  // A job added with no rate card goes on at $0 for a person to price. Locking
+  // it at $0 would bill the customer nothing for real work.
+  const unpriced = row.lines.filter((l) => l.rateCardId === null && Number(l.grandTotal) === 0);
+  if (unpriced.length > 0) {
+    throw AppError.conflict(
+      `${unpriced.map((l) => l.consignment.orderNo).join(', ')} ${
+        unpriced.length === 1 ? 'has' : 'have'
+      } no rate card and no price yet. Enter the price${unpriced.length === 1 ? '' : 's'} before approving.`,
+    );
   }
 
   await repo.updateInvoice(id, {

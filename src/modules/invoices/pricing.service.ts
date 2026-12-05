@@ -143,12 +143,10 @@ export async function priceConsignment(
   }
 
   const cards = await repo.findActiveCardFor(job.clientId, on);
-  if (cards.length === 0) {
-    return blank(`No active rate card for this customer on ${on.toISOString().slice(0, 10)}.`);
-  }
   // More than one is prevented by an exclusion constraint on active cards, so
-  // this is belt and braces rather than a real branch.
-  const card = cards[0];
+  // taking the first is belt and braces rather than a real choice. None is not
+  // a failure any more: the job is priced by hand instead (see below).
+  const card = cards[0] ?? null;
 
   const warnings: string[] = [];
 
@@ -199,6 +197,7 @@ export async function priceConsignment(
 
   /* --- after hours ----------------------------------------------------- */
   const afterHours = await repo.findAfterHoursService();
+  let afterHoursApplies = false;
   if (afterHours) {
     /*
      * The requested times decide this, not the actual ones and not the moment
@@ -211,7 +210,77 @@ export async function priceConsignment(
      */
     if (outsideHours(job.pickupAfter, afterHours) || outsideHours(job.deliverBefore, afterHours)) {
       extras.push(afterHours.id);
+      afterHoursApplies = true;
     }
+  }
+
+  /* --- no rate card: priced by hand ------------------------------------- */
+  /*
+   * A customer with no active card can still be billed. The job goes onto the
+   * invoice at $0 with no card attached (`rateCardId: null` is the marker), a
+   * $0 Base rate and each service the operator ticked, all editable, and the
+   * operator types the prices in the invoice's price panel. Approval refuses
+   * while such a job is still at $0, so one cannot be billed for nothing by
+   * accident. Distance and waiting were still measured above, to price from.
+   *
+   * After hours is NOT listed: it is a system charge, which is never editable,
+   * and with no card there is no price for it. A warning says it applies; the
+   * operator adds it as a manual line if it is charged.
+   */
+  if (!card) {
+    const enterByHand = 'no rate card, enter by hand';
+    const lines: PricedLine[] = [
+      {
+        kind: 'BASE',
+        key: 'base',
+        label: 'Base rate',
+        detail: enterByHand,
+        amount: 0,
+        sortOrder: 0,
+        editable: true,
+      },
+      ...job.services.map(
+        (s, i): PricedLine => ({
+          kind: 'SERVICE',
+          key: `service:${s.additionalServiceId}`,
+          label: s.additionalService.name,
+          detail: enterByHand,
+          amount: 0,
+          sortOrder: 10 + i,
+          editable: true,
+        }),
+      ),
+    ];
+    const day = on.toISOString().slice(0, 10);
+    const handWarnings = [
+      ...warnings,
+      'No rate card: this job goes on at $0. Enter its prices by hand on the invoice.',
+      ...(afterHoursApplies
+        ? ['Booked outside business hours: add the after-hours charge as a manual line if it applies.']
+        : []),
+    ];
+    return {
+      consignmentId: job.id,
+      orderNo: job.orderNo,
+      ok: true,
+      problem: null,
+      rateCardId: null,
+      levyPct: 0,
+      distanceKm,
+      waitMinutes,
+      baseAmount: 0,
+      serviceAmount: 0,
+      levyAmount: 0,
+      taxAmount: 0,
+      grandTotal: 0,
+      ratingNotes: [
+        `No active rate card for this customer on ${day}.`,
+        'Priced by hand on the invoice.',
+        `Distance ${distanceKm ?? 'not measured'} km · waiting ${waitMinutes ?? 'not measured'} min.`,
+      ].join('\n'),
+      lines,
+      warnings: handWarnings,
+    };
   }
 
   /* --- the quote -------------------------------------------------------- */

@@ -303,7 +303,9 @@ export function findInvoiceableConsignments(args: {
       items: { select: { qty: true, weightLb: true } },
       // Ticked when the order was logged. Ids only: the price is read from
       // the rate card at the moment the job is invoiced.
-      services: { select: { additionalServiceId: true } },
+      // The name is for jobs with no rate card: their ticked services are
+      // listed at $0 for the operator to price by hand.
+      services: { select: { additionalServiceId: true, additionalService: { select: { name: true } } } },
     },
   });
 }
@@ -342,7 +344,9 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
       freightItemId: true,
       clientId: true,
       items: { select: { qty: true, weightLb: true } },
-      services: { select: { additionalServiceId: true } },
+      // The name is for jobs with no rate card: their ticked services are
+      // listed at $0 for the operator to price by hand.
+      services: { select: { additionalServiceId: true, additionalService: { select: { name: true } } } },
     },
   });
   return rows[0] ?? null;
