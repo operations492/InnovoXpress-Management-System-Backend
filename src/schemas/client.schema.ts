@@ -46,13 +46,6 @@ export const clientAddressSchema = z
   .object({
     contactName: optionalText(120),
     phone: optionalText(40),
-    email: z
-      .string()
-      .trim()
-      .max(160)
-      .regex(/^[^@\s]+@[^@\s]+\.[^@\s]+$/, 'Invalid email')
-      .nullable()
-      .optional(),
     line1: z.string().trim().min(1, 'Street address is required').max(200),
     city: z.string().trim().min(1, 'City is required').max(80),
     province: z.enum(PROVINCES).nullable().optional(),
@@ -64,10 +57,29 @@ export const clientAddressSchema = z
   })
   .strict();
 
+/** One email address, lower-cased so duplicates are spotted. */
+const emailAddress = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .max(160)
+  .regex(/^[^@s]+@[^@s]+.[^@s]+$/, 'Invalid email');
+
+/**
+ * Who receives this customer's invoices: the MAIN email (To) and any number of
+ * extra recipients (Cc, up to 10). Separate from the address on purpose, so a
+ * customer can be invoiced without a pickup address on file.
+ */
+const invoiceRecipients = {
+  email: emailAddress.nullable().optional(),
+  ccEmails: z.array(emailAddress).max(10, 'At most 10 Cc addresses').optional(),
+};
+
 export const createClientSchema = z
   .object({
     name,
     code,
+    ...invoiceRecipients,
     address: clientAddressSchema.nullable().optional(),
   })
   .strict();
@@ -78,6 +90,7 @@ export const updateClientSchema = z
     name: name.optional(),
     code: code.optional(),
     active: z.boolean().optional(),
+    ...invoiceRecipients,
     address: clientAddressSchema.nullable().optional(),
   })
   .strict()

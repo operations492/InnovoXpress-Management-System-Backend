@@ -34,6 +34,10 @@ function toDto(row: repo.ClientRow) {
     name: row.name,
     code: row.code,
     active: row.active,
+    /** MAIN email: invoices go To this address by default. */
+    email: row.email,
+    /** Extra invoice recipients, filled into Cc when an invoice is sent. */
+    ccEmails: row.ccEmails,
     /** Null until it is complete enough to prefill an order and route it. */
     address: toClientAddress(row),
     /** How many orders reference it. Zero means Delete is allowed. */
@@ -43,13 +47,29 @@ function toDto(row: repo.ClientRow) {
   };
 }
 
+/**
+ * The invoice recipients, as columns. Cc drops duplicates and the main address
+ * itself, so nobody is sent the same invoice twice. Omitted keys are left alone.
+ */
+function recipientColumns(
+  input: { email?: string | null; ccEmails?: string[] },
+  currentMain: string | null,
+) {
+  const main = input.email !== undefined ? input.email : currentMain;
+  return {
+    ...(input.email !== undefined ? { email: input.email } : {}),
+    ...(input.ccEmails !== undefined
+      ? { ccEmails: [...new Set(input.ccEmails)].filter((e) => e !== main) }
+      : {}),
+  };
+}
+
 /** Explicit nulls, not `undefined` — Prisma treats undefined as "leave alone". */
 function addressColumns(address: ClientAddressInput | null) {
   if (address === null) {
     return {
       contactName: null,
       phone: null,
-      email: null,
       line1: null,
       city: null,
       province: null,
@@ -62,7 +82,6 @@ function addressColumns(address: ClientAddressInput | null) {
   return {
     contactName: address.contactName ?? null,
     phone: address.phone ?? null,
-    email: address.email ?? null,
     line1: address.line1,
     city: address.city,
     province: address.province ?? null,
@@ -106,6 +125,7 @@ export async function createClient(input: CreateClientInput) {
     await repo.create({
       name: input.name,
       code: input.code,
+      ...recipientColumns(input, null),
       ...(input.address !== undefined ? addressColumns(input.address) : {}),
     }),
   );
@@ -131,6 +151,7 @@ export async function updateClient(id: string, input: UpdateClientInput) {
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.code !== undefined ? { code: input.code } : {}),
       ...(input.active !== undefined ? { active: input.active } : {}),
+      ...recipientColumns(input, existing.email),
       ...(input.address !== undefined ? addressColumns(input.address) : {}),
     }),
   );

@@ -65,8 +65,9 @@ export const invoiceListSelect = {
       name: true,
       code: true,
       taxExempt: true,
-      // Pre-fills the To box when the invoice is emailed.
+      // Pre-fill the To and Cc boxes when the invoice is emailed.
       email: true,
+      ccEmails: true,
       // The printed bill-to block. Taken live rather than snapshotted: an
       // address correction should show on a reprint, unlike the money.
       line1: true,

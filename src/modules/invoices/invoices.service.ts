@@ -95,6 +95,7 @@ function toInvoiceDto(row: repo.InvoiceListRow | repo.InvoiceDetailRow) {
     billTo: {
       name: row.client.name,
       email: row.client.email,
+      ccEmails: row.client.ccEmails,
       line1: row.client.line1,
       cityLine: [row.client.city, row.client.postcode, row.client.province]
         .filter(Boolean)

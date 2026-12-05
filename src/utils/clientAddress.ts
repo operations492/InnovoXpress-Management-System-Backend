@@ -10,7 +10,6 @@
 export type ClientAddressColumns = {
   contactName: string | null;
   phone: string | null;
-  email: string | null;
   line1: string | null;
   city: string | null;
   province: string | null;
@@ -23,7 +22,6 @@ export type ClientAddressColumns = {
 export type ClientAddressDto = {
   contactName: string | null;
   phone: string | null;
-  email: string | null;
   line1: string;
   city: string;
   province: string | null;
@@ -38,7 +36,6 @@ export function toClientAddress(row: ClientAddressColumns): ClientAddressDto | n
   return {
     contactName: row.contactName,
     phone: row.phone,
-    email: row.email,
     line1: row.line1,
     city: row.city,
     province: row.province,

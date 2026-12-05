@@ -26,7 +26,7 @@ const SQL_FILES = [
   'invoiceSends.sql',
   'rateCardHours.sql',
   'financeGuards.sql',
-  'fsaBoundaries.sql', 'billableDistance.sql', 'driverAppPassword.sql',
+  'fsaBoundaries.sql', 'billableDistance.sql', 'driverAppPassword.sql', 'clientCcEmails.sql',
 ];
 
 /**

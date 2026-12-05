@@ -82,7 +82,12 @@ model Client {
   // one prefills an order that cannot be routed or mapped.
   contactName  String?
   phone        String?
+  /// The customer's MAIN email: invoices are sent To this address by default.
+  /// Independent of the pickup address (a customer may have one without the other).
   email        String?
+  /// Extra invoice recipients, filled into Cc when an invoice is sent.
+  /// Added by prisma/sql/clientCcEmails.sql.
+  ccEmails     String[] @default([])
   line1        String?
   city         String?
   /// Two-letter province/territory code ("ON", "BC") — the same closed set the

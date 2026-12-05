@@ -10,6 +10,7 @@ export const clientSelect = {
   contactName: true,
   phone: true,
   email: true,
+  ccEmails: true,
   line1: true,
   city: true,
   province: true,
