@@ -145,29 +145,30 @@ export function inAfterHours(at: Date | null, hours: HoursWindows): boolean {
 }
 
 /**
- * Which after-hours ranges decide this job: the customer's card, or the After
- * hours service's own.
+ * Which after-hours ranges decide this job: a rate card level's own, or the
+ * After Hour Charge's standard ones.
  *
- * Decided per half of the week, the same way a blank price on a card means
- * the standard price, so a card can move only its weekday range and still
- * inherit the standard weekend:
+ * `own` is the level's After Hour Charge row on the card (null with no card).
+ * It wins AS A WHOLE when it says anything at all — any end of either range,
+ * or `weekendAllDay` — and is otherwise "use the standard times". Never mixed
+ * half-and-half: a level that sets only a weekday range has, by its own
+ * account, no weekend after hours, rather than quietly inheriting the
+ * standard weekend.
  *
- * - weekday: the card's pair when both ends are set, else the service's;
- * - weekend: the card's whole weekend rule (all-day flag AND pair together)
- *   when the card says anything about weekends — `weekendAllDay`, or both ends
- *   of its weekend pair — else the service's. The flag and the pair travel as
- *   one, so a card's range is never mixed with the service's all-day flag.
+ * Whether a card level charges after hours at all is decided before this is
+ * asked (a level that does not list the charge never charges it); this only
+ * picks the times.
  */
-export function effectiveHours(service: HoursWindows, card: HoursWindows | null): HoursWindows {
-  const weekday = card?.weekdayFrom && card.weekdayTo ? card : service;
-  const weekend =
-    card && (card.weekendAllDay || (card.weekendFrom && card.weekendTo)) ? card : service;
+export function levelAfterHours(standard: HoursWindows, own: HoursWindows | null): HoursWindows {
+  const says = (h: HoursWindows) =>
+    h.weekendAllDay || Boolean(h.weekdayFrom || h.weekdayTo || h.weekendFrom || h.weekendTo);
+  const from = own && says(own) ? own : standard;
   return {
-    weekdayFrom: weekday.weekdayFrom,
-    weekdayTo: weekday.weekdayTo,
-    weekendFrom: weekend.weekendFrom,
-    weekendTo: weekend.weekendTo,
-    weekendAllDay: weekend.weekendAllDay,
+    weekdayFrom: from.weekdayFrom,
+    weekdayTo: from.weekdayTo,
+    weekendFrom: from.weekendFrom,
+    weekendTo: from.weekendTo,
+    weekendAllDay: from.weekendAllDay,
   };
 }
 
@@ -333,22 +334,38 @@ export async function priceConsignment(
   const extras: string[] = [...job.services.map((s) => s.additionalServiceId)];
 
   /* --- after hours ----------------------------------------------------- */
+  /*
+   * Which times, and whether to charge at all:
+   *
+   * - A card decides per service level. A level that lists the After Hour
+   *   Charge follows its own range there (or the standard times when it sets
+   *   none); a level that does NOT list it is never charged after hours —
+   *   leaving it off the level is how a customer is spared it.
+   * - No card: the After Hour Charge's standard times, charged at its standard
+   *   price (added as a system line in the hand-priced branch below).
+   *
+   * The requested times decide this, not the actual ones and not the moment
+   * the order was logged. A job booked for collection at 20:00 is an
+   * after-hours job whether or not the driver ran late, and a job booked
+   * inside hours is not one because the paperwork was typed at midnight.
+   *
+   * OR, charged once: a run that starts late and finishes later is still one
+   * trip, and billing both ends would charge twice for the same evening.
+   */
   const afterHours = await repo.findAfterHoursService();
   let afterHoursApplies = false;
   if (afterHours) {
-    /*
-     * The requested times decide this, not the actual ones and not the moment
-     * the order was logged. A job booked for collection at 20:00 is an
-     * after-hours job whether or not the driver ran late, and a job booked
-     * inside hours is not one because the paperwork was typed at midnight.
-     *
-     * OR, charged once: a run that starts late and finishes later is still one
-     * trip, and billing both ends would charge twice for the same evening.
-     */
-    const hours = effectiveHours(afterHours, card);
-    if (inAfterHours(job.pickupAfter, hours) || inAfterHours(job.deliverBefore, hours)) {
-      extras.push(afterHours.id);
+    let hours: HoursWindows | null = null;
+    if (!card) {
+      hours = levelAfterHours(afterHours, null);
+    } else if (job.serviceLevelId) {
+      const own = await repo.findLevelAfterHours(card.id, job.serviceLevelId);
+      hours = own ? levelAfterHours(afterHours, own) : null;
+    }
+    if (hours && (inAfterHours(job.pickupAfter, hours) || inAfterHours(job.deliverBefore, hours))) {
       afterHoursApplies = true;
+      // Priced by the quote from the level's row, as every added service is.
+      if (!extras.includes(afterHours.id)) extras.push(afterHours.id);
     }
   }
 
@@ -358,14 +375,16 @@ export async function priceConsignment(
    * invoice with no card attached (`rateCardId: null` is the marker), a $0
    * Base rate and each service the operator ticked at its standard price (or
    * $0 without one), all editable, and the operator types the rest in the
-   * invoice's price panel. Approval refuses while such a job is still at $0
-   * in total, so one cannot be billed for nothing by
-   * accident. Distance and waiting were still measured above, to price from.
-   * No postcode or service level is needed here: nothing is looked up.
+   * invoice's price panel. Approval refuses while such a job's carriage (base)
+   * is still at $0, so one cannot be billed for nothing by accident — the
+   * carriage, not the total, because the After Hour Charge below can make the
+   * total non-zero on its own. Distance and waiting were still measured above,
+   * to price from. No postcode or service level is needed here.
    *
-   * After hours is NOT listed: it is a system charge, which is never editable,
-   * and with no card there is no price for it. A warning says it applies; the
-   * operator adds it as a manual line if it is charged.
+   * After hours, when the booked times fall in the standard after-hours range,
+   * is added automatically at the After Hour Charge's standard price ($0 with
+   * a warning when it has none). It is a system charge, so like every
+   * system-added line it is not editable.
    */
   if (!card) {
     const enterByHand = 'no rate card, enter by hand';
@@ -396,6 +415,30 @@ export async function priceConsignment(
       }),
     ];
 
+    // The automatic After Hour Charge, unless the operator already ticked it
+    // (then it is their line, at the price above, and must not appear twice).
+    const afterHoursKey = afterHours ? `service:${afterHours.id}` : null;
+    const afterHoursStd = afterHours?.defaultRate ?? null;
+    if (afterHours && afterHoursApplies && !lines.some((l) => l.key === afterHoursKey)) {
+      lines.push({
+        kind: 'SERVICE',
+        key: `service:${afterHours.id}`,
+        label: afterHours.name,
+        detail:
+          afterHoursStd == null
+            ? 'booked outside business hours, no standard price'
+            : 'booked outside business hours, standard price, no rate card',
+        amount: afterHoursStd == null ? 0 : round2(Number(afterHoursStd)),
+        sortOrder: 10 + job.services.length,
+        editable: false,
+      });
+      if (afterHoursStd == null) {
+        warnings.push(
+          `Booked outside business hours, but ${afterHours.name} has no standard price, so it was added at $0. Add the charge as a manual line if it applies.`,
+        );
+      }
+    }
+
     // Tax exactly as `editLine` recomputes it, so the first hand edit does not
     // shift a total the operator never touched. No card means no levy.
     const serviceAmount = round2(lines.reduce((sum, l) => sum + l.amount, 0));
@@ -416,9 +459,6 @@ export async function priceConsignment(
     const handWarnings = [
       ...warnings,
       'No rate card: enter this job\'s base rate by hand on the invoice. Ticked services start at their standard price, or $0 where they have none.',
-      ...(afterHoursApplies
-        ? ['Booked outside business hours: add the after-hours charge as a manual line if it applies.']
-        : []),
     ];
     return {
       consignmentId: job.id,
@@ -439,6 +479,9 @@ export async function priceConsignment(
       ratingNotes: [
         `No active rate card for this customer on ${day}.`,
         'Priced by hand on the invoice.',
+        ...(afterHoursApplies && afterHours
+          ? [`Booked outside business hours: ${afterHours.name} added at its standard price.`]
+          : []),
         `Distance ${distanceKm ?? 'not measured'} km · waiting ${
           waitMinutes == null
             ? 'not measured'

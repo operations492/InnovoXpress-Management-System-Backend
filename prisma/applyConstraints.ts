@@ -24,9 +24,9 @@ const SQL_FILES = [
   'consignmentServices.sql',
   'walkIn.sql',
   'invoiceSends.sql',
-  'rateCardHours.sql',
+
   'financeGuards.sql',
-  'fsaBoundaries.sql', 'billableDistance.sql', 'driverAppPassword.sql', 'clientCcEmails.sql', 'invoiceBillTo.sql', 'ratingV2.sql',
+  'fsaBoundaries.sql', 'billableDistance.sql', 'driverAppPassword.sql', 'clientCcEmails.sql', 'invoiceBillTo.sql', 'ratingV2.sql', 'ratingV3.sql',
 ];
 
 /**

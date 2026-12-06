@@ -94,15 +94,8 @@ BEGIN
            "weekendFrom" = "weekendTo", "weekendTo" = "weekendFrom";
   END IF;
 
-  IF NOT EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'rate_cards' AND column_name = 'weekendAllDay'
-  ) THEN
-    ALTER TABLE public.rate_cards ADD COLUMN "weekendAllDay" BOOLEAN NOT NULL DEFAULT false;
-    UPDATE public.rate_cards
-       SET "weekdayFrom" = "weekdayTo", "weekdayTo" = "weekdayFrom",
-           "weekendFrom" = "weekendTo", "weekendTo" = "weekendFrom";
-  END IF;
+  -- (Card-wide hours were converted here once; ratingV3.sql has since retired
+  -- them in favour of per-service-level times, so later runs leave them alone.)
 END $$;
 
 -- All day and a weekend range are alternatives, never both.
@@ -114,13 +107,6 @@ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
-DO $$
-BEGIN
-  ALTER TABLE public.rate_cards
-    ADD CONSTRAINT rate_cards_weekend_all_day_ck
-    CHECK (NOT "weekendAllDay" OR ("weekendFrom" IS NULL AND "weekendTo" IS NULL));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
 
 -- 4. Waiting -------------------------------------------------------------------
 ALTER TABLE public.consignments DROP COLUMN IF EXISTS "waitBasis";

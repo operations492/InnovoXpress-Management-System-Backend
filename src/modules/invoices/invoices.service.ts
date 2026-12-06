@@ -894,14 +894,16 @@ export async function approveInvoice(id: string, actorId: string) {
   if (row.lines.length === 0) {
     throw AppError.conflict('An invoice with no jobs on it cannot be approved.');
   }
-  // A job added with no rate card goes on at $0 for a person to price. Locking
-  // it at $0 would bill the customer nothing for real work.
-  const unpriced = row.lines.filter((l) => l.rateCardId === null && Number(l.grandTotal) === 0);
+  // A job added with no rate card goes on with its carriage at $0 for a person
+  // to price. Locking it there would bill the customer nothing for the work
+  // itself. The CARRIAGE (base) is checked, not the total: an automatic After
+  // Hour Charge can make the total non-zero while the job is still unpriced.
+  const unpriced = row.lines.filter((l) => l.rateCardId === null && Number(l.baseAmount) === 0);
   if (unpriced.length > 0) {
     throw AppError.conflict(
       `${unpriced.map((l) => l.consignment.orderNo).join(', ')} ${
         unpriced.length === 1 ? 'has' : 'have'
-      } no rate card and no price yet. Enter the price${unpriced.length === 1 ? '' : 's'} before approving.`,
+      } no rate card and no base price yet. Price ${unpriced.length === 1 ? 'it' : 'them'} by hand before approving.`,
     );
   }
 

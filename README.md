@@ -914,23 +914,33 @@ network call, and a pre-flight read rejects a wrong status before the upload sta
   Freight items stay in the catalogue, on orders, on the paperwork and in the rate-card editor's Step 2
   for reference, but never change a price or take part in the lookup. `PUT /api/rate-cards/:id/rates`
   and the quote no longer take `freightItemId`; a successful quote returns `freeWaitMinutes`.
-- **Additional-service prices are set per service level inside a card.** `rate_card_services` carries
-  `serviceLevelId`, unique on `(rateCardId, serviceLevelId, additionalServiceId)`. No row → the
-  service's standard `defaultRate`; priced nowhere → 0 with a warning. There is no card-wide extras list.
-  - `GET /api/rate-cards/:id/services?serviceLevelId=` — that level's extra prices on the card.
-  - `PUT /api/rate-cards/:id/services` `{ serviceLevelId, prices: [{ additionalServiceId, rate | null }] }`
-    — one transaction; `null` sends that service back to its standard rate.
-  - `DELETE /api/rate-cards/:id/service-levels/:serviceLevelId` — removes that level's route rates and
-    extra prices from the card, in one transaction. The old `DELETE /:id/services/:serviceId` is gone.
-- **After-hours times are the after-hours range itself**, not working hours — on the After hours
-  additional service, and as a per-card override: `weekdayFrom`/`weekdayTo`, `weekendFrom`/`weekendTo`
-  (`"HH:MM"`) and `weekendAllDay`. A range may cross midnight (`22:00–08:00`); its start minute is after
-  hours and its end minute is not (22:00 is charged, 08:00 is not). Each pair is both-or-neither, and
-  `weekendAllDay` makes all of Saturday and Sunday after hours with the weekend pair empty (a CHECK).
-  Weekday uses the card's range if set, else the service's; weekend uses the card's (all-day or range)
-  if it sets either, else the service's. The charge is added **once** if the requested `pickupAfter`
-  **or** `deliverBefore` falls after hours. Rows saved as working hours before this were converted by
-  swapping from/to in `prisma/sql/ratingV2.sql`, guarded to run once.
+- **Additional services are added per service level inside a card.** A `rate_card_services` row means
+  "this service is added to this level on this card, at this price"; unique on
+  `(rateCardId, serviceLevelId, additionalServiceId)`. A service ticked on an order but not added to its
+  level charges its standard `defaultRate`; priced nowhere → 0 with a warning. There is no card-wide list.
+  A level is on a card while it has a zone price **or** an added service.
+  - `GET /api/rate-cards/:id` returns `services`: every added row, with the service's standard price and
+    times and the level's own `hours` (null = standard).
+  - `GET /api/rate-cards/:id/services?serviceLevelId=` — every active service with this level's price.
+  - `PUT /api/rate-cards/:id/services` `{ serviceLevelId, services: [{ additionalServiceId, rate, hours? }] }`
+    **replaces** that level's whole list in one transaction (empty = remove all) and returns it. `hours`
+    is accepted only on the After Hour Charge (400 otherwise). Works for a level with no zone price.
+  - `DELETE /api/rate-cards/:id/rates/:rateId` deletes only that price; the level keeps its services.
+  - `DELETE /api/rate-cards/:id/service-levels/:serviceLevelId` — removes that level's zone prices and
+    added services together.
+- **After-hours times are the after-hours range itself**, not working hours: `weekdayFrom`/`weekdayTo`,
+  `weekendFrom`/`weekendTo` (`"HH:MM"`) and `weekendAllDay`. A range may cross midnight
+  (`22:00–08:00`); its start minute is after hours and its end minute is not (22:00 is charged, 08:00 is
+  not). Each pair is both-or-neither, and `weekendAllDay` makes all of Saturday and Sunday after hours
+  with the weekend pair empty (a CHECK). The **standard** times live on the After Hour Charge service;
+  a service level on a card may set **its own** on its After Hour Charge row (`prisma/sql/ratingV3.sql`),
+  which replace the standard ones as a whole (`levelAfterHours`). There are **no card-wide times** any
+  more. Who is charged:
+  - **Client with a rate card:** only if the job's service level has **added** the After Hour Charge —
+    then at that level's times (or the standard times) and that level's price. Not added → not charged.
+  - **Client with no rate card:** standard times; when inside, an automatic, non-editable After Hour
+    Charge line at the standard price. Approval then checks the job's **base** is still $0, not its total.
+  The charge is added **once** if the requested `pickupAfter` **or** `deliverBefore` falls after hours.
 - **Waiting is pickup + delivery combined**, with the rate's free minutes taken off once per job:
   60 + 40 = 100 min, 50 free → 50 charged. A stop's wait runs from the newest "arrived" event to that
   stop's proof (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf`. `invoice_lines.waitMinutes` is
@@ -1039,7 +1049,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql`, in that order, idempotently, over `pg` |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql`, in that order, idempotently, over `pg` |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
 | `test` / `test:watch` | Vitest, serial (`fileParallelism: false`), 30 s timeouts |
 | `prisma:migrate`, `prisma:deploy` | present but unused — the project does not keep migrations |
@@ -1088,9 +1098,11 @@ prisma/
   sql/map.sql               is_ops_user(), dispatch:tasks policy, invalidation triggers
   sql/positions.sql         dispatch:drivers policy, position broadcast trigger
   sql/routes.sql            route constraints, one-active index, lockdown
-  sql/ratingV2.sql          rating v2 (see Rating): rates and extras keyed by service level, the
-                            after-hours CHECKs, and the one-time working-hours → range from/to swap
-  applyConstraints.ts       applies the SQL files in order (ratingV2.sql last)
+  sql/ratingV2.sql          rating v2 (see Rating): rates and additional services keyed by service
+                            level, the after-hours CHECKs, the one-time working-hours → range swap
+  sql/ratingV3.sql          after-hours times per service level (on rate_card_services); card-wide
+                            times dropped
+  applyConstraints.ts       applies the SQL files in order (ratingV3.sql last)
   seed.ts                   destructive rebuild
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
   seedBuildings.ts          +72 orders at 58 real GTA buildings (BLD-), --clean

@@ -474,8 +474,27 @@ export function findActiveCardFor(clientId: string, on: Date) {
       levyPct: true,
       currency: true,
       zoneListId: true,
-      // This customer's own after-hours ranges, if any (blank = the service's).
-      // The ranges ARE the after-hours time, not the working day.
+    },
+  });
+}
+
+/**
+ * The After Hour Charge as this card adds it to one service level, or null
+ * when the level does not list it — which on a card means "never charge after
+ * hours on this level". The row's own ranges are the level's after-hours time;
+ * all empty (and `weekendAllDay` false) means "use the service's standard
+ * times" (see `levelAfterHours`). `rate` is the card's price for it.
+ */
+export function findLevelAfterHours(rateCardId: string, serviceLevelId: string) {
+  return prisma.rateCardService.findFirst({
+    where: {
+      rateCardId,
+      serviceLevelId,
+      additionalService: { trigger: 'AFTER_HOURS', active: true },
+    },
+    orderBy: { id: 'asc' },
+    select: {
+      rate: true,
       weekdayFrom: true,
       weekdayTo: true,
       weekendFrom: true,
@@ -487,7 +506,9 @@ export function findActiveCardFor(clientId: string, on: Date) {
 
 /**
  * The charge the system adds itself when a job is booked inside an
- * after-hours range, with the standard ranges a card may override.
+ * after-hours range: its standard ranges (used with no card, or by a card
+ * level that lists it without times of its own) and its standard price (what
+ * a job with no rate card is charged for it).
  */
 export function findAfterHoursService() {
   return prisma.additionalService.findFirst({
@@ -495,6 +516,7 @@ export function findAfterHoursService() {
     select: {
       id: true,
       name: true,
+      defaultRate: true,
       weekdayFrom: true,
       weekdayTo: true,
       weekendFrom: true,

@@ -216,14 +216,17 @@ logged.
 - **A route rate is service level + delivery zone only.** `route_rates` is unique on `(rateCardId,
   serviceLevelId, toZoneId)`; the pickup zone does not price. Freight items stay on orders, paperwork
   and the rate-card editor for reference but never change a price or take part in the lookup.
-- **Extras are priced per service level inside a card.** `rate_card_services` is unique on
-  `(rateCardId, serviceLevelId, additionalServiceId)`; no row → the service's standard `defaultRate`;
-  priced nowhere → 0 with a warning. There is no card-wide extras list.
+- **Additional services are added per service level inside a card.** `rate_card_services` is unique on
+  `(rateCardId, serviceLevelId, additionalServiceId)`; a ticked service not added to the level charges
+  its standard `defaultRate`; priced nowhere → 0 with a warning. `PUT /:id/services` replaces a level's
+  whole list. There is no card-wide list.
 - **After-hours times are the after-hours range, not working hours** (`weekdayFrom/To`,
-  `weekendFrom/To`, `weekendAllDay`, on the After hours service and as a card override). A range may
-  cross midnight; its start minute is after hours, its end minute is not (22:00–08:00 charges 22:00,
-  not 08:00). The card's weekday range wins if set; its weekend (all-day or range) wins if it sets
-  either. Charged once if `pickupAfter` **or** `deliverBefore` falls after hours.
+  `weekendFrom/To`, `weekendAllDay`). A range may cross midnight; its start minute is after hours, its
+  end minute is not (22:00–08:00 charges 22:00, not 08:00). Standard times are on the After Hour Charge
+  service; a level's After Hour Charge row on a card may carry its own (`ratingV3.sql`), replacing them
+  as a whole. **No card-wide times.** With a rate card, after hours is charged **only** on levels that
+  added the After Hour Charge; with no rate card, an automatic line at the standard times and price.
+  Charged once if `pickupAfter` **or** `deliverBefore` falls after hours.
 - **Waiting is pickup + delivery combined**, free minutes taken off once per job (60 + 40 = 100, 50
   free → 50 charged). A stop's wait runs from the newest "arrived" event to that stop's proof
   (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf` in `pricing.service.ts`.
@@ -278,8 +281,8 @@ logged.
   with pickups, assignments and service levels). `npm run seed` deletes both.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
-  ratingV2.sql` (`waitBasis.sql` is gone). `ratingV2.sql` swaps stored working hours into after-hours
-  ranges and is guarded to do it once. `constraints.sql` revokes across the whole schema, and
+  ratingV2.sql → ratingV3.sql` (`waitBasis.sql` and `rateCardHours.sql` are gone). `ratingV2.sql` swaps
+  stored working hours into after-hours ranges and is guarded to do it once. `constraints.sql` revokes across the whole schema, and
   `positions.sql` calls `is_ops_user()` which `map.sql` creates. The `db:chat`, `db:map`, `db:positions`
   and `db:routes` npm scripts all run the same applier.
 - **The POD GPS columns were applied by hand**, not by `db:push`. `proofs_of_delivery` gained

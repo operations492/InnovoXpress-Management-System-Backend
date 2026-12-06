@@ -26,6 +26,9 @@ const CARD_NAME = 'Northwind Pharma — Standard';
 /** 27.5%, the rate the real Innovo invoices carry. */
 const LEVY_PCT = 27.5;
 
+/** This customer's flat After Hour Charge on the demo's service level. */
+const AFTER_HOURS_RATE = 35;
+
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -265,16 +268,8 @@ async function main() {
       active: true,
       levyPct: LEVY_PCT,
       currency: 'CAD',
-      /*
-       * The card's own after-hours window. Rating v2 stores the AFTER-HOURS
-       * range itself (it may cross midnight), not the working day: weekdays
-       * 18:00 → 08:00, and the whole weekend. Job 2's 21:00 collection falls
-       * inside it, which is what puts the After Hours charge on its line.
-       * `weekendAllDay` means the weekend pair stays null (CHECK in ratingV2.sql).
-       */
-      weekdayFrom: '18:00',
-      weekdayTo: '08:00',
-      weekendAllDay: true,
+      // No after-hours window here: rating v3 keeps it on the card's After
+      // Hour Charge row for each service level (see below).
     },
   });
 
@@ -338,6 +333,49 @@ async function main() {
       });
     }
   }
+
+  /*
+   * The After Hour Charge, added to the demo's service level.
+   *
+   * A card charges after hours only on levels that added it, so without this
+   * row job 2 would carry no After Hours line at all. The row also holds this
+   * level's own after-hours range — the AFTER-HOURS range itself (it may cross
+   * midnight), not the working day: weekdays 18:00 → 08:00 and the whole
+   * weekend. Job 2's 21:00 collection falls inside it. `weekendAllDay` means
+   * the weekend pair stays null (CHECK in ratingV3.sql).
+   *
+   * The catalogue row is found by trigger, not name: the quote does the same,
+   * and only one AFTER_HOURS service may exist. It is created only if
+   * `seedCatalogues.ts` has not run, and `--clean` leaves it alone like the
+   * rest of the catalogue; this card's row goes with the card (Cascade).
+   */
+  const afterHours =
+    (await prisma.additionalService.findFirst({
+      where: { trigger: 'AFTER_HOURS' },
+      select: { id: true, name: true },
+    })) ??
+    (await prisma.additionalService.create({
+      data: {
+        name: 'After Hour Charge',
+        defaultRate: AFTER_HOURS_RATE,
+        trigger: 'AFTER_HOURS',
+        active: true,
+        sortOrder: 10 + SERVICES.length,
+      },
+      select: { id: true, name: true },
+    }));
+
+  await prisma.rateCardService.create({
+    data: {
+      rateCardId: card.id,
+      serviceLevelId: serviceLevel.id,
+      additionalServiceId: afterHours.id,
+      rate: AFTER_HOURS_RATE,
+      weekdayFrom: '18:00',
+      weekdayTo: '08:00',
+      weekendAllDay: true,
+    },
+  });
 
   /* --- the two delivered jobs -------------------------------------------- */
   const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -443,7 +481,10 @@ async function main() {
   console.log(`  customer   ${CLIENT_NAME} (${CLIENT_CODE})`);
   console.log(`  zone list  ${LIST_NAME} — ${ZONES.map((z) => z.name).join(', ')}`);
   console.log(
-    `  rate card  ${CARD_NAME} — levy ${LEVY_PCT}%, ${serviceLevel.name}, after hours weekdays 18:00→08:00 + all weekend`,
+    `  rate card  ${CARD_NAME} — levy ${LEVY_PCT}%, ${serviceLevel.name}`,
+  );
+  console.log(
+    `  after hrs  ${afterHours.name} $${AFTER_HOURS_RATE.toFixed(2)} on ${serviceLevel.name} — weekdays 18:00→08:00 + all weekend`,
   );
   console.log(
     `  services   ${SERVICES.filter((s) => s.cardRate !== null)

@@ -10,7 +10,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   combinedWait,
-  effectiveHours,
+  levelAfterHours,
   inAfterHours,
   type HoursWindows,
 } from '../src/modules/invoices/pricing.service.js';
@@ -71,27 +71,31 @@ describe('inAfterHours', () => {
   });
 });
 
-describe('effectiveHours', () => {
-  const service: HoursWindows = { ...overnight, weekendAllDay: true };
+describe('levelAfterHours', () => {
+  // The standard times live on the After Hour Charge; a service level on a rate
+  // card may set its own. Own times replace the standard ones as a whole.
+  const standard: HoursWindows = { ...overnight, weekendAllDay: true };
 
-  it('uses the service times when the card sets none', () => {
-    expect(effectiveHours(service, NONE)).toEqual(service);
-    expect(effectiveHours(service, null)).toEqual(service);
+  it('uses the standard times when the level sets none', () => {
+    expect(levelAfterHours(standard, null)).toEqual(standard);
+    expect(levelAfterHours(standard, NONE)).toEqual(standard);
   });
 
-  it("lets the card's weekday range win on its own", () => {
-    const card: HoursWindows = { ...NONE, weekdayFrom: '20:00', weekdayTo: '06:00' };
-    const eff = effectiveHours(service, card);
+  it("uses the level's own times as a whole", () => {
+    const own: HoursWindows = { ...NONE, weekdayFrom: '20:00', weekdayTo: '06:00' };
+    const eff = levelAfterHours(standard, own);
     expect([eff.weekdayFrom, eff.weekdayTo]).toEqual(['20:00', '06:00']);
-    expect(eff.weekendAllDay).toBe(true); // weekend still the service's
+    // Not half-and-half: the level set no weekend rule, so its weekend is not after hours.
+    expect(eff.weekendAllDay).toBe(false);
+    expect(inAfterHours(sat('12:00'), eff)).toBe(false);
+    expect(inAfterHours(sat('12:00'), standard)).toBe(true);
   });
 
-  it("lets the card's weekend range replace the service's all-day weekend", () => {
-    const card: HoursWindows = { ...NONE, weekendFrom: '17:00', weekendTo: '09:00' };
-    const eff = effectiveHours(service, card);
-    expect(eff.weekendAllDay).toBe(false);
-    expect([eff.weekendFrom, eff.weekendTo]).toEqual(['17:00', '09:00']);
-    expect([eff.weekdayFrom, eff.weekdayTo]).toEqual(['22:00', '08:00']);
+  it('counts an all-day weekend alone as own times', () => {
+    const own: HoursWindows = { ...NONE, weekendAllDay: true };
+    const eff = levelAfterHours({ ...overnight }, own);
+    expect(eff.weekendAllDay).toBe(true);
+    expect(eff.weekdayFrom).toBeNull();
   });
 });
 

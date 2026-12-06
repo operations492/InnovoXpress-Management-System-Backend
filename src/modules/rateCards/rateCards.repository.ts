@@ -13,11 +13,6 @@ export const cardSelect = {
   active: true,
   memo: true,
   levyPct: true,
-  weekdayFrom: true,
-  weekdayTo: true,
-  weekendFrom: true,
-  weekendTo: true,
-  weekendAllDay: true,
   createdAt: true,
   updatedAt: true,
   client: { select: { id: true, name: true, code: true } },
@@ -195,23 +190,17 @@ export function findRateByRoute(key: {
 }
 
 /**
- * Delete one zone price. If it was the level's last price on this card, the
- * level is no longer on the card, so its extra prices go in the same
- * transaction — otherwise they would linger, invisible in the editor, and
- * silently come back the day someone re-adds the level.
+ * Delete one zone price, and nothing else. A level stays on the card while it
+ * still has additional services; taking the whole level off is
+ * `deleteServiceLevelFromCard`.
  */
-export function deleteRate(rateId: string, rateCardId: string, serviceLevelId: string) {
-  return prisma.$transaction(async (tx) => {
-    await tx.routeRate.delete({ where: { id: rateId }, select: { id: true } });
-    const left = await tx.routeRate.count({ where: { rateCardId, serviceLevelId } });
-    if (left === 0) await tx.rateCardService.deleteMany({ where: { rateCardId, serviceLevelId } });
-  });
+export function deleteRate(rateId: string) {
+  return prisma.routeRate.delete({ where: { id: rateId }, select: { id: true } });
 }
 
 /**
- * Take one service level off a card: its rates and its extra prices together,
- * in one transaction, so the card is never left pricing extras for a level it
- * no longer carries (or the other way round).
+ * Take one service level off a card: its rates and its additional services
+ * together, in one transaction, so the card is never left with half a level.
  */
 export async function deleteServiceLevelFromCard(
   rateCardId: string,
@@ -226,10 +215,63 @@ export async function deleteServiceLevelFromCard(
 
 /* ------------------------------------------------- additional services */
 
+/** The five after-hours fields, as stored on both the service and a card row. */
+const hoursSelect = {
+  weekdayFrom: true,
+  weekdayTo: true,
+  weekendFrom: true,
+  weekendTo: true,
+  weekendAllDay: true,
+} as const;
+
+/**
+ * One additional service added to one service level on a card: this customer's
+ * price, the level's own after-hours range (After Hour Charge only), and the
+ * service itself with its standard price and standard times beside them.
+ */
+export const cardLevelServiceSelect = {
+  id: true,
+  serviceLevelId: true,
+  rate: true,
+  ...hoursSelect,
+  additionalService: {
+    select: {
+      id: true,
+      name: true,
+      trigger: true,
+      defaultRate: true,
+      ...hoursSelect,
+    },
+  },
+} satisfies Prisma.RateCardServiceSelect;
+
+export type CardLevelServiceRow = Prisma.RateCardServiceGetPayload<{
+  select: typeof cardLevelServiceSelect;
+}>;
+
+/**
+ * Every additional service added to a level on this card — all levels, or one —
+ * ordered by service level name, then by the service's own list order.
+ */
+export function listCardLevelServices(
+  rateCardId: string,
+  serviceLevelId?: string,
+): Promise<CardLevelServiceRow[]> {
+  return prisma.rateCardService.findMany({
+    where: { rateCardId, ...(serviceLevelId ? { serviceLevelId } : {}) },
+    select: cardLevelServiceSelect,
+    orderBy: [
+      { serviceLevel: { name: 'asc' } },
+      { additionalService: { sortOrder: 'asc' } },
+      { additionalService: { name: 'asc' } },
+    ],
+  });
+}
+
 /**
  * Every live additional service, with this card's price on this service level
- * attached where one exists. One query rather than two lists the caller has to
- * stitch together, and it is the shape the editor's dialog renders directly.
+ * attached where the level has added it. One query rather than two lists the
+ * caller has to stitch together.
  */
 export function listServicesForCard(rateCardId: string, serviceLevelId: string) {
   return prisma.additionalService.findMany({
@@ -251,43 +293,56 @@ export function listServicesForCard(rateCardId: string, serviceLevelId: string) 
 
 export type ServiceForCardRow = Awaited<ReturnType<typeof listServicesForCard>>[number];
 
+/** One row of a level's list, ready to write: the five hours fields always set. */
+export interface CardLevelServiceWrite {
+  additionalServiceId: string;
+  rate: number;
+  weekdayFrom: string | null;
+  weekdayTo: string | null;
+  weekendFrom: string | null;
+  weekendTo: string | null;
+  weekendAllDay: boolean;
+}
+
 /**
- * Save several extra prices for one card and level in one transaction: a
- * number is written (created or replaced), a null removes the row so the
- * service falls back to its standard price. All of them land or none do.
+ * Replace the additional services added to one level on one card, in one
+ * transaction: anything on the level that is not in the list is deleted, and
+ * every listed service is created or overwritten with its price and hours. An
+ * empty list empties the level. All of it lands or none of it does.
  */
 export async function putCardServices(
   rateCardId: string,
   serviceLevelId: string,
-  prices: { additionalServiceId: string; rate: number | null }[],
+  rows: CardLevelServiceWrite[],
 ): Promise<void> {
-  await prisma.$transaction(
-    prices.map(({ additionalServiceId, rate }) =>
-      rate === null
-        ? prisma.rateCardService.deleteMany({
-            where: { rateCardId, serviceLevelId, additionalServiceId },
-          })
-        : prisma.rateCardService.upsert({
-            where: {
-              rateCardId_serviceLevelId_additionalServiceId: {
-                rateCardId,
-                serviceLevelId,
-                additionalServiceId,
-              },
-            },
-            create: { rateCardId, serviceLevelId, additionalServiceId, rate },
-            update: { rate },
-            select: { id: true },
-          }),
+  const keep = rows.map((r) => r.additionalServiceId);
+  await prisma.$transaction([
+    // `notIn: []` matches every row, which is exactly "an empty list empties the level".
+    prisma.rateCardService.deleteMany({
+      where: { rateCardId, serviceLevelId, additionalServiceId: { notIn: keep } },
+    }),
+    ...rows.map(({ additionalServiceId, ...values }) =>
+      prisma.rateCardService.upsert({
+        where: {
+          rateCardId_serviceLevelId_additionalServiceId: {
+            rateCardId,
+            serviceLevelId,
+            additionalServiceId,
+          },
+        },
+        create: { rateCardId, serviceLevelId, additionalServiceId, ...values },
+        update: values,
+        select: { id: true },
+      }),
     ),
-  );
+  ]);
 }
 
-/** Which of these additional service ids exist at all. */
+/** Which of these additional service ids exist at all, and what decides each. */
 export function findAdditionalServicesByIds(ids: string[]) {
   return prisma.additionalService.findMany({
     where: { id: { in: ids } },
-    select: { id: true, name: true, active: true },
+    select: { id: true, name: true, active: true, trigger: true },
   });
 }
 

@@ -1181,16 +1181,8 @@ model RateCard {
   /// Stored as a percentage (50 means 50%), 0 means the card carries no levy.
   levyPct Decimal @default(0) @db.Decimal(5, 2)
 
-  /// This customer's AFTER-HOURS range for the After hours charge, "HH:MM",
-  /// same meaning as on AdditionalService (may cross midnight; start inside, end
-  /// not). A null pair means the After hours service's own range for those days,
-  /// the way a blank price means the standard price. The weekend is the card's
-  /// own when `weekendAllDay` is set or its weekend pair is (ratingV2.sql).
-  weekdayFrom   String?
-  weekdayTo     String?
-  weekendFrom   String?
-  weekendTo     String?
-  weekendAllDay Boolean @default(false)
+  // After-hours times are not set per card: each service level's After Hour
+  // Charge row carries its own (RateCardService, prisma/sql/ratingV3.sql).
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1251,16 +1243,28 @@ model RateCardService {
   rateCardId String
   rateCard   RateCard @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
 
-  /// Extras are priced per service level: a truck after hours is not a car after hours.
+  /// Additional services are added per service level: a truck after hours is not
+  /// a car after hours. A row means "added to this level, at this price".
   serviceLevelId String
   serviceLevel   ServiceLevel @relation(fields: [serviceLevelId], references: [id], onDelete: Cascade)
 
   additionalServiceId String
   additionalService   AdditionalService @relation(fields: [additionalServiceId], references: [id], onDelete: Restrict)
 
-  /// This customer's flat price for this service level. Null is never stored: the row is deleted
-  /// instead, so 'same as standard' has exactly one representation.
+  /// This customer's flat price for this service level. A service not added to
+  /// the level charges its standard price — except the After Hour Charge, which
+  /// a card charges only on levels that added it.
   rate Decimal @db.Decimal(12, 2)
+
+  /// After Hour Charge only: this level's own after-hours range (same meaning as
+  /// on AdditionalService — may cross midnight, start inside, end not). All empty
+  /// = use the standard times from the After Hour Charge. Other services keep
+  /// these empty (API rule). CHECKs in prisma/sql/ratingV3.sql.
+  weekdayFrom   String?
+  weekdayTo     String?
+  weekendFrom   String?
+  weekendTo     String?
+  weekendAllDay Boolean @default(false)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

@@ -52,12 +52,6 @@ export const updateRateCardSchema = z
     memo: memo.nullable().optional(),
     active: z.boolean().optional(),
     levyPct: percent.optional(),
-    /**
-     * This customer's after-hours ranges for the After hours charge, replaced
-     * wholesale. A null range (or `hours: null`) means the After hours
-     * service's own range is used.
-     */
-    hours: afterHoursSchema.nullable().optional(),
   })
   .strict()
   .refine((v) => Object.keys(v).length > 0, { message: 'Nothing to update' });
@@ -82,38 +76,40 @@ export const putRouteRateSchema = z
   })
   .strict();
 
-/** The extras dialog is opened for one service level at a time. */
+/** The additional-services dialog is opened for one service level at a time. */
 export const listCardServicesQuerySchema = z
   .object({ serviceLevelId: z.string().min(1) })
   .strict();
 
 /**
- * One customer's flat prices for additional services on one service level,
- * saved together.
+ * The whole list of additional services added to one service level on this
+ * card, each at this customer's price. It REPLACES the level's list: a service
+ * left out is taken off the level (and so charges its standard price again if
+ * ticked on an order), and an empty list takes every one off.
  *
- * `rate` is nullable, and sending null is how a card goes back to the catalogue
- * price: the row is deleted rather than stored as a null, so "same as
- * standard" has one representation.
+ * `hours` is the level's own after-hours range and belongs to the After Hour
+ * Charge only; null, absent, or a range with nothing set means "use the
+ * standard times on the After Hour Charge itself".
  */
 export const putCardServicesSchema = z
   .object({
     serviceLevelId: z.string().min(1),
-    prices: z
+    services: z
       .array(
         z
           .object({
             additionalServiceId: z.string().min(1),
-            rate: amount.nullable(),
+            rate: amount,
+            hours: afterHoursSchema.nullable().optional(),
           })
           .strict(),
       )
-      .min(1, 'Send at least one price')
-      .max(100, 'Send at most 100 prices at a time'),
+      .max(100, 'Send at most 100 additional services at a time'),
   })
   .strict()
   .refine(
-    (v) => new Set(v.prices.map((p) => p.additionalServiceId)).size === v.prices.length,
-    { message: 'Each additional service can appear only once', path: ['prices'] },
+    (v) => new Set(v.services.map((s) => s.additionalServiceId)).size === v.services.length,
+    { message: 'Each additional service can appear only once', path: ['services'] },
   );
 
 /**

@@ -44,18 +44,6 @@ function toCardDto(row: repo.CardRow) {
     memo: row.memo,
     // Prisma hands Decimal back as an object; the API has always spoken numbers.
     levyPct: Number(row.levyPct),
-    /**
-     * This customer's after-hours ranges (the ranges themselves, not working
-     * hours). A null weekday pair uses the After hours service's own; the
-     * weekend uses the service's unless `weekendAllDay` or a weekend pair is set.
-     */
-    hours: {
-      weekdayFrom: row.weekdayFrom,
-      weekdayTo: row.weekdayTo,
-      weekendFrom: row.weekendFrom,
-      weekendTo: row.weekendTo,
-      weekendAllDay: row.weekendAllDay,
-    },
     rateCount: row._count.rates,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -90,10 +78,21 @@ async function cardOr404(id: string) {
   return row;
 }
 
+/**
+ * The card, every zone rate on it, and every additional service added to any
+ * of its service levels — the whole editor in one read.
+ */
 export async function getRateCard(id: string) {
   const card = await cardOr404(id);
-  const rates = await repo.listRates(id, {});
-  return { ...toCardDto(card), rates: rates.map(toRateDto) };
+  const [rates, services] = await Promise.all([
+    repo.listRates(id, {}),
+    repo.listCardLevelServices(id),
+  ]);
+  return {
+    ...toCardDto(card),
+    rates: rates.map(toRateDto),
+    services: services.map(toCardLevelServiceDto),
+  };
 }
 
 async function assertNoOverlap(
@@ -134,25 +133,6 @@ export async function createRateCard(input: CreateRateCardInput) {
   );
 }
 
-/**
- * The five after-hours fields, always written together: `hours` is replaced
- * wholesale, and `hours: null` puts the card back on the service's standard
- * ranges (no ranges of its own, weekend not all day).
- *
- * A weekend that is after hours all day has no weekend range — the database
- * refuses both at once — so the pair is cleared rather than stored beside it.
- */
-function hoursData(hours: UpdateRateCardInput['hours']) {
-  const allDay = hours?.weekendAllDay ?? false;
-  return {
-    weekdayFrom: hours?.weekdayFrom ?? null,
-    weekdayTo: hours?.weekdayTo ?? null,
-    weekendFrom: allDay ? null : (hours?.weekendFrom ?? null),
-    weekendTo: allDay ? null : (hours?.weekendTo ?? null),
-    weekendAllDay: allDay,
-  };
-}
-
 export async function updateRateCard(id: string, input: UpdateRateCardInput) {
   const existing = await cardOr404(id);
 
@@ -190,7 +170,6 @@ export async function updateRateCard(id: string, input: UpdateRateCardInput) {
       ...(input.memo !== undefined ? { memo: input.memo } : {}),
       ...(input.active !== undefined ? { active: input.active } : {}),
       ...(input.levyPct !== undefined ? { levyPct: input.levyPct } : {}),
-      ...(input.hours !== undefined ? hoursData(input.hours) : {}),
     }),
   );
 }
@@ -215,7 +194,7 @@ export async function deleteRateCard(id: string) {
       `${card.name} cannot be deleted: ${why}. Switch it to Disabled instead.`,
     );
   }
-  // Rates and the customer's service prices cascade with the card.
+  // Rates and the additional services added to its levels cascade with the card.
   await repo.deleteCard(id);
 }
 
@@ -280,7 +259,10 @@ function toServiceDto(row: repo.ServiceForCardRow) {
      * — but only one of them belongs in a list of boxes to tick.
      */
     trigger: row.trigger,
-    /** Null when this card charges the standard price on this service level. */
+    /**
+     * Null when the service is not added to this service level on this card,
+     * so a tick on an order charges its standard price.
+     */
     override: override ? { rate } : null,
     /**
      * What this customer actually pays on this service level: their own price
@@ -297,6 +279,99 @@ async function servicesFor(cardId: string, serviceLevelId: string) {
   return rows.map(toServiceDto);
 }
 
+/** An after-hours range as the API speaks it: the five fields, together. */
+export interface AfterHoursDto {
+  weekdayFrom: string | null;
+  weekdayTo: string | null;
+  weekendFrom: string | null;
+  weekendTo: string | null;
+  weekendAllDay: boolean;
+}
+
+/**
+ * One additional service added to one service level on this card. `rate` is
+ * this customer's price on that level. `hours` is the level's own after-hours
+ * range — After Hour Charge only — and null means "the standard times", which
+ * are the ones on `additionalService.hours`.
+ */
+export interface CardLevelServiceDto {
+  id: string;
+  serviceLevelId: string;
+  additionalService: {
+    id: string;
+    name: string;
+    trigger: repo.CardLevelServiceRow['additionalService']['trigger'];
+    defaultRate: number | null;
+    hours: AfterHoursDto;
+  };
+  rate: number;
+  hours: AfterHoursDto | null;
+}
+
+function hoursOf(row: AfterHoursDto): AfterHoursDto {
+  return {
+    weekdayFrom: row.weekdayFrom,
+    weekdayTo: row.weekdayTo,
+    weekendFrom: row.weekendFrom,
+    weekendTo: row.weekendTo,
+    weekendAllDay: row.weekendAllDay,
+  };
+}
+
+/** True when a range sets nothing at all, which means "use the standard times". */
+const isBlank = (h: AfterHoursDto) =>
+  h.weekdayFrom === null &&
+  h.weekdayTo === null &&
+  h.weekendFrom === null &&
+  h.weekendTo === null &&
+  !h.weekendAllDay;
+
+function toCardLevelServiceDto(row: repo.CardLevelServiceRow): CardLevelServiceDto {
+  const own = hoursOf(row);
+  return {
+    id: row.id,
+    serviceLevelId: row.serviceLevelId,
+    additionalService: {
+      id: row.additionalService.id,
+      name: row.additionalService.name,
+      trigger: row.additionalService.trigger,
+      defaultRate: maybe(row.additionalService.defaultRate),
+      hours: hoursOf(row.additionalService),
+    },
+    rate: num(row.rate),
+    hours: isBlank(own) ? null : own,
+  };
+}
+
+type PutServiceHours = PutCardServicesInput['services'][number]['hours'];
+
+/**
+ * A level's own after-hours range, ready to store, or null for "the standard
+ * times". A range with nothing set counts as null, so "standard" has one
+ * representation. A weekend that is after hours all day has no weekend range —
+ * the database refuses both at once — so the pair is cleared rather than kept.
+ */
+function ownHours(hours: PutServiceHours): AfterHoursDto | null {
+  if (!hours) return null;
+  const allDay = hours.weekendAllDay;
+  const h: AfterHoursDto = {
+    weekdayFrom: hours.weekdayFrom,
+    weekdayTo: hours.weekdayTo,
+    weekendFrom: allDay ? null : hours.weekendFrom,
+    weekendTo: allDay ? null : hours.weekendTo,
+    weekendAllDay: allDay,
+  };
+  return isBlank(h) ? null : h;
+}
+
+const NO_HOURS: AfterHoursDto = {
+  weekdayFrom: null,
+  weekdayTo: null,
+  weekendFrom: null,
+  weekendTo: null,
+  weekendAllDay: false,
+};
+
 async function serviceLevelOr400(serviceLevelId: string) {
   const level = await repo.findServiceLevelById(serviceLevelId);
   if (!level) throw AppError.badRequest('That service level does not exist');
@@ -305,7 +380,8 @@ async function serviceLevelOr400(serviceLevelId: string) {
 
 /**
  * Every live additional service with what this customer pays for it on one
- * service level. Extras are priced per level, so there is no card-wide list.
+ * service level. Additional services are added per level, so there is no
+ * card-wide list.
  */
 export async function listServices(cardId: string, serviceLevelId: string) {
   await cardOr404(cardId);
@@ -314,24 +390,27 @@ export async function listServices(cardId: string, serviceLevelId: string) {
 }
 
 /**
- * Save this card's extra prices for one service level, all in one go. A number
- * sets this customer's price; null removes it, so the service goes back to its
- * standard price. Deleting the row rather than storing a null keeps "same as
- * standard" to a single representation, so a later change to the catalogue
- * default reaches this card as it should.
+ * Replace the additional services added to one service level on this card.
+ * Each listed service is added at this customer's price (and, for the After
+ * Hour Charge only, the level's own after-hours range); any service on the
+ * level that is not listed is taken off it, and so charges its standard price
+ * again when ticked on an order. An empty list takes every one off.
  *
  * Everything is checked before anything is written, and the writes share one
- * transaction: a dialog full of prices either saves or it does not.
+ * transaction: the dialog either saves or it does not.
  */
-export async function putServices(cardId: string, input: PutCardServicesInput) {
+export async function putServices(
+  cardId: string,
+  input: PutCardServicesInput,
+): Promise<CardLevelServiceDto[]> {
   await cardOr404(cardId);
   await serviceLevelOr400(input.serviceLevelId);
 
-  const ids = input.prices.map((p) => p.additionalServiceId);
-  const found = await repo.findAdditionalServicesByIds(ids);
-  if (found.length !== new Set(ids).size) {
-    const known = new Set(found.map((s) => s.id));
-    const missing = ids.filter((id) => !known.has(id)).length;
+  const ids = input.services.map((s) => s.additionalServiceId);
+  const found = ids.length > 0 ? await repo.findAdditionalServicesByIds(ids) : [];
+  const byId = new Map(found.map((s) => [s.id, s]));
+  const missing = ids.filter((id) => !byId.has(id)).length;
+  if (missing > 0) {
     throw AppError.badRequest(
       missing === 1
         ? 'One of those additional services does not exist'
@@ -339,14 +418,23 @@ export async function putServices(cardId: string, input: PutCardServicesInput) {
     );
   }
 
-  await repo.putCardServices(cardId, input.serviceLevelId, input.prices);
-  return servicesFor(cardId, input.serviceLevelId);
+  const rows: repo.CardLevelServiceWrite[] = input.services.map((s) => {
+    const hours = ownHours(s.hours);
+    if (hours && byId.get(s.additionalServiceId)?.trigger !== 'AFTER_HOURS') {
+      throw AppError.badRequest('Only the After Hour Charge has its own times');
+    }
+    return { additionalServiceId: s.additionalServiceId, rate: s.rate, ...(hours ?? NO_HOURS) };
+  });
+
+  await repo.putCardServices(cardId, input.serviceLevelId, rows);
+  const saved = await repo.listCardLevelServices(cardId, input.serviceLevelId);
+  return saved.map(toCardLevelServiceDto);
 }
 
 /**
- * Take a service level off this card: its rates into every zone and its extra
- * prices go together, in one transaction. Removing a level the card never
- * carried removes nothing and is not an error.
+ * Take a service level off this card: its rates into every zone and its
+ * additional services go together, in one transaction. Removing a level the
+ * card never carried removes nothing and is not an error.
  */
 export async function removeServiceLevel(cardId: string, serviceLevelId: string) {
   await cardOr404(cardId);
@@ -487,13 +575,14 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
   });
 
   if (input.additionalServiceIds.length > 0) {
-    // Extras are priced for the job's own service level: this customer's price
-    // on that level where the card sets one, the standard price otherwise.
+    // Additional services are priced for the job's own service level: this
+    // customer's price where the level has added the service, the standard
+    // price otherwise.
     const available = await servicesFor(card.id, serviceLevel.id);
     for (const id of new Set(input.additionalServiceIds)) {
       const svc = available.find((s) => s.id === id);
       if (!svc) {
-        warnings.push('One of the chosen extras is not on this card and was left out.');
+        warnings.push('One of the chosen additional services is no longer active and was left out.');
         continue;
       }
       // A charge nobody has priced is listed at zero rather than dropped: the
@@ -532,8 +621,9 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
   }
 
   /*
-   * Tax rides on everything above it — carriage, extras and levy alike — which
-   * is the one place the ladder stops being additive and starts compounding.
+   * Tax rides on everything above it — carriage, additional services and levy
+   * alike — which is the one place the ladder stops being additive and starts
+   * compounding.
    * Last, therefore, and never levied upon in return.
    */
   const taxPct = Number(input.taxPct ?? 0);
@@ -564,5 +654,7 @@ export async function deleteRouteRate(cardId: string, rateId: string) {
   await cardOr404(cardId);
   const rate = await repo.findRateById(cardId, rateId);
   if (!rate) throw AppError.notFound('Rate not found');
-  await repo.deleteRate(rateId, cardId, rate.serviceLevel.id);
+  // Only this one price goes: a level stays on the card while it still has
+  // additional services. Taking the whole level off is removeServiceLevel.
+  await repo.deleteRate(rateId);
 }

@@ -78,9 +78,8 @@ router.delete(
 );
 
 /*
- * Taking a whole service level off the card: its rates and its extra prices go
- * together, because a level with prices for extras but no lane rates (or the
- * reverse) is half a price list nobody meant to keep.
+ * Taking a whole service level off the card removes its zone prices and its
+ * additional services together, in one step.
  */
 router.delete(
   '/:id/service-levels/:serviceLevelId',
