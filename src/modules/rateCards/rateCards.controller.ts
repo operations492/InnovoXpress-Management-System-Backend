@@ -48,17 +48,19 @@ export const removeRate = asyncHandler(async (req, res) => {
 /* ----------------------------------------------- additional services */
 
 export const listServices = asyncHandler(async (req, res) => {
-  res.status(200).json(await service.listCardServices(req.params.id as string));
+  const q = getValidatedQuery<{ serviceLevelId: string }>(req);
+  res.status(200).json(await service.listServices(req.params.id as string, q.serviceLevelId));
 });
 
-// Writes return the whole list: one dialog shows every service at once, so a
-// single changed row would only have to be merged back in by the client.
-export const putService = asyncHandler(async (req, res) => {
-  res.status(200).json(await service.putCardService(req.params.id as string, req.body));
+// The write returns that level's whole list: one dialog shows every service at
+// once, so a single changed row would only have to be merged back in by the client.
+export const putServices = asyncHandler(async (req, res) => {
+  res.status(200).json(await service.putServices(req.params.id as string, req.body));
 });
 
-export const removeService = asyncHandler(async (req, res) => {
-  res
-    .status(200)
-    .json(await service.removeCardService(req.params.id as string, req.params.serviceId as string));
+/* ------------------------------------------------------ service levels */
+
+export const removeServiceLevel = asyncHandler(async (req, res) => {
+  await service.removeServiceLevel(req.params.id as string, req.params.serviceLevelId as string);
+  res.status(204).end();
 });

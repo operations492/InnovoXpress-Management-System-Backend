@@ -92,7 +92,9 @@ const lineSelect = {
   id: true,
   levyPct: true,
   distanceKm: true,
+  // Pickup + delivery wait combined; the free minutes the rate allowed off it.
   waitMinutes: true,
+  freeWaitMinutes: true,
   baseAmount: true,
   serviceAmount: true,
   levyAmount: true,
@@ -122,7 +124,6 @@ const lineSelect = {
       status: true,
       deliveredAt: true,
       pickedUpAt: true,
-      waitBasis: true,
       createdAt: true,
       senderName: true,
       senderLine1: true,
@@ -397,12 +398,11 @@ export function findInvoiceableConsignments(args: {
       receiverLat: true,
       receiverLng: true,
       billableDistanceM: true,
-      waitBasis: true,
       pickedUpAt: true,
       pickupAfter: true,
       deliverBefore: true,
+      // No freight item: pricing never uses it (a rate is card + level + zone).
       serviceLevelId: true,
-      freightItemId: true,
       clientId: true,
       items: { select: { qty: true, weightLb: true } },
       // Ticked when the order was logged. Ids only: the price is read from
@@ -443,12 +443,10 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
       receiverLat: true,
       receiverLng: true,
       billableDistanceM: true,
-      waitBasis: true,
       pickedUpAt: true,
       pickupAfter: true,
       deliverBefore: true,
       serviceLevelId: true,
-      freightItemId: true,
       clientId: true,
       items: { select: { qty: true, weightLb: true } },
       // The name is for jobs with no rate card: their ticked services are
@@ -476,16 +474,21 @@ export function findActiveCardFor(clientId: string, on: Date) {
       levyPct: true,
       currency: true,
       zoneListId: true,
-      // This customer's own After hours windows, if any (null = standard).
+      // This customer's own after-hours ranges, if any (blank = the service's).
+      // The ranges ARE the after-hours time, not the working day.
       weekdayFrom: true,
       weekdayTo: true,
       weekendFrom: true,
       weekendTo: true,
+      weekendAllDay: true,
     },
   });
 }
 
-/** The charge the system adds itself when a job runs outside business hours. */
+/**
+ * The charge the system adds itself when a job is booked inside an
+ * after-hours range, with the standard ranges a card may override.
+ */
 export function findAfterHoursService() {
   return prisma.additionalService.findFirst({
     where: { trigger: 'AFTER_HOURS', active: true },
@@ -496,6 +499,7 @@ export function findAfterHoursService() {
       weekdayTo: true,
       weekendFrom: true,
       weekendTo: true,
+      weekendAllDay: true,
     },
   });
 }
@@ -550,39 +554,6 @@ export async function findWaitWindows(ids: string[]): Promise<Map<string, WaitWi
     else w.deliveryProvedAt = newest(w.deliveryProvedAt, p.capturedAt);
   }
   return out;
-}
-
-/** What the wait-basis switch needs: the job, and the invoice it is on, if any. */
-export function findWaitBasisTarget(id: string) {
-  return prisma.consignment.findUnique({
-    where: { id },
-    select: {
-      id: true,
-      waitBasis: true,
-      pickedUpAt: true,
-      deliveredAt: true,
-      invoiceLine: {
-        select: {
-          id: true,
-          rateCardId: true,
-          invoice: { select: { id: true, status: true, number: true } },
-        },
-      },
-    },
-  });
-}
-
-export function setWaitBasis(id: string, waitBasis: 'PICKUP' | 'DELIVERY') {
-  return prisma.consignment.update({ where: { id }, data: { waitBasis }, select: { id: true } });
-}
-
-/** A hand-priced line: only the minutes it shows follow the switch; its amounts are the operator's. */
-export function setLineWaitMinutes(lineId: string, waitMinutes: number | null) {
-  return prisma.invoiceLine.update({
-    where: { id: lineId },
-    data: { waitMinutes },
-    select: { id: true },
-  });
 }
 
 export function findClientById(id: string) {

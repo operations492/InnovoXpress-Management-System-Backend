@@ -3,7 +3,7 @@ import { AppError } from '../../utils/httpError.js';
 import type {
   CreateRateCardInput,
   ListRatesQuery,
-  PutCardServiceInput,
+  PutCardServicesInput,
   PutRouteRateInput,
   QuoteInput,
   UpdateRateCardInput,
@@ -14,15 +14,15 @@ import * as zones from '../zones/zones.service.js';
 
 /*
  * A rate card is one customer's price book over one zone list, for one window of
- * dates. Inside it, every priced route is an exact five-part key: this card,
- * this service level, this freight item, from this zone, to that zone.
+ * dates. Inside it, a price is found by three things only: this card, the job's
+ * service level, and the zone the delivery postcode falls in.
  *
  * Two rules are worth stating because they are easy to "improve" by mistake:
  *
- *   - Routes are directional and there is no reverse fallback. Toronto to
- *     Vancouver is a different journey from Vancouver to Toronto and is often a
- *     different price; inventing the reverse would put a number on an invoice
- *     that nobody agreed to.
+ *   - Only the delivery zone decides the price. Where the job was collected
+ *     and what it carries play no part in finding the rate, and there is no
+ *     fallback to "some other rate that looks close": either the card prices
+ *     that level into that zone or the job is not priced.
  *   - Two active cards for one customer may not overlap in time. The database
  *     enforces it with an exclusion constraint; the check below exists so the
  *     operator is told which card is in the way.
@@ -44,12 +44,17 @@ function toCardDto(row: repo.CardRow) {
     memo: row.memo,
     // Prisma hands Decimal back as an object; the API has always spoken numbers.
     levyPct: Number(row.levyPct),
-    /** After hours windows for this customer; a null pair uses the service's own. */
+    /**
+     * This customer's after-hours ranges (the ranges themselves, not working
+     * hours). A null weekday pair uses the After hours service's own; the
+     * weekend uses the service's unless `weekendAllDay` or a weekend pair is set.
+     */
     hours: {
       weekdayFrom: row.weekdayFrom,
       weekdayTo: row.weekdayTo,
       weekendFrom: row.weekendFrom,
       weekendTo: row.weekendTo,
+      weekendAllDay: row.weekendAllDay,
     },
     rateCount: row._count.rates,
     createdAt: row.createdAt,
@@ -61,7 +66,6 @@ function toRateDto(row: repo.RateRow) {
   return {
     id: row.id,
     serviceLevel: row.serviceLevel,
-    freightItem: row.freightItem,
     toZone: row.toZone,
     baseRate: num(row.baseRate),
     freeKm: num(row.freeKm),
@@ -130,6 +134,25 @@ export async function createRateCard(input: CreateRateCardInput) {
   );
 }
 
+/**
+ * The five after-hours fields, always written together: `hours` is replaced
+ * wholesale, and `hours: null` puts the card back on the service's standard
+ * ranges (no ranges of its own, weekend not all day).
+ *
+ * A weekend that is after hours all day has no weekend range — the database
+ * refuses both at once — so the pair is cleared rather than stored beside it.
+ */
+function hoursData(hours: UpdateRateCardInput['hours']) {
+  const allDay = hours?.weekendAllDay ?? false;
+  return {
+    weekdayFrom: hours?.weekdayFrom ?? null,
+    weekdayTo: hours?.weekdayTo ?? null,
+    weekendFrom: allDay ? null : (hours?.weekendFrom ?? null),
+    weekendTo: allDay ? null : (hours?.weekendTo ?? null),
+    weekendAllDay: allDay,
+  };
+}
+
 export async function updateRateCard(id: string, input: UpdateRateCardInput) {
   const existing = await cardOr404(id);
 
@@ -167,15 +190,7 @@ export async function updateRateCard(id: string, input: UpdateRateCardInput) {
       ...(input.memo !== undefined ? { memo: input.memo } : {}),
       ...(input.active !== undefined ? { active: input.active } : {}),
       ...(input.levyPct !== undefined ? { levyPct: input.levyPct } : {}),
-      // Replaced wholesale; `hours: null` clears both windows back to standard.
-      ...(input.hours !== undefined
-        ? {
-            weekdayFrom: input.hours?.weekdayFrom ?? null,
-            weekdayTo: input.hours?.weekdayTo ?? null,
-            weekendFrom: input.hours?.weekendFrom ?? null,
-            weekendTo: input.hours?.weekendTo ?? null,
-          }
-        : {}),
+      ...(input.hours !== undefined ? hoursData(input.hours) : {}),
     }),
   );
 }
@@ -210,7 +225,6 @@ export async function listRouteRates(cardId: string, q: ListRatesQuery) {
   await cardOr404(cardId);
   const rows = await repo.listRates(cardId, {
     ...(q.serviceLevelId ? { serviceLevelId: q.serviceLevelId } : {}),
-    ...(q.freightItemId ? { freightItemId: q.freightItemId } : {}),
   });
   return rows.map(toRateDto);
 }
@@ -218,12 +232,8 @@ export async function listRouteRates(cardId: string, q: ListRatesQuery) {
 export async function putRouteRate(cardId: string, input: PutRouteRateInput) {
   const card = await cardOr404(cardId);
 
-  const [serviceLevel, freightItem] = await Promise.all([
-    repo.findServiceLevelById(input.serviceLevelId),
-    repo.findFreightItemById(input.freightItemId),
-  ]);
+  const serviceLevel = await repo.findServiceLevelById(input.serviceLevelId);
   if (!serviceLevel) throw AppError.badRequest('That service level does not exist');
-  if (!freightItem) throw AppError.badRequest('That freight item does not exist');
 
   // The zone must come from THIS card's list. A zone off another customer's map
   // would price a destination that this card's own screen cannot even display.
@@ -237,7 +247,6 @@ export async function putRouteRate(cardId: string, input: PutRouteRateInput) {
       {
         rateCardId: cardId,
         serviceLevelId: input.serviceLevelId,
-        freightItemId: input.freightItemId,
         toZoneId: input.toZoneId,
       },
       {
@@ -271,50 +280,77 @@ function toServiceDto(row: repo.ServiceForCardRow) {
      * — but only one of them belongs in a list of boxes to tick.
      */
     trigger: row.trigger,
-    /** Null when this card charges the standard price. */
+    /** Null when this card charges the standard price on this service level. */
     override: override ? { rate } : null,
     /**
-     * What this customer actually pays: their own price where there is one, the
-     * catalogue default where there is not. The caller never re-applies the
-     * fallback and so cannot apply it differently.
+     * What this customer actually pays on this service level: their own price
+     * where there is one, the catalogue default where there is not. The caller
+     * never re-applies the fallback and so cannot apply it differently.
      */
     effective: { rate: rate ?? defaultRate },
   };
 }
 
-export async function listCardServices(cardId: string) {
-  await cardOr404(cardId);
-  const rows = await repo.listServicesForCard(cardId);
+/** Every live service priced for this card and level, unchecked. */
+async function servicesFor(cardId: string, serviceLevelId: string) {
+  const rows = await repo.listServicesForCard(cardId, serviceLevelId);
   return rows.map(toServiceDto);
 }
 
-/**
- * Price one service for this card — or, when the box is cleared, stop overriding
- * it. Deleting the row rather than storing a null keeps "same as standard" to a
- * single representation, so a later change to the catalogue default reaches this
- * card as it should.
- */
-export async function putCardService(cardId: string, input: PutCardServiceInput) {
-  await cardOr404(cardId);
-
-  const service = await repo.findAdditionalServiceById(input.additionalServiceId);
-  if (!service) throw AppError.badRequest('That additional service does not exist');
-
-  const rate = input.rate ?? null;
-
-  if (rate === null) {
-    await repo.deleteCardService(cardId, input.additionalServiceId);
-  } else {
-    await repo.upsertCardService(cardId, input.additionalServiceId, { rate });
-  }
-
-  return listCardServices(cardId);
+async function serviceLevelOr400(serviceLevelId: string) {
+  const level = await repo.findServiceLevelById(serviceLevelId);
+  if (!level) throw AppError.badRequest('That service level does not exist');
+  return level;
 }
 
-export async function removeCardService(cardId: string, serviceId: string) {
+/**
+ * Every live additional service with what this customer pays for it on one
+ * service level. Extras are priced per level, so there is no card-wide list.
+ */
+export async function listServices(cardId: string, serviceLevelId: string) {
   await cardOr404(cardId);
-  await repo.deleteCardService(cardId, serviceId);
-  return listCardServices(cardId);
+  await serviceLevelOr400(serviceLevelId);
+  return servicesFor(cardId, serviceLevelId);
+}
+
+/**
+ * Save this card's extra prices for one service level, all in one go. A number
+ * sets this customer's price; null removes it, so the service goes back to its
+ * standard price. Deleting the row rather than storing a null keeps "same as
+ * standard" to a single representation, so a later change to the catalogue
+ * default reaches this card as it should.
+ *
+ * Everything is checked before anything is written, and the writes share one
+ * transaction: a dialog full of prices either saves or it does not.
+ */
+export async function putServices(cardId: string, input: PutCardServicesInput) {
+  await cardOr404(cardId);
+  await serviceLevelOr400(input.serviceLevelId);
+
+  const ids = input.prices.map((p) => p.additionalServiceId);
+  const found = await repo.findAdditionalServicesByIds(ids);
+  if (found.length !== new Set(ids).size) {
+    const known = new Set(found.map((s) => s.id));
+    const missing = ids.filter((id) => !known.has(id)).length;
+    throw AppError.badRequest(
+      missing === 1
+        ? 'One of those additional services does not exist'
+        : `${missing} of those additional services do not exist`,
+    );
+  }
+
+  await repo.putCardServices(cardId, input.serviceLevelId, input.prices);
+  return servicesFor(cardId, input.serviceLevelId);
+}
+
+/**
+ * Take a service level off this card: its rates into every zone and its extra
+ * prices go together, in one transaction. Removing a level the card never
+ * carried removes nothing and is not an error.
+ */
+export async function removeServiceLevel(cardId: string, serviceLevelId: string) {
+  await cardOr404(cardId);
+  return repo.deleteServiceLevelFromCard(cardId, serviceLevelId);
 }
 
 /* ------------------------------------------------------------------ quote */
@@ -327,8 +363,8 @@ export async function removeCardService(cardId: string, serviceId: string) {
  *
  * Two kinds of "no" live here and they are deliberately different. A missing
  * service level is a **400**: the caller sent an id for something that does not
- * exist. A postcode outside the card's zone list, or a route the card never
- * priced, comes back **200 with `ok: false` and a sentence** — it is a real
+ * exist. A postcode outside the card's zone list, or a level and zone the card
+ * never priced, comes back **200 with `ok: false` and a sentence** — it is a real
  * answer about the price book, not a malformed request, and job pricing will
  * need exactly that distinction the day it can leave an order unpriced.
  */
@@ -351,17 +387,7 @@ function stopProblem(where: 'Pickup' | 'Delivery', raw: string, reason: string, 
 
 export async function quoteRateCard(cardId: string, input: QuoteInput) {
   const card = await cardOr404(cardId);
-
-  const [serviceLevel, freightItem] = await Promise.all([
-    repo.findServiceLevelById(input.serviceLevelId),
-    input.freightItemId ? repo.findFreightItemById(input.freightItemId) : null,
-  ]);
-  if (!serviceLevel) throw AppError.badRequest('That service level does not exist');
-  // A named item that does not exist is still a mistake worth refusing; an
-  // unnamed one is the loose case and perfectly legitimate.
-  if (input.freightItemId && !freightItem) {
-    throw AppError.badRequest('That freight item does not exist');
-  }
+  const serviceLevel = await serviceLevelOr400(input.serviceLevelId);
 
   const warnings: string[] = [];
   const on = input.on ?? new Date();
@@ -399,7 +425,6 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
       currency: card.currency,
     },
     serviceLevel,
-    freightItem,
     from: from && from.ok ? { ...from, input: input.pickupPostalCode as string } : null,
     to: to.ok ? { ...to, input: input.deliveryPostalCode } : null,
     warnings,
@@ -418,51 +443,21 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
   }
 
   /*
-   * Matching is loose by design. The exact row wins when there is one; failing
-   * that, any rate into this zone on this service level will do, whatever it
-   * says about freight. The item table is barely involved in pricing, so
-   * refusing to quote over a missing freight item would withhold a price the
-   * card plainly contains.
-   *
-   * What loose must never be is silent. Picking one of several possible rates
-   * is a guess about money, so it says which one it took.
+   * One exact row: this card, this service level, the delivery zone. There is
+   * no fallback to a near miss — a rate the card does not hold is a price
+   * nobody agreed to, so the job is reported as unpriced instead.
    */
-  let rate = freightItem
-    ? await repo.findRateByRoute({
-        rateCardId: card.id,
-        serviceLevelId: serviceLevel.id,
-        freightItemId: freightItem.id,
-        toZoneId: to.zoneId,
-      })
-    : null;
+  const rate = await repo.findRateByRoute({
+    rateCardId: card.id,
+    serviceLevelId: serviceLevel.id,
+    toZoneId: to.zoneId,
+  });
 
   if (!rate || !rate.active) {
-    const candidates = await repo.findRatesForZone({
-      rateCardId: card.id,
-      serviceLevelId: serviceLevel.id,
-      toZoneId: to.zoneId,
-    });
-
-    if (candidates.length > 0) {
-      rate = candidates[0];
-      if (freightItem) {
-        warnings.push(
-          `No rate for ${freightItem.name}, so the ${rate.freightItem.name} rate was used.`,
-        );
-      } else if (candidates.length > 1) {
-        warnings.push(
-          `No freight item was given and this card has ${candidates.length} rates to ${to.zoneName}; the ${rate.freightItem.name} rate was used.`,
-        );
-      }
-    }
-  }
-
-  if (!rate || !rate.active) {
-    const carrying = freightItem ? ` carrying ${freightItem.name}` : '';
     return {
       ...head,
       ok: false,
-      problem: `This card has no rate to ${to.zoneName} on ${serviceLevel.name}${carrying}`,
+      problem: `This card has no rate to ${to.zoneName} on ${serviceLevel.name}`,
       rate: null,
       lines: [],
       subTotal: 0,
@@ -481,6 +476,8 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
     amount: round2(billableKm * priced.ratePerKm),
   });
 
+  // `waitMinutes` is pickup and delivery waiting already added together, so the
+  // free minutes come off once for the whole job, not once per stop.
   const billableMinutes = Math.max(0, input.waitMinutes - priced.freeWaitMinutes);
   lines.push({
     key: 'waiting',
@@ -490,7 +487,9 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
   });
 
   if (input.additionalServiceIds.length > 0) {
-    const available = await listCardServices(card.id);
+    // Extras are priced for the job's own service level: this customer's price
+    // on that level where the card sets one, the standard price otherwise.
+    const available = await servicesFor(card.id, serviceLevel.id);
     for (const id of new Set(input.additionalServiceIds)) {
       const svc = available.find((s) => s.id === id);
       if (!svc) {
@@ -553,6 +552,8 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
     ok: true,
     problem: null,
     rate: priced,
+    /** The matched rate's free waiting, so an invoice line can show what was waived. */
+    freeWaitMinutes: priced.freeWaitMinutes,
     lines,
     subTotal,
     total: round2(lines.reduce((sum, l) => sum + l.amount, 0)),
@@ -563,5 +564,5 @@ export async function deleteRouteRate(cardId: string, rateId: string) {
   await cardOr404(cardId);
   const rate = await repo.findRateById(cardId, rateId);
   if (!rate) throw AppError.notFound('Rate not found');
-  await repo.deleteRate(rateId);
+  await repo.deleteRate(rateId, cardId, rate.serviceLevel.id);
 }

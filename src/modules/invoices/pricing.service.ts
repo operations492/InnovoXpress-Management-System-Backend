@@ -24,7 +24,16 @@ export interface PricedJob {
   rateCardId: string | null;
   levyPct: number;
   distanceKm: number | null;
+  /**
+   * Billed waiting: pickup wait + delivery wait, in minutes. Null only when
+   * neither stop recorded a wait.
+   */
   waitMinutes: number | null;
+  /**
+   * The free minutes the rate came with, taken off `waitMinutes` once inside
+   * the quote. Null when no card priced the job (by hand, or not priced).
+   */
+  freeWaitMinutes: number | null;
   baseAmount: number;
   serviceAmount: number;
   levyAmount: number;
@@ -76,56 +85,89 @@ function minutesOfDay(hhmm: string | null): number | null {
 }
 
 /**
- * Is this moment outside the business window for its own day?
+ * The AFTER-HOURS ranges themselves — not the working day.
  *
- * Weekends get their own pair, because Saturday is not a short Monday. A day
- * with no window configured is treated as entirely within hours: an absent
- * setting must not quietly start charging people.
+ * `weekdayFrom`–`weekdayTo` is the stretch of a Monday–Friday that is charged
+ * as after hours (e.g. 18:00–08:00); `weekendFrom`–`weekendTo` the same for
+ * Saturday and Sunday, unless `weekendAllDay` says the whole weekend is. Each
+ * range is a pair or nothing: one end alone reads as "no range".
  */
-function outsideHours(
-  at: Date,
-  hours: {
-    weekdayFrom: string | null;
-    weekdayTo: string | null;
-    weekendFrom: string | null;
-    weekendTo: string | null;
-  },
-): boolean {
-  // The business's clock, not the server's: on a UTC host a 5 PM Toronto
-  // pickup would otherwise read as 10 PM and be charged as after hours.
-  const clock = zonedParts(at);
-  const weekend = clock.weekday === 0 || clock.weekday === 6;
-  const from = minutesOfDay(weekend ? hours.weekendFrom : hours.weekdayFrom);
-  const to = minutesOfDay(weekend ? hours.weekendTo : hours.weekdayTo);
-  if (from === null || to === null) return false;
-
-  const now = clock.hour * 60 + clock.minute;
-  return now < from || now > to;
-}
-
-interface HoursWindows {
+export interface HoursWindows {
   weekdayFrom: string | null;
   weekdayTo: string | null;
   weekendFrom: string | null;
   weekendTo: string | null;
+  weekendAllDay: boolean;
 }
 
 /**
- * Which business hours decide After hours for this job.
+ * Is minute-of-day `now` inside the range `from`–`to`?
  *
- * The customer's card wins window by window; a window the card leaves blank
- * falls back to the After hours service's own, the same way a blank price on
- * a card means the standard price. So a card can move only its weekday hours
- * and still inherit the standard weekend.
+ * The START minute is inside, the END minute is not: 18:00–08:00 charges a
+ * pickup at 18:00 and does not charge one at 08:00, so two ranges that meet
+ * (or a range and the working day) never both claim the same minute.
+ *
+ * `from > to` is a range that CROSSES MIDNIGHT (22:00–08:00): inside means
+ * "from the start until midnight, or from midnight until the end". `from ===
+ * to` and a missing end are no range at all — never after hours, because an
+ * absent or degenerate setting must not quietly start charging people.
  */
-function effectiveHours(service: HoursWindows, card: HoursWindows | null): HoursWindows {
+function inRange(now: number, from: number | null, to: number | null): boolean {
+  if (from === null || to === null || from === to) return false;
+  if (from < to) return now >= from && now < to;
+  return now >= from || now < to;
+}
+
+/**
+ * Is this moment inside the after-hours range for its own day?
+ *
+ * Read on the BUSINESS clock (`zonedParts`), not the server's: on a UTC host a
+ * 5 PM Toronto pickup would otherwise read as 10 PM and be charged.
+ *
+ * The day the moment falls on picks the range: Monday–Friday use the weekday
+ * range; Saturday and Sunday are after hours all day when `weekendAllDay` is
+ * set, and otherwise use the weekend range. So with a weekday range of
+ * 22:00–08:00, Monday 02:00 is after hours (the tail of the range) — and
+ * Saturday 02:00 is decided by the weekend rule, not by Friday's range.
+ *
+ * No moment (`null`) is never after hours.
+ */
+export function inAfterHours(at: Date | null, hours: HoursWindows): boolean {
+  if (!at) return false;
+  const clock = zonedParts(at);
+  const now = clock.hour * 60 + clock.minute;
+  const weekend = clock.weekday === 0 || clock.weekday === 6;
+  if (weekend) {
+    if (hours.weekendAllDay) return true;
+    return inRange(now, minutesOfDay(hours.weekendFrom), minutesOfDay(hours.weekendTo));
+  }
+  return inRange(now, minutesOfDay(hours.weekdayFrom), minutesOfDay(hours.weekdayTo));
+}
+
+/**
+ * Which after-hours ranges decide this job: the customer's card, or the After
+ * hours service's own.
+ *
+ * Decided per half of the week, the same way a blank price on a card means
+ * the standard price, so a card can move only its weekday range and still
+ * inherit the standard weekend:
+ *
+ * - weekday: the card's pair when both ends are set, else the service's;
+ * - weekend: the card's whole weekend rule (all-day flag AND pair together)
+ *   when the card says anything about weekends — `weekendAllDay`, or both ends
+ *   of its weekend pair — else the service's. The flag and the pair travel as
+ *   one, so a card's range is never mixed with the service's all-day flag.
+ */
+export function effectiveHours(service: HoursWindows, card: HoursWindows | null): HoursWindows {
   const weekday = card?.weekdayFrom && card.weekdayTo ? card : service;
-  const weekend = card?.weekendFrom && card.weekendTo ? card : service;
+  const weekend =
+    card && (card.weekendAllDay || (card.weekendFrom && card.weekendTo)) ? card : service;
   return {
     weekdayFrom: weekday.weekdayFrom,
     weekdayTo: weekday.weekdayTo,
     weekendFrom: weekend.weekendFrom,
     weekendTo: weekend.weekendTo,
+    weekendAllDay: weekend.weekendAllDay,
   };
 }
 
@@ -161,6 +203,32 @@ export function waitsOf(
   };
 }
 
+/**
+ * The billed wait: pickup + delivery, a missing stop counting as zero. Null
+ * only when NEITHER stop recorded a wait, so "not measured" stays
+ * distinguishable from "measured at zero".
+ */
+export function combinedWait(waits: { pickup: number | null; delivery: number | null }): number | null {
+  if (waits.pickup == null && waits.delivery == null) return null;
+  return (waits.pickup ?? 0) + (waits.delivery ?? 0);
+}
+
+const minutesOrUnmeasured = (m: number | null) => (m == null ? 'not measured' : String(m));
+
+/**
+ * The waiting row's detail with the per-stop split appended, e.g.
+ * "… (pickup 60 + delivery 40 min)". Only when both stops are known: with one
+ * missing the total already IS the other stop, and a split would add nothing.
+ */
+function withWaitSplit(
+  detail: string | null,
+  waits: { pickup: number | null; delivery: number | null },
+): string | null {
+  if (waits.pickup == null || waits.delivery == null) return detail;
+  const split = `pickup ${waits.pickup} + delivery ${waits.delivery} min`;
+  return detail ? `${detail} (${split})` : split;
+}
+
 export async function priceConsignment(
   job: repo.InvoiceableRow,
   ctx: { taxPct: number },
@@ -174,6 +242,7 @@ export async function priceConsignment(
     levyPct: 0,
     distanceKm: null,
     waitMinutes: null,
+    freeWaitMinutes: null,
     baseAmount: 0,
     serviceAmount: 0,
     levyAmount: 0,
@@ -245,16 +314,17 @@ export async function priceConsignment(
   }
 
   /* --- waiting -------------------------------------------------------- */
-  // Billed at ONE stop, chosen per order (`waitBasis`, drop-off by default)
-  // and switchable on the invoice screen until the invoice is approved.
-  const waits = waitsOf((await repo.findWaitWindows([job.id])).get(job.id), job);
-  const waitMinutes = job.waitBasis === 'PICKUP' ? waits.pickup : waits.delivery;
   /*
-   * The wait ends when the proof lands. `deliveredAt` is the fallback because
-   * it is stamped inside the very transaction that stores the proof, so the
-   * two cannot disagree — and a job whose photo has since been replaced, or
-   * one delivered before proof capture existed, still bills its waiting time.
+   * Both stops, added together: the pickup wait plus the delivery wait. The
+   * rate's free minutes come off the total ONCE, inside the quote — not once
+   * per stop. A stop with no recorded wait counts as zero; the total is null
+   * only when neither stop recorded one.
+   *
+   * Each wait ends when that stop's proof lands, with `pickedUpAt` /
+   * `deliveredAt` as the fallback (see `waitsOf`).
    */
+  const waits = waitsOf((await repo.findWaitWindows([job.id])).get(job.id), job);
+  const waitMinutes = combinedWait(waits);
 
   /* --- accessorials ------------------------------------------------------ */
   // What the operator ticked when the order was logged. Names were stored;
@@ -276,7 +346,7 @@ export async function priceConsignment(
      * trip, and billing both ends would charge twice for the same evening.
      */
     const hours = effectiveHours(afterHours, card);
-    if (outsideHours(job.pickupAfter, hours) || outsideHours(job.deliverBefore, hours)) {
+    if (inAfterHours(job.pickupAfter, hours) || inAfterHours(job.deliverBefore, hours)) {
       extras.push(afterHours.id);
       afterHoursApplies = true;
     }
@@ -359,6 +429,8 @@ export async function priceConsignment(
       levyPct: 0,
       distanceKm,
       waitMinutes,
+      // No card, so no rate and no free minutes: the operator prices waiting.
+      freeWaitMinutes: null,
       baseAmount: 0,
       serviceAmount,
       levyAmount: 0,
@@ -367,7 +439,11 @@ export async function priceConsignment(
       ratingNotes: [
         `No active rate card for this customer on ${day}.`,
         'Priced by hand on the invoice.',
-        `Distance ${distanceKm ?? 'not measured'} km · waiting ${waitMinutes ?? 'not measured'} min${job.waitBasis === 'PICKUP' ? ' at pickup' : ''}.`,
+        `Distance ${distanceKm ?? 'not measured'} km · waiting ${
+          waitMinutes == null
+            ? 'not measured'
+            : `${waitMinutes} min (pickup ${minutesOrUnmeasured(waits.pickup)} + delivery ${minutesOrUnmeasured(waits.delivery)})`
+        }.`,
       ].join('\n'),
       lines,
       warnings: handWarnings,
@@ -380,10 +456,11 @@ export async function priceConsignment(
   if (!job.receiverPostcode) return blank(NO_POSTCODE);
   if (!job.serviceLevelId) return blank(NO_SERVICE_LEVEL);
 
+  // No freight item: a rate is card + service level + delivery zone, and the
+  // service level also picks each extra's card price.
   const quote = await quoteRateCard(card.id, {
     deliveryPostalCode: job.receiverPostcode,
     serviceLevelId: job.serviceLevelId,
-    ...(job.freightItemId ? { freightItemId: job.freightItemId } : {}),
     distanceKm: distanceKm ?? 0,
     waitMinutes: waitMinutes ?? 0,
     additionalServiceIds: extras,
@@ -408,7 +485,13 @@ export async function priceConsignment(
    */
   const ticked = new Set(job.services.map((s) => `service:${s.additionalServiceId}`));
 
-  const lines: PricedLine[] = quote.lines.map((l: QuoteLine, i: number) => {
+  // The quote only ever saw the combined minutes; say where they came from on
+  // the waiting row, so the invoice shows both stops and not just a total.
+  const quoteLines: QuoteLine[] = quote.lines.map((l: QuoteLine) =>
+    l.key === 'waiting' ? { ...l, detail: withWaitSplit(l.detail, waits) } : l,
+  );
+
+  const lines: PricedLine[] = quoteLines.map((l: QuoteLine, i: number) => {
     const kind = kindOf(l.key);
     return {
       kind,
@@ -438,12 +521,15 @@ export async function priceConsignment(
     levyPct: Number(card.levyPct),
     distanceKm,
     waitMinutes,
+    // Carried only by a successful quote. `ok` is a plain boolean in the
+    // quote's type, so the `!quote.ok` return above does not narrow the union.
+    freeWaitMinutes: 'freeWaitMinutes' in quote ? quote.freeWaitMinutes : null,
     baseAmount,
     serviceAmount,
     levyAmount,
     taxAmount,
     grandTotal: round2(baseAmount + serviceAmount + levyAmount + taxAmount),
-    ratingNotes: ratingNotes(quote, card.name),
+    ratingNotes: ratingNotes(quote, quoteLines, card.name),
     lines,
     warnings: [...warnings, ...quote.warnings],
   };
@@ -458,11 +544,12 @@ export async function priceConsignment(
  */
 function ratingNotes(
   quote: Awaited<ReturnType<typeof quoteRateCard>>,
+  lines: QuoteLine[],
   cardName: string,
 ): string {
   const head = `${quote.card.client.name} (${quote.serviceLevel?.name ?? 'no service level'})`;
   const route = `${quote.from?.zoneName ?? 'anywhere'} <> ${quote.to?.zoneName ?? 'unzoned'}`;
-  const body = quote.lines
+  const body = lines
     .filter((l) => l.amount !== 0)
     .map((l) => `${l.label} = ${l.amount.toFixed(2)}${l.detail ? `  (${l.detail})` : ''}`);
   return [head, route, `--- ${cardName} ---`, ...body, `Total = ${quote.total.toFixed(2)}`].join(
@@ -514,6 +601,7 @@ function unpriceable(job: repo.InvoiceableRow, problem: string): PricedJob {
     levyPct: 0,
     distanceKm: null,
     waitMinutes: null,
+    freeWaitMinutes: null,
     baseAmount: 0,
     serviceAmount: 0,
     levyAmount: 0,

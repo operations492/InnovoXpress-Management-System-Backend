@@ -265,15 +265,27 @@ async function main() {
       active: true,
       levyPct: LEVY_PCT,
       currency: 'CAD',
+      /*
+       * The card's own after-hours window. Rating v2 stores the AFTER-HOURS
+       * range itself (it may cross midnight), not the working day: weekdays
+       * 18:00 → 08:00, and the whole weekend. Job 2's 21:00 collection falls
+       * inside it, which is what puts the After Hours charge on its line.
+       * `weekendAllDay` means the weekend pair stays null (CHECK in ratingV2.sql).
+       */
+      weekdayFrom: '18:00',
+      weekdayTo: '08:00',
+      weekendAllDay: true,
     },
   });
 
+  // One rate per card + service level + zone. Rating v2 keys rates on exactly
+  // that triple — freight items no longer price anything — and each demo zone
+  // appears once, so nothing here can collide on the unique.
   for (const z of ZONES) {
     await prisma.routeRate.create({
       data: {
         rateCardId: card.id,
         serviceLevelId: serviceLevel.id,
-        freightItemId: freightItem.id,
         toZoneId: zoneIds[z.name],
         baseRate: z.baseRate,
         ratePerKm: z.ratePerKm,
@@ -312,10 +324,17 @@ async function main() {
     serviceIds[svc.name] = row.id;
 
     // The customer's own price, where it differs. No row means "same as the
-    // catalogue" — which is one representation, not a stored null.
+    // catalogue" — which is one representation, not a stored null. Rating v2
+    // prices services per service level inside a card, so the price is written
+    // for every level the card prices — here, the one level its route rates use.
     if (svc.cardRate !== null) {
       await prisma.rateCardService.create({
-        data: { rateCardId: card.id, additionalServiceId: row.id, rate: svc.cardRate },
+        data: {
+          rateCardId: card.id,
+          serviceLevelId: serviceLevel.id,
+          additionalServiceId: row.id,
+          rate: svc.cardRate,
+        },
       });
     }
   }
@@ -423,7 +442,9 @@ async function main() {
   console.log(`\n✓ invoice demo ready`);
   console.log(`  customer   ${CLIENT_NAME} (${CLIENT_CODE})`);
   console.log(`  zone list  ${LIST_NAME} — ${ZONES.map((z) => z.name).join(', ')}`);
-  console.log(`  rate card  ${CARD_NAME} — levy ${LEVY_PCT}%, ${serviceLevel.name} / ${freightItem.name}`);
+  console.log(
+    `  rate card  ${CARD_NAME} — levy ${LEVY_PCT}%, ${serviceLevel.name}, after hours weekdays 18:00→08:00 + all weekend`,
+  );
   console.log(
     `  services   ${SERVICES.filter((s) => s.cardRate !== null)
       .map((s) => `${s.name} $${s.cardRate?.toFixed(2)}`)

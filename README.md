@@ -907,6 +907,38 @@ network call, and a pre-flight read rejects a wrong status before the upload sta
 
 ---
 
+### Rating — what a job costs (`pricing.service.ts`, `/api/rate-cards`)
+
+- **A route rate is service level + delivery zone, nothing else.** `route_rates` is unique on
+  `(rateCardId, serviceLevelId, toZoneId)` and has no `freightItemId`; the pickup zone plays no part.
+  Freight items stay in the catalogue, on orders, on the paperwork and in the rate-card editor's Step 2
+  for reference, but never change a price or take part in the lookup. `PUT /api/rate-cards/:id/rates`
+  and the quote no longer take `freightItemId`; a successful quote returns `freeWaitMinutes`.
+- **Additional-service prices are set per service level inside a card.** `rate_card_services` carries
+  `serviceLevelId`, unique on `(rateCardId, serviceLevelId, additionalServiceId)`. No row → the
+  service's standard `defaultRate`; priced nowhere → 0 with a warning. There is no card-wide extras list.
+  - `GET /api/rate-cards/:id/services?serviceLevelId=` — that level's extra prices on the card.
+  - `PUT /api/rate-cards/:id/services` `{ serviceLevelId, prices: [{ additionalServiceId, rate | null }] }`
+    — one transaction; `null` sends that service back to its standard rate.
+  - `DELETE /api/rate-cards/:id/service-levels/:serviceLevelId` — removes that level's route rates and
+    extra prices from the card, in one transaction. The old `DELETE /:id/services/:serviceId` is gone.
+- **After-hours times are the after-hours range itself**, not working hours — on the After hours
+  additional service, and as a per-card override: `weekdayFrom`/`weekdayTo`, `weekendFrom`/`weekendTo`
+  (`"HH:MM"`) and `weekendAllDay`. A range may cross midnight (`22:00–08:00`); its start minute is after
+  hours and its end minute is not (22:00 is charged, 08:00 is not). Each pair is both-or-neither, and
+  `weekendAllDay` makes all of Saturday and Sunday after hours with the weekend pair empty (a CHECK).
+  Weekday uses the card's range if set, else the service's; weekend uses the card's (all-day or range)
+  if it sets either, else the service's. The charge is added **once** if the requested `pickupAfter`
+  **or** `deliverBefore` falls after hours. Rows saved as working hours before this were converted by
+  swapping from/to in `prisma/sql/ratingV2.sql`, guarded to run once.
+- **Waiting is pickup + delivery combined**, with the rate's free minutes taken off once per job:
+  60 + 40 = 100 min, 50 free → 50 charged. A stop's wait runs from the newest "arrived" event to that
+  stop's proof (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf`. `invoice_lines.waitMinutes` is
+  the combined figure and `invoice_lines.freeWaitMinutes` the allowance used; lines and priced jobs carry
+  `waitMinutes`, `pickupWaitMinutes`, `deliveryWaitMinutes`, `freeWaitMinutes` and `chargedWaitMinutes`.
+  There is no wait basis any more: `consignments.waitBasis` and `PUT /api/invoices/jobs/:id/wait-basis`
+  were removed.
+
 ### Invoicing — list first, price only what is ticked
 
 Pricing a job costs a paid Google Routes lookup, so the console never prices a whole window:
@@ -922,11 +954,9 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
   (`prisma/sql/invoiceBillTo.sql`); `billTo` in every invoice payload, the PDF and the email
   greeting use it, `billToOverride` echoes what was typed. Its email replaces only the default To;
   Cc stays the customer's. `null` goes back to the customer. Refused once approved.
-- `PUT /api/invoices/jobs/:consignmentId/wait-basis` `{ waitBasis: 'PICKUP' | 'DELIVERY' }` — which
-  stop's waiting is billed (stored on the order, `consignments.waitBasis`, default `DELIVERY`). A
-  job on an invoice that is not approved is re-priced at once (hand-priced lines only move their
-  minutes); an approved invoice is a 409. Returns `{ consignmentId, waitBasis, invoice | null }`.
-  Candidates, priced jobs and invoice lines all carry `pickupWaitMinutes` / `deliveryWaitMinutes`.
+- **Waiting** is billed on pickup + delivery combined (see Rating above). Priced jobs and invoice
+  lines carry both stops' waits, the free minutes and the charged minutes, and the invoice screen
+  shows all three.
 - **Create and add are all-or-nothing.** Any ticked job that is no longer invoiceable is a 409 naming
   it; any that will not price is a 400 naming it. Nothing is dropped silently.
 - **One transaction each.** `createInvoiceWithLines` writes header, lines and totals together (a clash
@@ -946,7 +976,8 @@ The database stores **moments** (UTC). Every rule that cares about a *time of da
 date* reads it in `BUSINESS_TIME_ZONE` through `src/utils/businessTime.ts`, never the server's own
 zone (Render runs in UTC, which made a 5 PM Toronto pickup read as 10 PM):
 
-- **After hours** (`pricing.service.ts`) — weekday/weekend and the HH:MM windows on the business clock.
+- **After hours** (`pricing.service.ts`) — weekday/weekend and the stored after-hours `HH:MM` ranges
+  (see Rating) are read on the business clock.
 - **Order numbers** (`utils/orderNo.ts`) — the `YYYYMMDD` is the business day.
 - **Printed paperwork** (`documents.brand.ts`) — `fmtDate`/`fmtTime` are business time; `fmtDay`
   prints a calendar-day value (invoice and due dates) unshifted.
@@ -1008,7 +1039,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql` in that order, idempotently, over `pg` |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql`, in that order, idempotently, over `pg` |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
 | `test` / `test:watch` | Vitest, serial (`fileParallelism: false`), 30 s timeouts |
 | `prisma:migrate`, `prisma:deploy` | present but unused — the project does not keep migrations |
@@ -1057,7 +1088,9 @@ prisma/
   sql/map.sql               is_ops_user(), dispatch:tasks policy, invalidation triggers
   sql/positions.sql         dispatch:drivers policy, position broadcast trigger
   sql/routes.sql            route constraints, one-active index, lockdown
-  applyConstraints.ts       applies the five files in order
+  sql/ratingV2.sql          rating v2 (see Rating): rates and extras keyed by service level, the
+                            after-hours CHECKs, and the one-time working-hours → range from/to swap
+  applyConstraints.ts       applies the SQL files in order (ratingV2.sql last)
   seed.ts                   destructive rebuild
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
   seedBuildings.ts          +72 orders at 58 real GTA buildings (BLD-), --clean

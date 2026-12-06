@@ -6,8 +6,8 @@
  *   npx tsx prisma/seedCatalogues.ts --clean   remove them again
  *
  * Erases nothing else. Every row is upserted on its unique name, so re-running
- * updates sort order rather than duplicating. `--clean` skips any entry a rate
- * plan already prices, because deleting it would silently drop that price.
+ * updates sort order rather than duplicating. `--clean` skips any freight item
+ * an order still uses, because deleting it would rewrite that order's history.
  */
 import { prisma } from '../src/config/prisma.js';
 
@@ -76,16 +76,21 @@ async function seed() {
 }
 
 async function clean() {
-  // A freight item named on a route rate is left alone: the FK is Restrict, and
-  // removing it would take a rate card's price with it. Additional services are
-  // priced by nothing since rate cards replaced rate plans, so none are held.
-  const pricedItems = await prisma.routeRate.findMany({
+  // Rating v2: route rates no longer name a freight item, so no price can hold
+  // one. What still does is an order — a consignment records how its freight was
+  // presented, and deleting the item would break (or, with Restrict, block) that
+  // history. So a freight item stays while any consignment points at it.
+  // Additional services are priced by nothing since rate cards replaced rate
+  // plans, so none are held.
+  const usedItems = await prisma.consignment.findMany({
     select: { freightItemId: true },
     distinct: ['freightItemId'],
   });
 
   const keepServices = new Set<string>();
-  const keepItems = new Set(pricedItems.map((r) => r.freightItemId));
+  const keepItems = new Set(
+    usedItems.map((r) => r.freightItemId).filter((id): id is string => id != null),
+  );
 
   const services = await prisma.additionalService.findMany({
     where: { name: { in: ADDITIONAL_SERVICES } },
@@ -103,7 +108,7 @@ async function clean() {
     console.log(`- kept ${s.name}: priced by a rate card`);
   }
   for (const f of items.filter((f) => keepItems.has(f.id))) {
-    console.log(`- kept ${f.name}: priced by a rate card`);
+    console.log(`- kept ${f.name}: used by an order`);
   }
 
   const a = await prisma.additionalService.deleteMany({

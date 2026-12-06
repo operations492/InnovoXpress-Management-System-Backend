@@ -7,7 +7,6 @@ import {
   createInvoiceSchema,
   editLineSchema,
   invoiceIdParamSchema,
-  invoiceJobParamSchema,
   invoiceLineParamSchema,
   listInvoicesQuerySchema,
   previewInvoiceSchema,
@@ -16,7 +15,6 @@ import {
   sendInvoiceSchema,
   updateFinanceSettingsSchema,
   updateInvoiceSchema,
-  setWaitBasisSchema,
 } from '../../schemas/invoice.schema.js';
 import * as controller from './invoices.controller.js';
 
@@ -144,16 +142,6 @@ router.post(
   requireMinRole('operator'),
   validate(invoiceLineParamSchema, 'params'),
   controller.repriceLine,
-);
-
-// Bill a job's waiting at its pickup or its drop-off. Keyed by the order, not a
-// line: the switch also sits on jobs that are not on any invoice yet.
-router.put(
-  '/jobs/:consignmentId/wait-basis',
-  requireMinRole('operator'),
-  validate(invoiceJobParamSchema, 'params'),
-  validate(setWaitBasisSchema),
-  controller.setWaitBasis,
 );
 
 export default router;

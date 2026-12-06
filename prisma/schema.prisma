@@ -139,7 +139,8 @@ model ServiceLevel {
 
   consignments Consignment[]
 
-  routeRates RouteRate[]
+  routeRates   RouteRate[]
+  cardServices RateCardService[]
 
   @@index([active, sortOrder])
   @@map("service_levels")
@@ -177,13 +178,16 @@ model AdditionalService {
   /// MANUAL unless the system decides this charge for itself.
   trigger ServiceTrigger @default(MANUAL)
 
-  /// Normal business hours as "HH:MM", local time, and the thing an automatic
-  /// charge measures a job against. Each window is stored as a pair or not at
-  /// all; null means the hours were never set, so nothing can be outside them.
-  weekdayFrom String?
-  weekdayTo   String?
-  weekendFrom String?
-  weekendTo   String?
+  /// The AFTER-HOURS range itself, "HH:MM" local business time — not working
+  /// hours. A range may cross midnight (22:00–08:00): its start is after hours,
+  /// its end is not. Each range is a pair or neither; neither means "never after
+  /// hours" on those days. `weekendAllDay` makes all of Saturday and Sunday after
+  /// hours and then the weekend pair stays empty (CHECK in prisma/sql/ratingV2.sql).
+  weekdayFrom   String?
+  weekdayTo     String?
+  weekendFrom   String?
+  weekendTo     String?
+  weekendAllDay Boolean @default(false)
 
   cardServices RateCardService[]
   onOrders     ConsignmentService[]
@@ -230,7 +234,6 @@ model FreightItem {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  routeRates   RouteRate[]
   consignments Consignment[]
 
   @@index([active, sortOrder])
@@ -547,10 +550,6 @@ model Consignment {
   /// instead of paying for a lookup every time. Null until known. Added by
   /// prisma/sql/billableDistance.sql.
   billableDistanceM Int?
-  /// Which stop's waiting time is billed: "PICKUP" or "DELIVERY" (the default).
-  /// Switched per job on the invoice screen until its invoice is approved.
-  /// Added by prisma/sql/waitBasis.sql (with a CHECK on the two values).
-  waitBasis String @default("DELIVERY")
 
   // --- scheduling ---
   /// Four planning windows, all REQUIRED and all ordered by CHECK constraints:
@@ -1182,14 +1181,16 @@ model RateCard {
   /// Stored as a percentage (50 means 50%), 0 means the card carries no levy.
   levyPct Decimal @default(0) @db.Decimal(5, 2)
 
-  /// This customer's business hours for the After hours charge, "HH:MM".
-  /// A null pair means the After hours service's own hours for those days, the
-  /// way a blank price means the standard price. Each window is a pair or
-  /// neither (CHECK in prisma/sql/rateCardHours.sql).
-  weekdayFrom String?
-  weekdayTo   String?
-  weekendFrom String?
-  weekendTo   String?
+  /// This customer's AFTER-HOURS range for the After hours charge, "HH:MM",
+  /// same meaning as on AdditionalService (may cross midnight; start inside, end
+  /// not). A null pair means the After hours service's own range for those days,
+  /// the way a blank price means the standard price. The weekend is the card's
+  /// own when `weekendAllDay` is set or its weekend pair is (ratingV2.sql).
+  weekdayFrom   String?
+  weekdayTo     String?
+  weekendFrom   String?
+  weekendTo     String?
+  weekendAllDay Boolean @default(false)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1216,8 +1217,7 @@ model RouteRate {
 
   serviceLevelId String
   serviceLevel   ServiceLevel @relation(fields: [serviceLevelId], references: [id], onDelete: Restrict)
-  freightItemId  String
-  freightItem    FreightItem  @relation(fields: [freightItemId], references: [id], onDelete: Restrict)
+  // No freight item: it is a label on the order and never changes a price.
 
   toZoneId String
   toZone   Zone   @relation(fields: [toZoneId], references: [id], onDelete: Restrict)
@@ -1237,7 +1237,7 @@ model RouteRate {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@unique([rateCardId, serviceLevelId, freightItemId, toZoneId])
+  @@unique([rateCardId, serviceLevelId, toZoneId])
   @@index([rateCardId])
   @@map("route_rates")
 }
@@ -1251,17 +1251,21 @@ model RateCardService {
   rateCardId String
   rateCard   RateCard @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
 
+  /// Extras are priced per service level: a truck after hours is not a car after hours.
+  serviceLevelId String
+  serviceLevel   ServiceLevel @relation(fields: [serviceLevelId], references: [id], onDelete: Cascade)
+
   additionalServiceId String
   additionalService   AdditionalService @relation(fields: [additionalServiceId], references: [id], onDelete: Restrict)
 
-  /// This customer's flat price. Null is never stored: the row is deleted
+  /// This customer's flat price for this service level. Null is never stored: the row is deleted
   /// instead, so 'same as standard' has exactly one representation.
   rate Decimal @db.Decimal(12, 2)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@unique([rateCardId, additionalServiceId])
+  @@unique([rateCardId, serviceLevelId, additionalServiceId])
   @@index([rateCardId])
   @@map("rate_card_services")
 }
@@ -1400,7 +1404,11 @@ model InvoiceLine {
   /// Null means the figure could not be established, which is different from
   /// zero and prints as blank rather than as "0 km".
   distanceKm  Decimal? @db.Decimal(10, 2)
+  /// Pickup wait + delivery wait, combined; free minutes come off once per job.
   waitMinutes Int?
+  /// The rate's free waiting minutes this line was priced with. Null when no rate
+  /// card priced it. Charged minutes = max(0, waitMinutes - freeWaitMinutes).
+  freeWaitMinutes Int?
 
   baseAmount    Decimal @default(0) @db.Decimal(12, 2)
   serviceAmount Decimal @default(0) @db.Decimal(12, 2)

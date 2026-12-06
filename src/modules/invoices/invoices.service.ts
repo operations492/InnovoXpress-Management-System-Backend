@@ -9,7 +9,6 @@ import type {
   ListInvoicesQuery,
   PreviewInvoiceInput,
   PriceJobsInput,
-  SetWaitBasisInput,
   UpdateFinanceSettingsInput,
   UpdateInvoiceInput,
 } from '../../schemas/invoice.schema.js';
@@ -30,6 +29,33 @@ const num = (d: Prisma.Decimal | number | null) => (d === null ? null : Number(d
 
 /* ---------------------------------------------------------------- DTOs */
 
+/**
+ * The billed wait is both stops together: pickup wait plus delivery wait. A
+ * stop with no recorded wait adds nothing; with neither recorded there is no
+ * figure at all.
+ */
+function combinedWait(pickup: number | null | undefined, delivery: number | null | undefined) {
+  return pickup == null && delivery == null ? null : (pickup ?? 0) + (delivery ?? 0);
+}
+
+/**
+ * The three wait figures every line and priced job carries. The rate card's
+ * free minutes come off the combined wait once, not once per stop; with no
+ * card to say how many are free, what is charged is unknown, not zero.
+ */
+function waitFields(waitMinutes: number | null, freeWaitMinutes: number | null) {
+  return {
+    /** Pickup and delivery waits combined. */
+    waitMinutes,
+    /** Free minutes from the rate card that priced it; null when no card did. */
+    freeWaitMinutes,
+    chargedWaitMinutes:
+      waitMinutes === null || freeWaitMinutes === null
+        ? null
+        : Math.max(0, waitMinutes - freeWaitMinutes),
+  };
+}
+
 function toLineDto(row: repo.InvoiceLineRow, w?: repo.WaitWindow) {
   const c = row.consignment;
   const waits = waitsOf(w, c);
@@ -42,8 +68,6 @@ function toLineDto(row: repo.InvoiceLineRow, w?: repo.WaitWindow) {
       status: c.status,
       deliveredAt: c.deliveredAt,
       pickedUpAt: c.pickedUpAt,
-      /** Which stop's wait is billed: 'PICKUP' or 'DELIVERY'. */
-      waitBasis: c.waitBasis,
       date: c.createdAt,
       sender: {
         name: c.senderName,
@@ -70,8 +94,9 @@ function toLineDto(row: repo.InvoiceLineRow, w?: repo.WaitWindow) {
     rateCardId: row.rateCardId,
     levyPct: Number(row.levyPct),
     distanceKm: num(row.distanceKm),
-    waitMinutes: row.waitMinutes,
-    /** Both stops' waits, live, so the switch shows what each choice would bill. */
+    // Stored when the line was priced, so they match the waiting charge on it.
+    ...waitFields(row.waitMinutes, row.freeWaitMinutes),
+    /** Each stop's wait, live: the two parts the combined figure is made of. */
     pickupWaitMinutes: waits.pickup,
     deliveryWaitMinutes: waits.delivery,
     baseAmount: Number(row.baseAmount),
@@ -305,11 +330,16 @@ export async function listInvoiceCandidates(input: InvoiceCandidatesInput) {
 
   return {
     client: { id: client.id, name: client.name, code: client.code, taxExempt: client.taxExempt },
-    jobs: shown.map((j) => ({
-      consignmentId: j.id,
-      orderNo: j.orderNo,
-      ...summaryOf(j, waits.get(j.id)),
-    })),
+    jobs: shown.map((j) => {
+      const s = summaryOf(j, waits.get(j.id));
+      return {
+        consignmentId: j.id,
+        orderNo: j.orderNo,
+        ...s,
+        // Not priced yet, so no card has said how many minutes are free.
+        ...waitFields(combinedWait(s.pickupWaitMinutes, s.deliveryWaitMinutes), null),
+      };
+    }),
     /** More than `limit` jobs matched; the oldest `limit` are listed. */
     truncated: rows.length > CANDIDATE_LIMIT,
     limit: CANDIDATE_LIMIT,
@@ -350,7 +380,7 @@ export async function priceJobs(input: PriceJobsInput) {
 
   return {
     taxPct,
-    jobs: priced.map((p, i) => ({ ...p, ...summaryOf(rows[i]!, waits.get(rows[i]!.id)) })),
+    jobs: priced.map((p, i) => pricedJobDto(p, rows[i]!, waits.get(rows[i]!.id))),
     unavailable: wanted.filter((id) => !found.has(id)),
   };
 }
@@ -423,21 +453,33 @@ export async function previewInvoice(input: PreviewInvoiceInput) {
     from: rangeStart(input.from),
     to: rangeEnd(input.to),
   });
-  const priced = await priceMany(jobs, { taxPct });
+  const [priced, waits] = await Promise.all([
+    priceMany(jobs, { taxPct }),
+    repo.findWaitWindows(jobs.map((j) => j.id)),
+  ]);
 
   return {
     client: { id: client.id, name: client.name, code: client.code, taxExempt: client.taxExempt },
     taxPct,
-    jobs: priced.map((p, i) => ({ ...p, ...summaryOf(jobs[i]) })),
+    jobs: priced.map((p, i) => pricedJobDto(p, jobs[i]!, waits.get(jobs[i]!.id))),
     totals: totalsOf(priced.filter((p) => p.ok)),
+  };
+}
+
+/** A priced job as the console shows it: the price, the order, and its waits. */
+function pricedJobDto(p: PricedJob, job: repo.InvoiceableRow, w?: repo.WaitWindow) {
+  return {
+    ...p,
+    ...summaryOf(job, w),
+    // Last, so the combined minutes and free minutes are the ones it was priced on.
+    ...waitFields(p.waitMinutes, p.freeWaitMinutes),
   };
 }
 
 function summaryOf(job: repo.InvoiceableRow, w?: repo.WaitWindow) {
   const waits = waitsOf(w, job);
   return {
-    /** Which stop's wait is billed, and what each stop would bill. */
-    waitBasis: job.waitBasis,
+    /** Each stop's wait; the billed wait is the two combined. */
     pickupWaitMinutes: waits.pickup,
     deliveryWaitMinutes: waits.delivery,
     clientReference: job.clientReference,
@@ -531,6 +573,7 @@ function lineCreate(invoiceId: string, p: PricedJob): Prisma.InvoiceLineUnchecke
     levyPct: p.levyPct,
     distanceKm: p.distanceKm,
     waitMinutes: p.waitMinutes,
+    freeWaitMinutes: p.freeWaitMinutes,
     baseAmount: p.baseAmount,
     serviceAmount: p.serviceAmount,
     levyAmount: p.levyAmount,
@@ -826,6 +869,7 @@ export async function repriceLine(id: string, lineId: string) {
       levyPct: p.levyPct,
       distanceKm: p.distanceKm,
       waitMinutes: p.waitMinutes,
+      freeWaitMinutes: p.freeWaitMinutes,
       baseAmount: p.baseAmount,
       serviceAmount: p.serviceAmount,
       levyAmount: p.levyAmount,
@@ -841,51 +885,6 @@ export async function repriceLine(id: string, lineId: string) {
 }
 
 /* ----------------------------------------------------------- approval */
-
-/* -------------------------------------------------------- waiting stop */
-
-/**
- * Bill a job's waiting time at its pickup or at its drop-off.
- *
- * Stored on the order, so a job not yet on an invoice is simply priced the new
- * way next time it is priced (the console asks again). On an invoice that is
- * not approved the line is re-priced at once; an approved invoice is locked,
- * like every other figure on it. If that re-price is refused, the choice is put
- * back, so the order and its invoice line never disagree about which stop.
- */
-export async function setWaitBasis(consignmentId: string, input: SetWaitBasisInput) {
-  const job = await repo.findWaitBasisTarget(consignmentId);
-  if (!job) throw AppError.notFound('Order not found');
-  const line = job.invoiceLine;
-  if (line) mustBeEditable(line.invoice);
-
-  const changed = job.waitBasis !== input.waitBasis;
-  if (changed) await repo.setWaitBasis(job.id, input.waitBasis);
-  const result = (invoice: Awaited<ReturnType<typeof detailDto>> | null) => ({
-    consignmentId: job.id,
-    waitBasis: input.waitBasis,
-    invoice,
-  });
-  if (!line) return result(null);
-
-  // Priced from a card: re-price the line so the waiting charge follows.
-  if (line.rateCardId) {
-    try {
-      return result(await repriceLine(line.invoice.id, line.id));
-    } catch (err) {
-      if (changed) await repo.setWaitBasis(job.id, job.waitBasis === 'PICKUP' ? 'PICKUP' : 'DELIVERY');
-      throw err;
-    }
-  }
-
-  // Priced by hand: the amounts are the operator's; only the minutes shown follow.
-  const waits = waitsOf((await repo.findWaitWindows([job.id])).get(job.id), job);
-  await repo.setLineWaitMinutes(
-    line.id,
-    input.waitBasis === 'PICKUP' ? waits.pickup : waits.delivery,
-  );
-  return result(await detailDto(line.invoice.id));
-}
 
 export async function approveInvoice(id: string, actorId: string) {
   const row = await invoiceOr404(id);

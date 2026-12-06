@@ -17,6 +17,7 @@ export const cardSelect = {
   weekdayTo: true,
   weekendFrom: true,
   weekendTo: true,
+  weekendAllDay: true,
   createdAt: true,
   updatedAt: true,
   client: { select: { id: true, name: true, code: true } },
@@ -29,7 +30,6 @@ export type CardRow = Prisma.RateCardGetPayload<{ select: typeof cardSelect }>;
 export const rateSelect = {
   id: true,
   serviceLevelId: true,
-  freightItemId: true,
   toZoneId: true,
   baseRate: true,
   freeKm: true,
@@ -39,7 +39,6 @@ export const rateSelect = {
   active: true,
   updatedAt: true,
   serviceLevel: { select: { id: true, name: true } },
-  freightItem: { select: { id: true, name: true } },
   toZone: { select: { id: true, name: true } },
 } satisfies Prisma.RouteRateSelect;
 
@@ -135,13 +134,12 @@ export async function countCardUsage(card: {
 
 export function listRates(
   rateCardId: string,
-  filter: { serviceLevelId?: string; freightItemId?: string },
+  filter: { serviceLevelId?: string },
 ): Promise<RateRow[]> {
   return prisma.routeRate.findMany({
     where: {
       rateCardId,
       ...(filter.serviceLevelId ? { serviceLevelId: filter.serviceLevelId } : {}),
-      ...(filter.freightItemId ? { freightItemId: filter.freightItemId } : {}),
     },
     select: rateSelect,
     orderBy: [{ toZone: { name: 'asc' } }],
@@ -161,7 +159,6 @@ export function upsertRate(
   key: {
     rateCardId: string;
     serviceLevelId: string;
-    freightItemId: string;
     toZoneId: string;
   },
   values: {
@@ -174,7 +171,7 @@ export function upsertRate(
 ): Promise<RateRow> {
   return prisma.routeRate.upsert({
     where: {
-      rateCardId_serviceLevelId_freightItemId_toZoneId: key,
+      rateCardId_serviceLevelId_toZoneId: key,
     },
     create: { ...key, ...values },
     update: { ...values, active: true },
@@ -182,51 +179,59 @@ export function upsertRate(
   });
 }
 
-/** The one row that prices a job into this zone, or nothing. */
+/**
+ * The one row that prices a job into this zone on this service level, or
+ * nothing. What the job carries plays no part: there is exactly one answer.
+ */
 export function findRateByRoute(key: {
   rateCardId: string;
   serviceLevelId: string;
-  freightItemId: string;
   toZoneId: string;
 }): Promise<RateRow | null> {
   return prisma.routeRate.findUnique({
-    where: { rateCardId_serviceLevelId_freightItemId_toZoneId: key },
+    where: { rateCardId_serviceLevelId_toZoneId: key },
     select: rateSelect,
   });
 }
 
 /**
- * Every rate into this zone on this service level, whatever the freight item.
- *
- * The fallback behind loose matching: the item table is barely involved in
- * pricing, so a job with no freight item still has to be quotable. Ordered so
- * the answer is stable rather than whatever the planner happens to return —
- * an unstable pick would make the same job price two different ways.
+ * Delete one zone price. If it was the level's last price on this card, the
+ * level is no longer on the card, so its extra prices go in the same
+ * transaction — otherwise they would linger, invisible in the editor, and
+ * silently come back the day someone re-adds the level.
  */
-export function findRatesForZone(key: {
-  rateCardId: string;
-  serviceLevelId: string;
-  toZoneId: string;
-}): Promise<RateRow[]> {
-  return prisma.routeRate.findMany({
-    where: { ...key, active: true },
-    orderBy: [{ freightItem: { sortOrder: 'asc' } }, { freightItem: { name: 'asc' } }],
-    select: rateSelect,
+export function deleteRate(rateId: string, rateCardId: string, serviceLevelId: string) {
+  return prisma.$transaction(async (tx) => {
+    await tx.routeRate.delete({ where: { id: rateId }, select: { id: true } });
+    const left = await tx.routeRate.count({ where: { rateCardId, serviceLevelId } });
+    if (left === 0) await tx.rateCardService.deleteMany({ where: { rateCardId, serviceLevelId } });
   });
 }
 
-export function deleteRate(rateId: string) {
-  return prisma.routeRate.delete({ where: { id: rateId }, select: { id: true } });
+/**
+ * Take one service level off a card: its rates and its extra prices together,
+ * in one transaction, so the card is never left pricing extras for a level it
+ * no longer carries (or the other way round).
+ */
+export async function deleteServiceLevelFromCard(
+  rateCardId: string,
+  serviceLevelId: string,
+): Promise<{ rates: number; services: number }> {
+  const [rates, services] = await prisma.$transaction([
+    prisma.routeRate.deleteMany({ where: { rateCardId, serviceLevelId } }),
+    prisma.rateCardService.deleteMany({ where: { rateCardId, serviceLevelId } }),
+  ]);
+  return { rates: rates.count, services: services.count };
 }
 
 /* ------------------------------------------------- additional services */
 
 /**
- * Every live additional service, with this card's override attached where one
- * exists. One query rather than two lists the caller has to stitch together,
- * and it is the shape the editor's dialog renders directly.
+ * Every live additional service, with this card's price on this service level
+ * attached where one exists. One query rather than two lists the caller has to
+ * stitch together, and it is the shape the editor's dialog renders directly.
  */
-export function listServicesForCard(rateCardId: string) {
+export function listServicesForCard(rateCardId: string, serviceLevelId: string) {
   return prisma.additionalService.findMany({
     where: { active: true },
     select: {
@@ -235,7 +240,10 @@ export function listServicesForCard(rateCardId: string) {
       sortOrder: true,
       defaultRate: true,
       trigger: true,
-      cardServices: { where: { rateCardId }, select: { id: true, rate: true } },
+      cardServices: {
+        where: { rateCardId, serviceLevelId },
+        select: { id: true, rate: true },
+      },
     },
     orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
   });
@@ -243,26 +251,42 @@ export function listServicesForCard(rateCardId: string) {
 
 export type ServiceForCardRow = Awaited<ReturnType<typeof listServicesForCard>>[number];
 
-export function upsertCardService(
+/**
+ * Save several extra prices for one card and level in one transaction: a
+ * number is written (created or replaced), a null removes the row so the
+ * service falls back to its standard price. All of them land or none do.
+ */
+export async function putCardServices(
   rateCardId: string,
-  additionalServiceId: string,
-  values: { rate: number },
-) {
-  return prisma.rateCardService.upsert({
-    where: { rateCardId_additionalServiceId: { rateCardId, additionalServiceId } },
-    create: { rateCardId, additionalServiceId, ...values },
-    update: values,
-    select: { id: true },
-  });
+  serviceLevelId: string,
+  prices: { additionalServiceId: string; rate: number | null }[],
+): Promise<void> {
+  await prisma.$transaction(
+    prices.map(({ additionalServiceId, rate }) =>
+      rate === null
+        ? prisma.rateCardService.deleteMany({
+            where: { rateCardId, serviceLevelId, additionalServiceId },
+          })
+        : prisma.rateCardService.upsert({
+            where: {
+              rateCardId_serviceLevelId_additionalServiceId: {
+                rateCardId,
+                serviceLevelId,
+                additionalServiceId,
+              },
+            },
+            create: { rateCardId, serviceLevelId, additionalServiceId, rate },
+            update: { rate },
+            select: { id: true },
+          }),
+    ),
+  );
 }
 
-export function deleteCardService(rateCardId: string, additionalServiceId: string) {
-  return prisma.rateCardService.deleteMany({ where: { rateCardId, additionalServiceId } });
-}
-
-export function findAdditionalServiceById(id: string) {
-  return prisma.additionalService.findUnique({
-    where: { id },
+/** Which of these additional service ids exist at all. */
+export function findAdditionalServicesByIds(ids: string[]) {
+  return prisma.additionalService.findMany({
+    where: { id: { in: ids } },
     select: { id: true, name: true, active: true },
   });
 }
@@ -284,8 +308,4 @@ export function countZonesInList(zoneListId: string, zoneIds: string[]): Promise
 
 export function findServiceLevelById(id: string) {
   return prisma.serviceLevel.findUnique({ where: { id }, select: { id: true, name: true } });
-}
-
-export function findFreightItemById(id: string) {
-  return prisma.freightItem.findUnique({ where: { id }, select: { id: true, name: true } });
 }

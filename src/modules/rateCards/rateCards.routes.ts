@@ -3,15 +3,16 @@ import { authenticate } from '../../middleware/auth.js';
 import { requireMinRole } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 import {
-  cardServiceParamSchema,
   createRateCardSchema,
+  listCardServicesQuerySchema,
   listRateCardsQuerySchema,
   listRatesQuerySchema,
-  putCardServiceSchema,
+  putCardServicesSchema,
   putRouteRateSchema,
   quoteSchema,
   rateCardIdParamSchema,
   rateParamSchema,
+  serviceLevelParamSchema,
   updateRateCardSchema,
 } from '../../schemas/rateCard.schema.js';
 import * as controller from './rateCards.controller.js';
@@ -52,8 +53,8 @@ router.post(
 );
 
 /*
- * The grid. Reading is filtered by service level and freight item because that
- * is how the editor works: pick one of each, then fill in the zone pairs.
+ * The grid. Reading is filtered by service level because that is how the editor
+ * works: pick a level, then fill in the zone pairs.
  */
 router.get(
   '/:id/rates',
@@ -77,29 +78,37 @@ router.delete(
 );
 
 /*
- * Accessorials. The catalogue holds what each charge is normally worth; this is
- * where one customer's price departs from it. Clearing every field removes the
- * override rather than storing a row of nulls, so the card goes back to
- * following the catalogue.
+ * Taking a whole service level off the card: its rates and its extra prices go
+ * together, because a level with prices for extras but no lane rates (or the
+ * reverse) is half a price list nobody meant to keep.
+ */
+router.delete(
+  '/:id/service-levels/:serviceLevelId',
+  requireMinRole('admin'),
+  validate(serviceLevelParamSchema, 'params'),
+  controller.removeServiceLevel,
+);
+
+/*
+ * Accessorials, priced per service level. The catalogue holds what each charge
+ * is normally worth; this is where one customer's price for one level departs
+ * from it. The write replaces that level's list in one go — a null rate removes
+ * the override rather than storing a row of nulls, so the card goes back to
+ * following the catalogue for that charge.
  */
 router.get(
   '/:id/services',
   requireMinRole('operator'),
   validate(rateCardIdParamSchema, 'params'),
+  validate(listCardServicesQuerySchema, 'query'),
   controller.listServices,
 );
 router.put(
   '/:id/services',
   requireMinRole('admin'),
   validate(rateCardIdParamSchema, 'params'),
-  validate(putCardServiceSchema),
-  controller.putService,
-);
-router.delete(
-  '/:id/services/:serviceId',
-  requireMinRole('admin'),
-  validate(cardServiceParamSchema, 'params'),
-  controller.removeService,
+  validate(putCardServicesSchema),
+  controller.putServices,
 );
 
 export default router;

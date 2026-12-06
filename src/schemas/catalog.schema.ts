@@ -47,26 +47,49 @@ const clock = z
   .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM on a 24-hour clock');
 
 /*
- * Business hours travel as one value object and are replaced wholesale, the way
- * a client's address does — null clears both windows. Each window is set as a
- * pair or not at all: half a window cannot say when the working day ends.
+ * After-hours travel as one value object and are replaced wholesale, the way a
+ * client's address does — null clears every range. The pairs are the
+ * AFTER-HOURS RANGE itself, not the working day: from is the first minute that
+ * counts as after hours, to is the first minute that no longer does. A range
+ * may cross midnight (22:00–08:00 is one range, not an error).
+ *
+ * Each range is set as a pair or not at all — half a range cannot say when
+ * after hours ends — and a pair that starts and ends on the same minute is
+ * refused, because it would be either empty or the whole day and nobody can
+ * tell which. `weekendAllDay` says the whole weekend is after hours; it and a
+ * weekend range are alternatives, never both.
  */
-export const businessHoursSchema = z
+export const afterHoursSchema = z
   .object({
     weekdayFrom: clock.nullable().default(null),
     weekdayTo: clock.nullable().default(null),
     weekendFrom: clock.nullable().default(null),
     weekendTo: clock.nullable().default(null),
+    weekendAllDay: z.boolean().default(false),
   })
   .strict()
   .refine((v) => (v.weekdayFrom === null) === (v.weekdayTo === null), {
-    message: 'Give both ends of the weekday window, or neither',
+    message: 'Give both ends of the weekday after-hours range, or neither',
     path: ['weekdayTo'],
   })
   .refine((v) => (v.weekendFrom === null) === (v.weekendTo === null), {
-    message: 'Give both ends of the weekend window, or neither',
+    message: 'Give both ends of the weekend after-hours range, or neither',
     path: ['weekendTo'],
+  })
+  .refine((v) => v.weekdayFrom === null || v.weekdayFrom !== v.weekdayTo, {
+    message: "The weekday after-hours range can't start and end at the same time",
+    path: ['weekdayTo'],
+  })
+  .refine((v) => v.weekendFrom === null || v.weekendFrom !== v.weekendTo, {
+    message: "The weekend after-hours range can't start and end at the same time",
+    path: ['weekendTo'],
+  })
+  .refine((v) => !(v.weekendAllDay && (v.weekendFrom !== null || v.weekendTo !== null)), {
+    message: 'Choose all weekend or a weekend range, not both',
+    path: ['weekendAllDay'],
   });
+
+export type AfterHoursInput = z.infer<typeof afterHoursSchema>;
 
 export const createAdditionalServiceSchema = z
   .object({
@@ -82,8 +105,11 @@ export const updateAdditionalServiceSchema = z
     sortOrder: sortOrder.optional(),
     active: z.boolean().optional(),
     defaultRate: defaultRate.nullable().optional(),
-    /** Only a system-added charge keeps these; the service refuses them otherwise. */
-    hours: businessHoursSchema.nullable().optional(),
+    /**
+     * The after-hours ranges (may cross midnight). Only a system-added charge
+     * keeps these; the service refuses them otherwise.
+     */
+    hours: afterHoursSchema.nullable().optional(),
   })
   .strict()
   .refine((v) => Object.keys(v).length > 0, { message: 'Nothing to update' });

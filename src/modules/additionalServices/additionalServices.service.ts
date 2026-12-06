@@ -26,12 +26,18 @@ function toDto(row: repo.EntryRow) {
     /** Decimal to number for JSON; null means "no standard price". */
     defaultRate: row.defaultRate === null ? null : Number(row.defaultRate.toString()),
     trigger: row.trigger,
-    /** Always present, even on a manual charge, so the console needs no null check. */
+    /**
+     * The after-hours range: the times this charge applies, not working hours.
+     * A pair may cross midnight (22:00–08:00); a null pair means never after
+     * hours on those days; `weekendAllDay` makes all of Sat/Sun after hours.
+     * Always present, even on a manual charge, so the console needs no null check.
+     */
     hours: {
       weekdayFrom: row.weekdayFrom,
       weekdayTo: row.weekdayTo,
       weekendFrom: row.weekendFrom,
       weekendTo: row.weekendTo,
+      weekendAllDay: row.weekendAllDay,
     },
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -73,11 +79,17 @@ export async function updateAdditionalService(id: string, input: UpdateAdditiona
   if (!existing) throw AppError.notFound('Additional service not found');
   if (input.name !== undefined) await assertNameFree(input.name, id);
 
-  // Hours only mean something to a charge the system applies by itself; on a
-  // charge an operator ticks they would be a setting that silently does nothing.
+  // An after-hours range only means something to a charge the system applies by
+  // itself; on a charge an operator ticks it would be a setting that silently
+  // does nothing.
   if (input.hours !== undefined && existing.trigger === 'MANUAL') {
-    throw AppError.badRequest('Only a system-added charge keeps business hours');
+    throw AppError.badRequest('Only a system-added charge has after-hours times');
   }
+
+  // All five after-hours fields are written together, so a range is never left
+  // half-old, half-new. `hours: null` clears every range. An all-day weekend
+  // carries no weekend pair: the flag already says the whole of Sat/Sun.
+  const weekendAllDay = input.hours?.weekendAllDay ?? false;
 
   return toDto(
     await repo.update(id, {
@@ -89,8 +101,9 @@ export async function updateAdditionalService(id: string, input: UpdateAdditiona
         ? {
             weekdayFrom: input.hours?.weekdayFrom ?? null,
             weekdayTo: input.hours?.weekdayTo ?? null,
-            weekendFrom: input.hours?.weekendFrom ?? null,
-            weekendTo: input.hours?.weekendTo ?? null,
+            weekendFrom: weekendAllDay ? null : (input.hours?.weekendFrom ?? null),
+            weekendTo: weekendAllDay ? null : (input.hours?.weekendTo ?? null),
+            weekendAllDay,
           }
         : {}),
     }),

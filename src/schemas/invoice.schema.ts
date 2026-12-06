@@ -178,12 +178,6 @@ export const listInvoicesQuerySchema = z
 
 export const invoiceIdParamSchema = z.object({ id }).strict();
 export const invoiceLineParamSchema = z.object({ id, lineId: id }).strict();
-export const invoiceJobParamSchema = z.object({ consignmentId: id }).strict();
-
-/** Which stop a job's waiting time is billed at. */
-export const setWaitBasisSchema = z
-  .object({ waitBasis: z.enum(['PICKUP', 'DELIVERY']) })
-  .strict();
 
 /**
  * Emailing an approved invoice. Up to 50 addresses each in To and Cc: the most
@@ -218,4 +212,3 @@ export type EditLineInput = z.infer<typeof editLineSchema>;
 export type ListInvoicesQuery = z.infer<typeof listInvoicesQuerySchema>;
 export type UpdateFinanceSettingsInput = z.infer<typeof updateFinanceSettingsSchema>;
 export type SendInvoiceInput = z.infer<typeof sendInvoiceSchema>;
-export type SetWaitBasisInput = z.infer<typeof setWaitBasisSchema>;

@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { businessHoursSchema } from './catalog.schema.js';
+import { afterHoursSchema } from './catalog.schema.js';
 
 /*
- * A rate card and the five numbers that price one route through it.
+ * A rate card and the five numbers that price a job into one zone through it.
  *
  * The five are deliberately all there is: a base rate, the distance it covers,
  * the rate beyond that, the waiting time it covers, and the rate beyond that.
@@ -53,10 +53,11 @@ export const updateRateCardSchema = z
     active: z.boolean().optional(),
     levyPct: percent.optional(),
     /**
-     * This customer's hours for the After hours charge, replaced wholesale. A
-     * null window (or `hours: null`) means the After hours service's own hours.
+     * This customer's after-hours ranges for the After hours charge, replaced
+     * wholesale. A null range (or `hours: null`) means the After hours
+     * service's own range is used.
      */
-    hours: businessHoursSchema.nullable().optional(),
+    hours: afterHoursSchema.nullable().optional(),
   })
   .strict()
   .refine((v) => Object.keys(v).length > 0, { message: 'Nothing to update' });
@@ -68,8 +69,10 @@ export const updateRateCardSchema = z
 export const putRouteRateSchema = z
   .object({
     serviceLevelId: z.string().min(1),
-    freightItemId: z.string().min(1),
-    /** Where the job is going. Where it came from does not change the price. */
+    /**
+     * Where the job is going. Where it came from, and what it carries, do not
+     * change the price.
+     */
     toZoneId: z.string().min(1),
     baseRate: amount.default(0),
     freeKm: km.default(0),
@@ -79,19 +82,39 @@ export const putRouteRateSchema = z
   })
   .strict();
 
+/** The extras dialog is opened for one service level at a time. */
+export const listCardServicesQuerySchema = z
+  .object({ serviceLevelId: z.string().min(1) })
+  .strict();
+
 /**
- * One customer's flat price for one additional service.
+ * One customer's flat prices for additional services on one service level,
+ * saved together.
  *
  * `rate` is nullable, and sending null is how a card goes back to the catalogue
- * price: the override row is deleted rather than stored as a row of nulls, so
- * "same as standard" has one representation.
+ * price: the row is deleted rather than stored as a null, so "same as
+ * standard" has one representation.
  */
-export const putCardServiceSchema = z
+export const putCardServicesSchema = z
   .object({
-    additionalServiceId: z.string().min(1),
-    rate: amount.nullable().optional(),
+    serviceLevelId: z.string().min(1),
+    prices: z
+      .array(
+        z
+          .object({
+            additionalServiceId: z.string().min(1),
+            rate: amount.nullable(),
+          })
+          .strict(),
+      )
+      .min(1, 'Send at least one price')
+      .max(100, 'Send at most 100 prices at a time'),
   })
-  .strict();
+  .strict()
+  .refine(
+    (v) => new Set(v.prices.map((p) => p.additionalServiceId)).size === v.prices.length,
+    { message: 'Each additional service can appear only once', path: ['prices'] },
+  );
 
 /**
  * A dry run of one card: what a job would cost, with nothing stored.
@@ -106,13 +129,8 @@ export const quoteSchema = z
     pickupPostalCode: z.string().trim().min(1).max(12).optional(),
     deliveryPostalCode: z.string().trim().min(1).max(12),
     serviceLevelId: z.string().min(1),
-    /**
-     * Optional, because matching is loose: a rate whose service level and zone
-     * match still applies when nobody said what is being carried. Refusing to
-     * quote would be the stricter answer and the less useful one.
-     */
-    freightItemId: z.string().min(1).optional(),
     distanceKm: km.default(0),
+    /** Pickup and delivery waiting together; the rate's free minutes come off once. */
     waitMinutes: minutes.default(0),
     additionalServiceIds: z.array(z.string().min(1)).max(50).default([]),
     /** Which day to judge the card's window against. Defaults to today. */
@@ -127,8 +145,8 @@ export const quoteSchema = z
   })
   .strict();
 
-export const cardServiceParamSchema = z
-  .object({ id: z.string().min(1), serviceId: z.string().min(1) })
+export const serviceLevelParamSchema = z
+  .object({ id: z.string().min(1), serviceLevelId: z.string().min(1) })
   .strict();
 
 export const rateCardIdParamSchema = z.object({ id: z.string().min(1) }).strict();
@@ -144,18 +162,18 @@ export const listRateCardsQuerySchema = z
   })
   .strict();
 
-/** The editor asks for one service level and freight item at a time. */
+/** The editor asks for one service level at a time. */
 export const listRatesQuerySchema = z
   .object({
     serviceLevelId: z.string().min(1).optional(),
-    freightItemId: z.string().min(1).optional(),
   })
   .strict();
 
 export type CreateRateCardInput = z.infer<typeof createRateCardSchema>;
 export type UpdateRateCardInput = z.infer<typeof updateRateCardSchema>;
 export type PutRouteRateInput = z.infer<typeof putRouteRateSchema>;
-export type PutCardServiceInput = z.infer<typeof putCardServiceSchema>;
+export type PutCardServicesInput = z.infer<typeof putCardServicesSchema>;
+export type ListCardServicesQuery = z.infer<typeof listCardServicesQuerySchema>;
 export type ListRateCardsQuery = z.infer<typeof listRateCardsQuerySchema>;
 export type ListRatesQuery = z.infer<typeof listRatesQuerySchema>;
 export type QuoteInput = z.infer<typeof quoteSchema>;

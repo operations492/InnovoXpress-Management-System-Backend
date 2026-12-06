@@ -8,10 +8,12 @@ export const entrySelect = {
   sortOrder: true,
   defaultRate: true,
   trigger: true,
+  // The after-hours range itself, not working hours. A pair may cross midnight.
   weekdayFrom: true,
   weekdayTo: true,
   weekendFrom: true,
   weekendTo: true,
+  weekendAllDay: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.AdditionalServiceSelect;
