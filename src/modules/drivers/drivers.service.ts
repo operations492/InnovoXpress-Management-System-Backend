@@ -128,13 +128,11 @@ export async function driverDocuments(id: string) {
 }
 
 /**
- * Store a photo or an ID card, replacing whatever was there.
- *
- * Storage first, then the column — the reverse would leave a row pointing at a
- * file that was never written. The old object is removed only once the new path
- * is committed, so a failed swap leaves the previous document intact.
+ * Take a document down. The counterpart of `putDriverDocument`. Used by an admin
+ * removing a wrong upload (`DELETE /api/drivers/:id/documents/:kind`) and by a
+ * driver removing their own avatar. Removing what is already absent is a no-op
+ * that still answers with the current links.
  */
-/** Take a document down. The counterpart of `putDriverDocument`, same storage rules. */
 export async function removeDriverDocument(id: string, kind: DriverDocKind) {
   const d = await repo.findDocPaths(id);
   if (!d) throw AppError.notFound('Driver not found');
@@ -150,6 +148,13 @@ export async function removeDriverDocument(id: string, kind: DriverDocKind) {
   return driverDocuments(id);
 }
 
+/**
+ * Store a photo or an ID card, replacing whatever was there.
+ *
+ * Storage first, then the column — the reverse would leave a row pointing at a
+ * file that was never written. The old object is removed only once the new path
+ * is committed, so a failed swap leaves the previous document intact.
+ */
 export async function putDriverDocument(id: string, kind: DriverDocKind, file?: Express.Multer.File) {
   if (!file) throw AppError.badRequest('Attach the image as the "file" field');
 

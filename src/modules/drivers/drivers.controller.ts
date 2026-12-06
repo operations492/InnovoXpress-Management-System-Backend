@@ -79,6 +79,11 @@ export const documents = asyncHandler(async (req, res) => {
   res.status(200).json(await driversService.driverDocuments(req.params.id as string));
 });
 
+export const deleteDocument = asyncHandler(async (req, res) => {
+  const kind = req.params.kind as 'photo' | 'id-card';
+  res.status(200).json(await driversService.removeDriverDocument(req.params.id as string, kind));
+});
+
 export const putDocument = asyncHandler(async (req, res) => {
   const kind = req.params.kind as 'photo' | 'id-card';
   res

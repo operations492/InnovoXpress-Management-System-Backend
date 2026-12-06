@@ -97,7 +97,7 @@ router.delete(
   controller.remove,
 );
 
-// Photo + ID card. Both links in one read; uploads are admin-only.
+// Photo + ID card. Both links in one read; uploads and removals are admin-only.
 router.get(
   '/:id/documents',
   requireMinRole('operator'),
@@ -111,6 +111,14 @@ router.post(
   validate(driverDocKindParamSchema, 'params'),
   uploadDriverDoc,
   controller.putDocument,
+);
+
+// Admin removes a wrong upload. Answers with the fresh links, like the upload.
+router.delete(
+  '/:id/documents/:kind',
+  requireMinRole('admin'),
+  validate(driverDocKindParamSchema, 'params'),
+  controller.deleteDocument,
 );
 
 export default router;

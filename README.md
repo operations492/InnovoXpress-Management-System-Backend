@@ -683,6 +683,7 @@ The Drivers tab owns the roster. Reads are operator+, writes are admin.
 | DELETE | `/api/drivers/:id` | admin | | **409 once they have any consignment or proof.** Moved from `/api/users/drivers/:id`, which still works and calls the same function |
 | GET | `/api/drivers/:id/documents` | operator+ | | `{ driverId, photoUrl, idCardUrl }`, both signed, null when absent |
 | POST | `/api/drivers/:id/documents/:kind` | admin | multipart, field `file` | `kind` is `photo` or `id-card`; PNG/JPEG/WebP by magic bytes |
+| DELETE | `/api/drivers/:id/documents/:kind` | admin | — | Removes a wrong upload: clears the column first, then the Storage object; absent is a no-op. Answers with the fresh links |
 
 Documents live in a third private bucket, `driver-docs`. Unlike POD, **object paths carry a random
 segment**: POD paths are deterministic so a retry overwrites its own stale object, whereas a driver
