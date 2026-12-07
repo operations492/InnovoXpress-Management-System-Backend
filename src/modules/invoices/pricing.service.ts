@@ -3,6 +3,7 @@ import { quoteRateCard, type QuoteLine } from '../rateCards/rateCards.service.js
 import { billableDistanceM } from '../routing/routing.google.js';
 import * as repo from './invoices.repository.js';
 import { businessDate, businessToday, zonedParts } from '../../utils/businessTime.js';
+import { priceQuotedJob } from '../quotes/quote.engine.js';
 
 /** One row of the breakdown, ready to be stored or shown. */
 export interface PricedLine {
@@ -13,6 +14,18 @@ export interface PricedLine {
   amount: number;
   sortOrder: number;
   editable: boolean;
+  /*
+   * Quoted jobs only (absent on every rate-card job): what each side says this
+   * row costs, each side's working, which side is charged (null = typed by
+   * hand, or tax), and the quote's reason for the row with who gave it.
+   */
+  cardAmount?: number | null;
+  quotedAmount?: number | null;
+  cardDetail?: string | null;
+  quotedDetail?: string | null;
+  source?: 'CARD' | 'QUOTE' | null;
+  reason?: string | null;
+  reasonBy?: string | null;
 }
 
 export interface PricedJob {
@@ -42,6 +55,20 @@ export interface PricedJob {
   ratingNotes: string;
   lines: PricedLine[];
   warnings: string[];
+  /*
+   * Set only when the job has a current saved quote (see `applyQuotes`); a job
+   * without one carries none of these keys. `quoteNote` says why a quote was
+   * NOT used (it is for another customer or service level).
+   */
+  priceSource?: 'CARD' | 'QUOTE';
+  quoteId?: string | null;
+  quoteNote?: string | null;
+  cardLevyPct?: number | null;
+  quotedLevyPct?: number | null;
+  cardGrandTotal?: number | null;
+  quotedGrandTotal?: number | null;
+  cardFreeWaitMinutes?: number | null;
+  quotedFreeWaitMinutes?: number | null;
 }
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -514,6 +541,10 @@ export async function priceConsignment(
   if (!quote.ok) {
     const out = blank(quote.problem ?? 'This job could not be priced.');
     out.rateCardId = card.id;
+    // The distance was measured (and stored) above. Keep it: a saved quote
+    // prices this job from the ACTUAL km, and dropping it here would bill the
+    // quoted km instead, with a false "not measured" warning.
+    out.distanceKm = distanceKm;
     out.warnings = [...warnings, ...quote.warnings];
     return out;
   }
@@ -631,7 +662,186 @@ export async function priceMany(
     }
   };
   await Promise.all(Array.from({ length: Math.min(PRICE_CONCURRENCY, jobs.length) }, worker));
-  return out;
+  return applyQuotes(jobs, out, ctx);
+}
+
+/* ------------------------------------------------------- saved quotes */
+
+/**
+ * Re-price, from its saved quote, every job that has a current one.
+ *
+ * A job with no current quote gets back the very object `priceConsignment`
+ * returned — no new keys — so a customer who never asked for a quote is billed
+ * exactly as before. A quote that cannot be applied (it throws) falls back to
+ * the rate card with a warning, rather than failing the batch.
+ *
+ * Exported for tests.
+ */
+export async function applyQuotes(
+  jobs: repo.InvoiceableRow[],
+  priced: PricedJob[],
+  ctx: { taxPct: number },
+): Promise<PricedJob[]> {
+  if (jobs.length === 0) return priced;
+  const quotes = await repo.findCurrentQuotes(jobs.map((j) => j.id));
+  if (quotes.size === 0) return priced;
+  const ids = jobs.filter((j) => quotes.has(j.id)).map((j) => j.id);
+  const [windows, ah] = await Promise.all([repo.findWaitWindows(ids), repo.findAfterHoursService()]);
+  return priced.map((p, i) => {
+    const job = jobs[i]!;
+    const q = quotes.get(job.id);
+    if (!q) return p; // same object: parity
+    try {
+      return quotedJob(job, p, q, windows.get(job.id), ah?.id ?? null, ctx);
+    } catch (err) {
+      console.error('[pricing] quote not applied', job.orderNo, err);
+      return {
+        ...p,
+        warnings: [
+          ...p.warnings,
+          'The saved quote could not be applied, so this job was priced from the rate card.',
+        ],
+      };
+    }
+  });
+}
+
+/**
+ * One job priced from its saved quote, with the rate card's answer (`cardJob`,
+ * today's `priceConsignment` result) kept beside every row so either side can
+ * be charged later.
+ *
+ * A quote made for another customer or service level than the order now has
+ * is not used: the card price stands, and the note says why.
+ *
+ * Exported for tests.
+ */
+export function quotedJob(
+  job: repo.InvoiceableRow,
+  cardJob: PricedJob,
+  q: repo.CurrentQuoteRow,
+  w: repo.WaitWindow | undefined,
+  ahId: string | null,
+  ctx: { taxPct: number },
+): PricedJob {
+  if (q.clientId !== job.clientId || q.serviceLevelId !== job.serviceLevelId) {
+    const note = `Quote ${q.ref} v${q.version} is for ${q.clientName} · ${q.serviceLevelName}, order is ${job.client.name} · ${job.serviceLevel?.name ?? 'no service level'} — priced from rate card.`;
+    return {
+      ...cardJob,
+      priceSource: 'CARD',
+      quoteId: q.id,
+      quoteNote: note,
+      warnings: [...cardJob.warnings, note],
+    };
+  }
+
+  const waits = waitsOf(w, job);
+  const waitMinutes = combinedWait(waits);
+  const actualKm =
+    job.billableDistanceM != null ? round2(job.billableDistanceM / 1000) : cardJob.distanceKm;
+  const createdBy = q.createdByName ?? q.createdByEmail;
+
+  const r = priceQuotedJob({
+    quote: {
+      id: q.id,
+      ref: q.ref,
+      version: q.version,
+      distanceKm: Number(q.distanceKm),
+      values: {
+        base: Number(q.base),
+        freeKm: Number(q.freeKm),
+        ratePerKm: Number(q.ratePerKm),
+        freeWaitMinutes: Number(q.freeWaitMinutes),
+        waitRatePerMinute: Number(q.waitRatePerMinute),
+        levyPct: Number(q.levyPct),
+      },
+      services: q.services.map((s) => ({
+        additionalServiceId: s.additionalServiceId,
+        name: s.name,
+        isAfterHours: s.isAfterHours,
+        price: Number(s.price),
+      })),
+      afterHoursIncluded: q.afterHoursIncluded,
+      changes: q.changes.map((c) => ({
+        field: c.field,
+        label: c.label,
+        reason: c.reason,
+        automatic: c.automatic,
+      })),
+      createdBy,
+    },
+    card: {
+      ok: cardJob.ok,
+      rateCardId: cardJob.rateCardId,
+      levyPct: cardJob.levyPct,
+      grandTotal: cardJob.grandTotal,
+      lines: cardJob.lines.map((l) => ({
+        key: l.key,
+        label: l.label,
+        detail: l.detail,
+        amount: l.amount,
+      })),
+    },
+    actualKm,
+    waitMinutes,
+    ticked: job.services.map((s) => ({
+      id: s.additionalServiceId,
+      name: s.additionalService.name,
+      defaultRate:
+        s.additionalService.defaultRate == null ? null : Number(s.additionalService.defaultRate),
+    })),
+    afterHoursServiceId: ahId,
+    taxPct: ctx.taxPct,
+  });
+
+  // The quoted waiting working gets the per-stop split, as the card's does
+  // (its `cardDetail` came from the card line, which already went through it).
+  const lines: PricedLine[] = r.lines.map((l) =>
+    l.key === 'waiting'
+      ? { ...l, detail: withWaitSplit(l.detail, waits), quotedDetail: withWaitSplit(l.quotedDetail, waits) }
+      : l,
+  );
+
+  const notes = [
+    `Priced from quote ${q.ref} v${q.version} (by ${createdBy}).`,
+    ...lines
+      .filter((l) => l.amount !== 0)
+      .map((l) => `${l.label} = ${l.amount.toFixed(2)}${l.detail ? `  (${l.detail})` : ''}`),
+    r.cardGrandTotal !== null
+      ? `Rate card price for this job: ${r.cardGrandTotal.toFixed(2)}.`
+      : // Every problem sentence ends in a full stop already; do not print two.
+        `No rate card price for this job${cardJob.ok ? '' : `: ${(cardJob.problem ?? '').replace(/\.$/, '')}`}.`,
+    `Total = ${r.grandTotal.toFixed(2)}`,
+  ];
+
+  return {
+    consignmentId: job.id,
+    orderNo: job.orderNo,
+    ok: true,
+    problem: null,
+    rateCardId: cardJob.rateCardId,
+    levyPct: r.levyPct,
+    distanceKm: r.distanceKm,
+    waitMinutes,
+    freeWaitMinutes: Number(q.freeWaitMinutes),
+    baseAmount: r.baseAmount,
+    serviceAmount: r.serviceAmount,
+    levyAmount: r.levyAmount,
+    taxAmount: r.taxAmount,
+    grandTotal: r.grandTotal,
+    ratingNotes: notes.join('\n'),
+    lines,
+    warnings: r.warnings,
+    priceSource: 'QUOTE',
+    quoteId: q.id,
+    quoteNote: null,
+    cardLevyPct: r.cardLevyPct,
+    quotedLevyPct: r.quotedLevyPct,
+    cardGrandTotal: r.cardGrandTotal,
+    quotedGrandTotal: r.quotedGrandTotal,
+    cardFreeWaitMinutes: cardJob.ok && cardJob.rateCardId !== null ? cardJob.freeWaitMinutes : null,
+    quotedFreeWaitMinutes: Number(q.freeWaitMinutes),
+  };
 }
 
 function unpriceable(job: repo.InvoiceableRow, problem: string): PricedJob {

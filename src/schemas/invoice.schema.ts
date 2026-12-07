@@ -201,6 +201,18 @@ export const updateFinanceSettingsSchema = z
   })
   .strict();
 
+/**
+ * Charge one row of a quoted job from the rate card or from the quote. Admin
+ * only (see the route). `key` is the price line's key: 'base', 'distance',
+ * 'waiting', 'service:<id>' or 'levy'.
+ */
+export const linePriceSourceSchema = z
+  .object({
+    key: z.string().trim().min(1).max(80),
+    source: z.enum(['CARD', 'QUOTE']),
+  })
+  .strict();
+
 export type PreviewInvoiceInput = z.infer<typeof previewInvoiceSchema>;
 export type InvoiceCandidatesInput = z.infer<typeof invoiceCandidatesSchema>;
 export type PriceJobsInput = z.infer<typeof priceJobsSchema>;
@@ -212,3 +224,4 @@ export type EditLineInput = z.infer<typeof editLineSchema>;
 export type ListInvoicesQuery = z.infer<typeof listInvoicesQuerySchema>;
 export type UpdateFinanceSettingsInput = z.infer<typeof updateFinanceSettingsSchema>;
 export type SendInvoiceInput = z.infer<typeof sendInvoiceSchema>;
+export type LinePriceSourceInput = z.infer<typeof linePriceSourceSchema>;

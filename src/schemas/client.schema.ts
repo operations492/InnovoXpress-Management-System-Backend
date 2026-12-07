@@ -106,7 +106,30 @@ export const listClientsQuerySchema = z
   })
   .strict();
 
+/** The customer picker: a phone (any formatting), a name, a contact, a code prefix or an email. */
+export const clientSearchQuerySchema = z.object({ q: z.string().trim().min(2).max(80) }).strict();
+
+/**
+ * Operator quick-create from the quote window. The code is generated, never
+ * sent; `company` becomes the client name when given, else the person's name.
+ */
+export const quickClientSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Name is required').max(120),
+    phone: z
+      .string()
+      .trim()
+      .min(7)
+      .max(40)
+      .refine((v) => v.replace(/\D/g, '').length >= 7, 'Enter a phone number with at least 7 digits'),
+    email: emailAddress.nullable().optional(),
+    company: z.string().trim().max(120).nullable().optional(),
+  })
+  .strict();
+
 export type ClientAddressInput = z.infer<typeof clientAddressSchema>;
 export type CreateClientInput = z.infer<typeof createClientSchema>;
 export type UpdateClientInput = z.infer<typeof updateClientSchema>;
 export type ListClientsQuery = z.infer<typeof listClientsQuerySchema>;
+export type ClientSearchQuery = z.infer<typeof clientSearchQuerySchema>;
+export type QuickClientInput = z.infer<typeof quickClientSchema>;

@@ -53,10 +53,11 @@ Everything below is real and shipped. Nothing here is a plan.
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
 | Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
-| Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it) |
+| Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it); operators may search by phone and quick-create a customer from the quote window (generated code, "Walk-in" reserved) |
+| Quotes | Estimates from the customer's rate card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports |
 | Reference | One call that fills every console dropdown |
 
-Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no money or pricing columns,
+Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
 no server-side geocoding, no push notifications. The frontend's finance pages are on the real API.
 
 Printing grew out of a spike and is now real: `src/modules/documents/` serves
@@ -172,8 +173,8 @@ routes → controller → service → repository → Prisma
 - Routes wire middleware; controllers only read the request and send the response; services hold every
   rule; repositories hold every query.
 
-**Modules** (`src/modules/`): `auth · chat · clients · consignments · drivers · locations · map · pod · reference
-· documents · routes · routing · serviceLevels · users`.
+**Modules** (`src/modules/`): `auth · chat · clients · consignments · drivers · locations · map · pod · quotes
+· reference · documents · routes · routing · serviceLevels · users`.
 
 - **`routing`** owns the Google Routes client (`routing.google.ts`) and nothing else talks to the provider except
   `routes`, which imports that client. Its two endpoints live under `/api/consignments/:id/...` because the
@@ -181,6 +182,11 @@ routes → controller → service → repository → Prisma
 - **`routes`** owns planned runs at `/api/routes`.
 - **`pod`** is mounted under `/api/consignments/:id/pod` with `mergeParams`.
 - **`locations`** has no routes file; its handlers are mounted by `drivers.routes.ts`.
+- **`quotes`** has three routers: `/api/quotes`, `/api/quote-reports`, and `/api/consignments/:id/quotes`
+  (mounted **before** `/api/consignments`). `quote.engine.ts` is pure and is the one formula for both a
+  quote and an invoice line priced from one, so `invoices` / `pricing.service` import it, and
+  `quotes.calculate` imports the card path (`zones.service`, `rateCards.service`, `routing.google`,
+  `pricing.service`) rather than copying it.
 
 Cross-module imports that exist and are tolerated: `locations.service → drivers.repository`,
 `routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
@@ -232,6 +238,17 @@ logged.
   (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf` in `pricing.service.ts`.
   `invoice_lines.waitMinutes` is the combined figure, `freeWaitMinutes` the allowance. There is no
   wait basis any more.
+- **Quotes are estimates and never touch the card.** A quote prices a job from the customer's rate card
+  (card match → `MATCHED`, or `NO_MATCH` with `NO_CARD` / `CARD_NOT_IN_FORCE` / `INVALID_POSTCODE` /
+  `POSTCODE_NOT_IN_ZONE` / `NO_RATE_FOR_LEVEL`, then typed values). **Waiting is never in its total** —
+  only its terms. Every value that differs from the card needs a reason (≥ 3 chars); the rate card and
+  catalogue are never modified. Saves recalculate and 409 on a stale `calcHash`; each save is a new
+  version (`ref` `Q-000123`, one `isCurrent`), and an order's quotes lock from `EN_ROUTE_TO_PICKUP`.
+  **An invoice prices a quoted job** from the quote's final values with the **actual** km and waits;
+  services not quoted → card/standard price; After Hour only if quoted; a quote for another client or
+  service level → rate card with a warning. Switching a row between card and quoted price is
+  **admin-only**. `price_log` is append-only by trigger (no UPDATE/DELETE/TRUNCATE). Full rules:
+  README §4.16.
 - **Order numbers** are `{CLIENTCODE}-{YYYYMMDD}-{0001}`, allocated by one atomic upsert on
   `order_counters` **before and outside** the insert transaction. Holding that lock for a whole
   transaction made concurrent creates queue and time out. A failed insert burns a number; gaps are fine.
@@ -281,7 +298,9 @@ logged.
   with pickups, assignments and service levels). `npm run seed` deletes both.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
-  ratingV2.sql → ratingV3.sql` (`waitBasis.sql` and `rateCardHours.sql` are gone). `ratingV2.sql` swaps
+  ratingV2.sql → ratingV3.sql → quotes.sql` (`waitBasis.sql` and `rateCardHours.sql` are gone).
+  **Invoice pricing now queries `quotes`, so `quotes.sql` must be applied before deploying this
+  backend** — without it every invoice price fails, quoted or not. `ratingV2.sql` swaps
   stored working hours into after-hours ranges and is guarded to do it once. `constraints.sql` revokes across the whole schema, and
   `positions.sql` calls `is_ops_user()` which `map.sql` creates. The `db:chat`, `db:map`, `db:positions`
   and `db:routes` npm scripts all run the same applier.

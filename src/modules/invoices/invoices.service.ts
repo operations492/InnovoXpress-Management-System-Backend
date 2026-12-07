@@ -6,6 +6,7 @@ import type {
   CreateInvoiceInput,
   EditLineInput,
   InvoiceCandidatesInput,
+  LinePriceSourceInput,
   ListInvoicesQuery,
   PreviewInvoiceInput,
   PriceJobsInput,
@@ -23,9 +24,87 @@ import {
   rangeStart,
 } from '../../utils/businessTime.js';
 import { priceMany, waitsOf, type PricedJob, type PricedLine } from './pricing.service.js';
+import {
+  reapplySources,
+  switchSource,
+  type ChargedRow,
+  type SwitchOptions,
+  type SwitchResult,
+} from '../quotes/quote.engine.js';
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const num = (d: Prisma.Decimal | number | null) => (d === null ? null : Number(d));
+
+/** Who did it: the signed-in user, for the price log. */
+type Actor = { id: string; email: string };
+
+/** A stored `source` column, narrowed. Anything else reads as "typed by hand". */
+const sourceOf = (s: string | null): 'CARD' | 'QUOTE' | null =>
+  s === 'CARD' || s === 'QUOTE' ? s : null;
+
+/** How a side reads in the price log. */
+const srcLabel = (s: 'CARD' | 'QUOTE' | null) =>
+  s === 'CARD' ? 'Rate card' : s === 'QUOTE' ? 'Quoted' : 'Typed by hand';
+
+/** A line's stored breakdown as the quote engine's rows. */
+function chargedRowsOf(line: { priceLines: repo.InvoiceLineRow['priceLines'] }): ChargedRow[] {
+  return line.priceLines.map((p) => ({
+    kind: p.kind,
+    key: p.key,
+    label: p.label,
+    detail: p.detail,
+    amount: Number(p.amount),
+    sortOrder: p.sortOrder,
+    editable: p.editable,
+    cardAmount: num(p.cardAmount),
+    quotedAmount: num(p.quotedAmount),
+    cardDetail: p.cardDetail,
+    quotedDetail: p.quotedDetail,
+    source: sourceOf(p.source),
+    reason: p.reason,
+    reasonBy: p.reasonBy,
+  }));
+}
+
+/** A priced job's row as the quote engine's row (the quote-only columns null when absent). */
+function chargedRowOf(l: PricedLine): ChargedRow {
+  return {
+    ...l,
+    cardAmount: l.cardAmount ?? null,
+    quotedAmount: l.quotedAmount ?? null,
+    cardDetail: l.cardDetail ?? null,
+    quotedDetail: l.quotedDetail ?? null,
+    source: l.source ?? null,
+    reason: l.reason ?? null,
+    reasonBy: l.reasonBy ?? null,
+  };
+}
+
+/** One price_log row as the console reads it. A 1:1 copy of the quotes module's mapper. */
+function toPriceLogDto(r: repo.PriceLogRow) {
+  return {
+    id: r.id,
+    at: r.at,
+    event: r.event as 'QUOTE_SAVED' | 'VALUE_CHANGED' | 'LINE_SOURCE_SWITCHED',
+    actor: { id: r.actorUserId, name: r.actorName, email: r.actorEmail },
+    quoteId: r.quoteId,
+    quoteRef: r.quoteRef,
+    quoteVersion: r.quoteVersion,
+    consignmentId: r.consignmentId,
+    orderNo: r.orderNo,
+    invoiceId: r.invoiceId,
+    invoiceNumber: r.invoiceNumber,
+    invoiceLineId: r.invoiceLineId,
+    clientName: r.clientName,
+    field: r.field,
+    label: r.label,
+    from: r.fromValue,
+    to: r.toValue,
+    reason: r.reason,
+    amount: num(r.amount),
+    message: r.message,
+  };
+}
 
 /* ---------------------------------------------------------------- DTOs */
 
@@ -106,6 +185,23 @@ function toLineDto(row: repo.InvoiceLineRow, w?: repo.WaitWindow) {
     grandTotal: Number(row.grandTotal),
     ratingNotes: row.ratingNotes,
     edited: row.edited,
+    /** CARD for every job not priced from a saved quote. */
+    priceSource: row.priceSource as 'CARD' | 'QUOTE',
+    quote: row.quote
+      ? {
+          id: row.quote.id,
+          ref: row.quote.ref,
+          version: row.quote.version,
+          createdAt: row.quote.createdAt,
+          createdBy: row.quote.createdByName ?? row.quote.createdByEmail,
+        }
+      : null,
+    /** Why the saved quote was not used (another customer or service level). */
+    quoteNote: row.quoteNote,
+    cardLevyPct: num(row.cardLevyPct),
+    quotedLevyPct: num(row.quotedLevyPct),
+    cardGrandTotal: num(row.cardGrandTotal),
+    quotedGrandTotal: num(row.quotedGrandTotal),
     priceLines: row.priceLines.map((p) => ({
       id: p.id,
       kind: p.kind,
@@ -115,7 +211,35 @@ function toLineDto(row: repo.InvoiceLineRow, w?: repo.WaitWindow) {
       amount: Number(p.amount),
       sortOrder: p.sortOrder,
       editable: p.editable,
+      cardAmount: num(p.cardAmount),
+      quotedAmount: num(p.quotedAmount),
+      source: sourceOf(p.source),
+      reason: p.reason,
+      reasonBy: p.reasonBy,
     })),
+  };
+}
+
+/** Quoted prices that differ from the rate card with a reason. Hand edits (source null) are not counted. */
+function priceChangesOf(lines: repo.InvoiceDetailRow['lines']): number {
+  return lines.reduce(
+    (n, l) => n + l.priceLines.filter((p) => p.source === 'QUOTE' && p.reason !== null).length,
+    0,
+  );
+}
+
+/** The detail screen's banner: how much of this invoice came from quotes. */
+function quoteSummaryOf(lines: repo.InvoiceDetailRow['lines'], changedPrices: number) {
+  const quoted = lines.filter((l) => l.priceSource === 'QUOTE');
+  const withCard = quoted.filter((l) => l.cardGrandTotal !== null);
+  return {
+    quotedJobs: quoted.length,
+    changedPrices,
+    deltaVsCard: round2(
+      withCard.reduce((s, l) => s + Number(l.grandTotal) - Number(l.cardGrandTotal), 0),
+    ),
+    jobsWithoutCardPrice: quoted.length - withCard.length,
+    mismatchedQuotes: lines.filter((l) => l.quoteNote !== null).length,
   };
 }
 
@@ -161,8 +285,11 @@ function billToColumns(b: BillToOverrideInput | null) {
 function toInvoiceDto(
   row: repo.InvoiceListRow | repo.InvoiceDetailRow,
   waits?: Map<string, repo.WaitWindow>,
+  priceChangeCount?: number,
 ) {
   const detail = 'lines' in row ? row.lines : null;
+  // The detail counts its own lines; the list is handed one query's answer.
+  const changes = detail ? priceChangesOf(detail) : (priceChangeCount ?? 0);
   return {
     id: row.id,
     number: row.number,
@@ -196,6 +323,8 @@ function toInvoiceDto(
     approvedBy: row.approvedBy,
     approvedAt: row.approvedAt,
     consignmentCount: row._count.lines,
+    /** Quoted prices changed from the rate card with a reason (the list's tag). */
+    priceChangeCount: changes,
     /**
      * One printed line per distinct levy percentage, which is how the sample
      * invoices read: jobs priced on cards with different levies cannot be
@@ -215,6 +344,7 @@ function toInvoiceDto(
                 }))
               : [],
           levyBreakdown: levyByRate(detail),
+          quoteSummary: quoteSummaryOf(detail, changes),
           totalQty: detail.reduce(
             (s, l) => s + l.consignment.items.reduce((q, i) => q + i.qty, 0),
             0,
@@ -583,6 +713,16 @@ function lineCreate(invoiceId: string, p: PricedJob): Prisma.InvoiceLineUnchecke
     // distance was not charged" used to be shown once and thrown away, leaving
     // an under-billed line with nothing on it to say why.
     ratingNotes: [p.ratingNotes, ...p.warnings.map((w) => `! ${w}`)].filter(Boolean).join('\n'),
+    // CARD and nulls for every job not priced from a saved quote.
+    priceSource: p.priceSource ?? 'CARD',
+    quoteId: p.quoteId ?? null,
+    quoteNote: p.quoteNote ?? null,
+    cardLevyPct: p.cardLevyPct ?? null,
+    quotedLevyPct: p.quotedLevyPct ?? null,
+    cardGrandTotal: p.cardGrandTotal ?? null,
+    quotedGrandTotal: p.quotedGrandTotal ?? null,
+    cardFreeWaitMinutes: p.cardFreeWaitMinutes ?? null,
+    quotedFreeWaitMinutes: p.quotedFreeWaitMinutes ?? null,
     priceLines: { create: p.lines.map(priceLineCreate) },
   };
 }
@@ -596,6 +736,13 @@ function priceLineCreate(l: PricedLine) {
     amount: l.amount,
     sortOrder: l.sortOrder,
     editable: l.editable,
+    cardAmount: l.cardAmount ?? null,
+    quotedAmount: l.quotedAmount ?? null,
+    cardDetail: l.cardDetail ?? null,
+    quotedDetail: l.quotedDetail ?? null,
+    source: l.source ?? null,
+    reason: l.reason ?? null,
+    reasonBy: l.reasonBy ?? null,
   };
 }
 
@@ -632,7 +779,9 @@ export async function listInvoices(q: ListInvoicesQuery) {
       : {}),
   };
 
-  return (await repo.listInvoices(where)).map((r) => toInvoiceDto(r));
+  const rows = await repo.listInvoices(where);
+  const counts = await repo.countPriceChanges(rows.map((r) => r.id));
+  return rows.map((r) => toInvoiceDto(r, undefined, counts.get(r.id) ?? 0));
 }
 
 export async function getInvoice(id: string) {
@@ -706,6 +855,22 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
   const line = await repo.findLine(id, lineId);
   if (!line) throw AppError.notFound('That job is not on this invoice');
 
+  /*
+   * The quote-only columns are null on every rate-card job, so carrying them
+   * through changes nothing there. On a quoted job they are kept even on a
+   * row edited by hand, so the panel can still offer "Use card price" and
+   * "Use quoted price" to undo the edit.
+   */
+  const noQuote = {
+    cardAmount: null,
+    quotedAmount: null,
+    cardDetail: null,
+    quotedDetail: null,
+    source: null,
+    reason: null,
+    reasonBy: null,
+  } as const;
+
   const kept = line.priceLines
     .filter((p) => p.kind !== 'LEVY' && p.kind !== 'TAX' && p.kind !== 'MANUAL')
     .map((p) => ({
@@ -716,16 +881,36 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       amount: Number(p.amount),
       sortOrder: p.sortOrder,
       editable: p.editable,
+      cardAmount: num(p.cardAmount),
+      quotedAmount: num(p.quotedAmount),
+      cardDetail: p.cardDetail,
+      quotedDetail: p.quotedDetail,
+      source: sourceOf(p.source),
+      reason: p.reason,
+      reasonBy: p.reasonBy,
     }));
+
+  /*
+   * The console sends a whole group (base + distance + waiting, or every
+   * service) when one value in it changes. Only a value that actually differs
+   * counts as typed by hand; an unchanged one keeps its working, its charged
+   * side and its quote reason, or saving a manual line would quietly strip the
+   * quoted price changes the Approve check is there to show.
+   */
+  const unchanged = (stored: number, sent: number) => round2(stored) === round2(sent);
 
   const set = (kind: 'BASE' | 'DISTANCE' | 'WAITING', amount: number | undefined) => {
     if (amount === undefined) return;
     const found = kept.find((p) => p.kind === kind);
     if (found) {
+      if (unchanged(found.amount, amount)) return;
       found.amount = amount;
       // The old detail described arithmetic that no longer produced this
       // number, so it would read as a lie. Say who changed it instead.
       found.detail = 'edited by hand';
+      // Typed by hand: neither side is charged any more, so it is no longer a
+      // quoted price change.
+      found.source = null;
     } else {
       kept.push({
         kind,
@@ -735,6 +920,7 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
         amount,
         sortOrder: kept.length,
         editable: true,
+        ...noQuote,
       });
     }
   };
@@ -757,8 +943,10 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
     if (!row.editable) {
       throw AppError.badRequest(`"${row.label}" is added by the system and cannot be re-priced`);
     }
+    if (unchanged(row.amount, s.amount)) continue;
     row.amount = s.amount;
     row.detail = 'edited by hand';
+    row.source = null;
   }
 
   const manual =
@@ -770,6 +958,7 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       amount: m.amount,
       sortOrder: 500 + i,
       editable: true,
+      ...noQuote,
     })) ??
     line.priceLines
       .filter((p) => p.kind === 'MANUAL')
@@ -781,6 +970,7 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
         amount: Number(p.amount),
         sortOrder: p.sortOrder,
         editable: true,
+        ...noQuote,
       }));
 
   const rebuilt = [...kept, ...manual].sort((a, b) => a.sortOrder - b.sortOrder);
@@ -794,7 +984,11 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
   // The levy rides on the carriage only, exactly as the quote engine has it.
   const levyPct = Number(line.levyPct);
   const levyAmount = round2((baseAmount * levyPct) / 100);
-  if (levyAmount !== 0) {
+  // A quoted job keeps its levy row even at $0, with both sides' amounts and
+  // which is charged, so "Use card price" for the levy is never lost.
+  const oldLevy =
+    line.priceSource === 'QUOTE' ? line.priceLines.find((p) => p.kind === 'LEVY') : undefined;
+  if (oldLevy || levyAmount !== 0) {
     rebuilt.push({
       kind: 'LEVY',
       key: 'levy',
@@ -803,6 +997,16 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       amount: levyAmount,
       sortOrder: 900,
       editable: false,
+      ...noQuote,
+      ...(oldLevy
+        ? {
+            cardAmount: num(oldLevy.cardAmount),
+            quotedAmount: num(oldLevy.quotedAmount),
+            source: sourceOf(oldLevy.source),
+            reason: oldLevy.reason,
+            reasonBy: oldLevy.reasonBy,
+          }
+        : {}),
     });
   }
 
@@ -810,6 +1014,7 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
   const subTotal = round2(baseAmount + serviceAmount + levyAmount);
   const taxAmount = taxPct > 0 ? round2((subTotal * taxPct) / 100) : 0;
   if (taxAmount !== 0) {
+    const oldTax = line.priceLines.find((p) => p.kind === 'TAX');
     rebuilt.push({
       kind: 'TAX',
       key: 'tax',
@@ -818,11 +1023,14 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       amount: taxAmount,
       sortOrder: 950,
       editable: false,
+      ...noQuote,
+      cardAmount: oldTax ? num(oldTax.cardAmount) : null,
     });
   }
 
-  await repo.replaceLinePrices(
+  const saved = await repo.replaceLinePrices(
     lineId,
+    line.updatedAt,
     {
       baseAmount,
       serviceAmount,
@@ -833,12 +1041,73 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
     },
     rebuilt,
   );
+  if (!saved) throw lineChanged();
   await repo.refreshTotals(id);
   return detailDto(id);
 }
 
-/** Throw away the hand edits on one job and ask the rate card again. */
-export async function repriceLine(id: string, lineId: string) {
+/**
+ * `replaceLinePrices` wrote nothing: the line changed after this request read
+ * it (two admins, two tabs, or a Reprice beside a switch). Nothing was logged
+ * either, so refreshing and trying again is always safe.
+ */
+const lineChanged = () =>
+  AppError.conflict(
+    "Someone else changed this job's prices while you were working. Refresh and try again.",
+  );
+
+/**
+ * One `price_log` row for a change made on an invoice line. `message` is the
+ * one-line sentence the history lists show.
+ */
+function lineLog(args: {
+  actor: Actor | undefined;
+  actorName: string | null;
+  quote: { id: string; ref: string; version: number } | null;
+  invoice: { id: string; number: string; client: { id: string; name: string } };
+  line: { id: string; consignmentId: string; orderNo: string };
+  field: string;
+  label: string;
+  fromValue: string;
+  toValue: string;
+  reason: string | null;
+  amount: number;
+}): Prisma.PriceLogCreateManyInput {
+  const { invoice, line, label, fromValue, toValue, reason } = args;
+  return {
+    event: 'LINE_SOURCE_SWITCHED',
+    actorUserId: args.actor?.id ?? null,
+    actorName: args.actorName,
+    actorEmail: args.actor?.email ?? null,
+    quoteId: args.quote?.id ?? null,
+    quoteRef: args.quote?.ref ?? null,
+    quoteVersion: args.quote?.version ?? null,
+    consignmentId: line.consignmentId,
+    orderNo: line.orderNo,
+    invoiceId: invoice.id,
+    invoiceNumber: invoice.number,
+    invoiceLineId: line.id,
+    clientId: invoice.client.id,
+    clientName: invoice.client.name,
+    field: args.field,
+    label,
+    fromValue,
+    toValue,
+    reason,
+    amount: args.amount,
+    message: `${invoice.number} · ${line.orderNo} · ${label}: ${fromValue} → ${toValue}${reason ? ` (${reason})` : ''}`,
+  };
+}
+
+/**
+ * Throw away the hand edits on one job and ask the rate card — or its saved
+ * quote — again.
+ *
+ * On a quoted job the admin's explicit card/quoted choices survive a reprice;
+ * any that can no longer be applied are logged, in the same transaction. A
+ * rate-card job repriced from the rate card is exactly what it always was.
+ */
+export async function repriceLine(id: string, lineId: string, actor?: Actor) {
   const row = await invoiceOr404(id);
   mustBeEditable(row);
 
@@ -856,32 +1125,236 @@ export async function repriceLine(id: string, lineId: string) {
   if (!p.ok) throw AppError.conflict(p.problem ?? 'That job could not be re-priced.');
   // Still no card: "re-pricing" would only reset the hand-entered prices to $0.
   // Once the customer has an active card, Reprice prices it from that card.
-  if (p.rateCardId === null) {
+  // A job priced from its quote needs no card.
+  if (p.rateCardId === null && p.priceSource !== 'QUOTE') {
     throw AppError.conflict(
       `There is still no active rate card for this customer, so ${p.orderNo} is priced by hand. Edit its prices instead.`,
     );
   }
 
-  await repo.replaceLinePrices(
+  const newSource = p.priceSource ?? 'CARD';
+  let rows: PricedLine[] = p.lines;
+  let money = {
+    levyPct: p.levyPct,
+    freeWaitMinutes: p.freeWaitMinutes,
+    baseAmount: p.baseAmount,
+    serviceAmount: p.serviceAmount,
+    levyAmount: p.levyAmount,
+    taxAmount: p.taxAmount,
+    grandTotal: p.grandTotal,
+  };
+  const lost: { key: string; label: string; from: string; to: string }[] = [];
+
+  if (line.priceSource === 'QUOTE' && newSource === 'QUOTE') {
+    const opts: SwitchOptions = {
+      cardLevyPct: p.cardLevyPct ?? null,
+      quotedLevyPct: p.quotedLevyPct ?? p.levyPct,
+      currentLevyPct: p.levyPct,
+      cardFreeWaitMinutes: p.cardFreeWaitMinutes ?? null,
+      quotedFreeWaitMinutes: p.quotedFreeWaitMinutes ?? p.freeWaitMinutes ?? 0,
+      currentFreeWaitMinutes: p.freeWaitMinutes ?? 0,
+      taxPct: Number(row.taxPct),
+    };
+    const re = reapplySources(
+      line.priceLines.map((pl) => ({
+        key: pl.key,
+        label: pl.label,
+        source: sourceOf(pl.source),
+        amount: Number(pl.amount),
+      })),
+      p.lines.map(chargedRowOf),
+      opts,
+    );
+    if (re.result) {
+      rows = re.result.rows;
+      money = {
+        levyPct: re.result.levyPct,
+        freeWaitMinutes: re.result.freeWaitMinutes,
+        baseAmount: re.result.baseAmount,
+        serviceAmount: re.result.serviceAmount,
+        levyAmount: re.result.levyAmount,
+        taxAmount: re.result.taxAmount,
+        grandTotal: re.result.grandTotal,
+      };
+    }
+    lost.push(...re.lost);
+  }
+
+  const moved = line.priceSource !== newSource;
+  const logs: Prisma.PriceLogCreateManyInput[] = [];
+  if (lost.length > 0 || moved) {
+    // The quote the job is now priced from, else the one it was.
+    const newQuote = newSource === 'QUOTE' && p.quoteId ? await repo.findQuoteRef(p.quoteId) : null;
+    const quote = newQuote ?? line.quote;
+    const actorName = actor ? await repo.findUserName(actor.id) : null;
+    const base = {
+      actor,
+      actorName,
+      quote: quote ? { id: quote.id, ref: quote.ref, version: quote.version } : null,
+      invoice: row,
+      line: { id: lineId, consignmentId: line.consignmentId, orderNo: line.consignment.orderNo },
+    };
+    for (const l of lost) {
+      logs.push(
+        lineLog({
+          ...base,
+          field: l.key,
+          label: l.label,
+          fromValue: l.from,
+          toValue: l.to,
+          reason: 'Repriced — the earlier choice is no longer available',
+          amount: money.grandTotal,
+        }),
+      );
+    }
+    if (moved) {
+      const side = (s: string, ref: string | undefined) =>
+        s === 'QUOTE' ? `Quote ${ref ?? ''}`.trim() : 'Rate card';
+      logs.push(
+        lineLog({
+          ...base,
+          field: 'priceSource',
+          label: 'Priced from',
+          fromValue: side(line.priceSource, line.quote?.ref),
+          toValue: side(newSource, newQuote?.ref),
+          reason: 'Repriced',
+          amount: p.grandTotal,
+        }),
+      );
+    }
+  }
+
+  const saved = await repo.replaceLinePrices(
     lineId,
+    line.updatedAt,
     {
-      rateCard: p.rateCardId ? { connect: { id: p.rateCardId } } : { disconnect: true },
-      levyPct: p.levyPct,
+      // A disconnect only when something is connected (a quoted job may have no card).
+      ...(p.rateCardId
+        ? { rateCard: { connect: { id: p.rateCardId } } }
+        : line.rateCardId
+          ? { rateCard: { disconnect: true } }
+          : {}),
+      levyPct: money.levyPct,
       distanceKm: p.distanceKm,
       waitMinutes: p.waitMinutes,
-      freeWaitMinutes: p.freeWaitMinutes,
-      baseAmount: p.baseAmount,
-      serviceAmount: p.serviceAmount,
-      levyAmount: p.levyAmount,
-      taxAmount: p.taxAmount,
-      grandTotal: p.grandTotal,
+      freeWaitMinutes: money.freeWaitMinutes,
+      baseAmount: money.baseAmount,
+      serviceAmount: money.serviceAmount,
+      levyAmount: money.levyAmount,
+      taxAmount: money.taxAmount,
+      grandTotal: money.grandTotal,
       ratingNotes: p.ratingNotes,
       edited: false,
+      priceSource: newSource,
+      ...(p.quoteId
+        ? { quote: { connect: { id: p.quoteId } } }
+        : line.quoteId
+          ? { quote: { disconnect: true } }
+          : {}),
+      quoteNote: p.quoteNote ?? null,
+      cardLevyPct: p.cardLevyPct ?? null,
+      quotedLevyPct: p.quotedLevyPct ?? null,
+      cardGrandTotal: p.cardGrandTotal ?? null,
+      quotedGrandTotal: p.quotedGrandTotal ?? null,
+      cardFreeWaitMinutes: p.cardFreeWaitMinutes ?? null,
+      quotedFreeWaitMinutes: p.quotedFreeWaitMinutes ?? null,
     },
-    p.lines.map(priceLineCreate),
+    rows.map(priceLineCreate),
+    logs,
   );
+  if (!saved) throw lineChanged();
   await repo.refreshTotals(id);
   return detailDto(id);
+}
+
+/**
+ * Charge one row of a quoted job from the rate card or from the quote. Admin
+ * only (the route says so). Levy and tax follow; the line's levy % and free
+ * waiting minutes follow the side their row is charged from. The change and
+ * its log row are written in one transaction.
+ */
+export async function setLinePriceSource(
+  id: string,
+  lineId: string,
+  input: LinePriceSourceInput,
+  actor: Actor,
+) {
+  const row = await invoiceOr404(id);
+  mustBeEditable(row);
+
+  const line = await repo.findLine(id, lineId);
+  if (!line) throw AppError.notFound('That job is not on this invoice');
+  if (line.priceSource !== 'QUOTE') throw AppError.conflict('This job is not priced from a quote.');
+
+  const rows = chargedRowsOf(line);
+  const target = rows.find((r) => r.key === input.key);
+  if (!target) throw AppError.notFound(`No price line "${input.key}" on this job`);
+  // A hand-edited row has source null, so switching it is never a no-op.
+  if (target.source === input.source) return detailDto(id);
+
+  let res: SwitchResult;
+  try {
+    res = switchSource(rows, input.key, input.source, {
+      cardLevyPct: num(line.cardLevyPct),
+      quotedLevyPct: Number(line.quotedLevyPct ?? line.levyPct),
+      currentLevyPct: Number(line.levyPct),
+      cardFreeWaitMinutes: line.cardFreeWaitMinutes,
+      quotedFreeWaitMinutes: line.quotedFreeWaitMinutes ?? line.freeWaitMinutes ?? 0,
+      currentFreeWaitMinutes: line.freeWaitMinutes ?? 0,
+      taxPct: Number(row.taxPct),
+    });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'NO_CARD_AMOUNT') throw AppError.conflict('There is no rate card price for this line.');
+    if (code === 'NO_QUOTED_AMOUNT') throw AppError.conflict('This line is not in the quote.');
+    if (code === 'NOT_SWITCHABLE') {
+      throw AppError.badRequest('Only base, distance, waiting, services and levy can be switched.');
+    }
+    if (code === 'NO_SUCH_LINE') throw AppError.notFound(`No price line "${input.key}" on this job`);
+    throw err;
+  }
+
+  const after = res.rows.find((r) => r.key === input.key) ?? target;
+  const log = lineLog({
+    actor,
+    actorName: await repo.findUserName(actor.id),
+    quote: line.quote ? { id: line.quote.id, ref: line.quote.ref, version: line.quote.version } : null,
+    invoice: row,
+    line: { id: lineId, consignmentId: line.consignmentId, orderNo: line.consignment.orderNo },
+    field: input.key,
+    label: target.label,
+    fromValue: `${srcLabel(target.source)} $${target.amount.toFixed(2)}`,
+    toValue: `${srcLabel(input.source)} $${after.amount.toFixed(2)}`,
+    reason: null,
+    amount: res.grandTotal,
+  });
+
+  const saved = await repo.replaceLinePrices(
+    lineId,
+    line.updatedAt,
+    {
+      levyPct: res.levyPct,
+      freeWaitMinutes: res.freeWaitMinutes,
+      baseAmount: res.baseAmount,
+      serviceAmount: res.serviceAmount,
+      levyAmount: res.levyAmount,
+      taxAmount: res.taxAmount,
+      grandTotal: res.grandTotal,
+    },
+    res.rows.map(priceLineCreate),
+    [log],
+  );
+  if (!saved) throw lineChanged();
+  await repo.refreshTotals(id);
+  return detailDto(id);
+}
+
+/** One job's price history (quotes saved for it, switches on any invoice), newest first. */
+export async function getLinePriceLog(id: string, lineId: string) {
+  const line = await repo.findLine(id, lineId);
+  if (!line) throw AppError.notFound('That job is not on this invoice');
+  const rows = await repo.findPriceLogByConsignment(line.consignmentId);
+  return { rows: rows.map(toPriceLogDto) };
 }
 
 /* ----------------------------------------------------------- approval */
@@ -898,7 +1371,10 @@ export async function approveInvoice(id: string, actorId: string) {
   // to price. Locking it there would bill the customer nothing for the work
   // itself. The CARRIAGE (base) is checked, not the total: an automatic After
   // Hour Charge can make the total non-zero while the job is still unpriced.
-  const unpriced = row.lines.filter((l) => l.rateCardId === null && Number(l.baseAmount) === 0);
+  // A job priced from its quote is priced, card or no card.
+  const unpriced = row.lines.filter(
+    (l) => l.rateCardId === null && Number(l.baseAmount) === 0 && l.priceSource !== 'QUOTE',
+  );
   if (unpriced.length > 0) {
     throw AppError.conflict(
       `${unpriced.map((l) => l.consignment.orderNo).join(', ')} ${

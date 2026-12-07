@@ -19,6 +19,13 @@ function actor(req: { user?: { id: string } }): string {
   return id;
 }
 
+/** The same, with the email the price log records beside the id. */
+function actorWithEmail(req: { user?: { id: string; email: string } }) {
+  const user = req.user;
+  if (!user?.id) throw AppError.unauthorized();
+  return { id: user.id, email: user.email };
+}
+
 export const list = asyncHandler(async (req, res) => {
   res.status(200).json(await service.listInvoices(getValidatedQuery<ListInvoicesQuery>(req)));
 });
@@ -84,7 +91,34 @@ export const editLine = asyncHandler(async (req, res) => {
 export const repriceLine = asyncHandler(async (req, res) => {
   res
     .status(200)
-    .json(await service.repriceLine(req.params.id as string, req.params.lineId as string));
+    .json(
+      await service.repriceLine(
+        req.params.id as string,
+        req.params.lineId as string,
+        actorWithEmail(req),
+      ),
+    );
+});
+
+/** Charge one row of a quoted job from the rate card or the quote (admin). */
+export const setPriceSource = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(
+      await service.setLinePriceSource(
+        req.params.id as string,
+        req.params.lineId as string,
+        req.body,
+        actorWithEmail(req),
+      ),
+    );
+});
+
+/** The job's price history: quotes saved for it and every switch. */
+export const linePriceLog = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(await service.getLinePriceLog(req.params.id as string, req.params.lineId as string));
 });
 
 /* ---------------------------------------------------------------- email */

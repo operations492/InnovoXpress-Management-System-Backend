@@ -4,8 +4,10 @@ import { requireMinRole } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
 import {
   clientIdParamSchema,
+  clientSearchQuerySchema,
   createClientSchema,
   listClientsQuerySchema,
+  quickClientSchema,
   updateClientSchema,
 } from '../../schemas/client.schema.js';
 import * as controller from './clients.controller.js';
@@ -18,6 +20,13 @@ router.use(authenticate);
 // sender from it — but only admins change it, since the code is stamped into
 // every order number the client is ever given.
 router.get('/', requireMinRole('operator'), validate(listClientsQuerySchema, 'query'), controller.list);
+
+// The quote window's customer picker. Declared before `/:id`, or Express would
+// read "search" as a client id. Quick-create is the one write an operator may
+// make here, and it cannot choose the code: the server generates it.
+router.get('/search', requireMinRole('operator'), validate(clientSearchQuerySchema, 'query'), controller.search);
+router.post('/quick', requireMinRole('operator'), validate(quickClientSchema), controller.quickCreate);
+
 router.get('/:id', requireMinRole('operator'), validate(clientIdParamSchema, 'params'), controller.get);
 
 router.post('/', requireMinRole('admin'), validate(createClientSchema), controller.create);

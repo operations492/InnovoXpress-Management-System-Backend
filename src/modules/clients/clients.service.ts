@@ -3,8 +3,10 @@ import { toClientAddress } from '../../utils/clientAddress.js';
 import type {
   ClientAddressInput,
   CreateClientInput,
+  QuickClientInput,
   UpdateClientInput,
 } from '../../schemas/client.schema.js';
+import { codeBase, isWalkInName, phoneDigits, pickCode } from './clientCode.js';
 import * as repo from './clients.repository.js';
 
 /*
@@ -155,6 +157,150 @@ export async function updateClient(id: string, input: UpdateClientInput) {
       ...(input.address !== undefined ? addressColumns(input.address) : {}),
     }),
   );
+}
+
+/* ------------------------------------------------------------------ */
+/* Customer picker: search + operator quick-create                     */
+/* ------------------------------------------------------------------ */
+
+export interface ClientSearchDto {
+  id: string;
+  name: string;
+  code: string;
+  contactName: string | null;
+  phone: string | null;
+  email: string | null;
+  matchedBy: 'PHONE' | 'NAME' | 'CODE' | 'EMAIL';
+}
+
+export interface QuickClientDto {
+  id: string;
+  name: string;
+  code: string;
+  contactName: string | null;
+  phone: string;
+  email: string | null;
+}
+
+const SEARCH_LIMIT = 20;
+
+/** Below this many digits a "phone" search would match half the list. */
+const MIN_PHONE_DIGITS = 4;
+
+/** Which text rule found the row, in the order the spec lists them. Postgres decided the match; this only labels it. */
+function textMatch(row: repo.ClientHitRow, q: string): ClientSearchDto['matchedBy'] {
+  const needle = q.toLowerCase();
+  if (row.name.toLowerCase().includes(needle)) return 'NAME';
+  if (row.contactName?.toLowerCase().includes(needle)) return 'NAME';
+  if (row.code.toLowerCase().startsWith(needle)) return 'CODE';
+  if (row.email?.toLowerCase().includes(needle)) return 'EMAIL';
+  return 'NAME';
+}
+
+/**
+ * Active customers only, never the walk-in. Phone hits come first — a caller
+ * reading out a number is the common case — then name/contact/code/email hits,
+ * each group in name order, de-duplicated, at most 20.
+ */
+export async function searchClients(q: string): Promise<ClientSearchDto[]> {
+  const digits = phoneDigits(q);
+  const [phoneHits, textHits] = await Promise.all([
+    digits.length >= MIN_PHONE_DIGITS ? repo.searchByPhoneDigits(digits) : Promise.resolve([]),
+    repo.searchByText(q),
+  ]);
+
+  const seen = new Set<string>();
+  const out: ClientSearchDto[] = [];
+  const add = (row: repo.ClientHitRow, matchedBy: ClientSearchDto['matchedBy']) => {
+    if (seen.has(row.id)) return;
+    seen.add(row.id);
+    out.push({
+      id: row.id,
+      name: row.name,
+      code: row.code,
+      contactName: row.contactName,
+      phone: row.phone,
+      email: row.email,
+      matchedBy,
+    });
+  };
+  for (const row of phoneHits) add(row, 'PHONE');
+  for (const row of textHits) add(row, textMatch(row, q));
+  return out.slice(0, SEARCH_LIMIT);
+}
+
+/** One attempt per lost race on the code; the read of taken codes already ruled out everything else. */
+const MAX_CODE_ATTEMPTS = 5;
+
+const NO_CODE_MESSAGE = 'Could not pick a customer code — try again.';
+
+/**
+ * An operator adds a customer from the quote window without waiting for an
+ * admin. Only a name, a phone and optionally an email and company: no address,
+ * billing terms left at their defaults. The code is generated (see clientCode.ts),
+ * because it is stamped into order numbers and an operator should not have to
+ * invent one under pressure on the phone.
+ *
+ * Duplicates are refused rather than merged: the same phone (last ten digits,
+ * any formatting, active or not) or the same name already on file means the
+ * operator should pick that customer from the search instead.
+ */
+export async function quickCreateClient(input: QuickClientInput): Promise<QuickClientDto> {
+  const person = input.name.trim();
+  const name = input.company?.trim() || person;
+  const phone = input.phone.trim();
+
+  const samePhone = await repo.findByPhoneTail(phoneDigits(phone).slice(-10));
+  if (samePhone) {
+    throw AppError.conflict(
+      `This phone number already belongs to "${samePhone.name}"${samePhone.active ? '' : ' (inactive — ask an admin to re-activate them)'}. Pick them from the search instead.`,
+    );
+  }
+
+  // Reserved even while no Walk-in row exists yet: that row is created on first
+  // use, and a customer already holding the name would make that insert fail.
+  if (isWalkInName(name)) {
+    throw AppError.conflict(
+      `"${name}" is reserved for customers with no details — pick "Walk-in (no details)" instead, or enter the customer's own name.`,
+    );
+  }
+
+  if (await repo.findByName(name)) {
+    throw AppError.conflict(
+      `A customer named "${name}" already exists — pick them from the search, or add something to tell them apart (for example "${name} – Brampton").`,
+    );
+  }
+
+  const base = codeBase(name);
+  const taken = new Set(await repo.findCodesStartingWith(base.slice(0, 2)));
+
+  for (let attempt = 0; attempt < MAX_CODE_ATTEMPTS; attempt++) {
+    const code = pickCode(base, taken);
+    if (code === null) break;
+    try {
+      const row = await repo.create({
+        name,
+        code,
+        contactName: person,
+        phone,
+        email: input.email ?? null,
+      });
+      return {
+        id: row.id,
+        name: row.name,
+        code: row.code,
+        contactName: row.contactName,
+        phone: row.phone ?? phone,
+        email: row.email,
+      };
+    } catch (error) {
+      // Another create took this code between the read and the insert. Anything
+      // else — including a lost race on the name — is not ours to retry.
+      if (!repo.isCodeConflict(error)) throw error;
+      taken.add(code);
+    }
+  }
+  throw AppError.conflict(NO_CODE_MESSAGE);
 }
 
 export async function deleteClient(id: string) {

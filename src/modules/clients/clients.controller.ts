@@ -1,11 +1,20 @@
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
-import type { ListClientsQuery } from '../../schemas/client.schema.js';
+import type { ClientSearchQuery, ListClientsQuery } from '../../schemas/client.schema.js';
 import * as service from './clients.service.js';
 
 export const list = asyncHandler(async (req, res) => {
   const q = getValidatedQuery<ListClientsQuery>(req);
   res.status(200).json(await service.listClients(q.includeInactive === 'true'));
+});
+
+export const search = asyncHandler(async (req, res) => {
+  const { q } = getValidatedQuery<ClientSearchQuery>(req);
+  res.status(200).json({ rows: await service.searchClients(q) });
+});
+
+export const quickCreate = asyncHandler(async (req, res) => {
+  res.status(201).json(await service.quickCreateClient(req.body));
 });
 
 export const get = asyncHandler(async (req, res) => {

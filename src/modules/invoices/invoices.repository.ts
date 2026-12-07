@@ -1,4 +1,4 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
 
 /* ------------------------------------------------------------- settings */
@@ -103,6 +103,28 @@ const lineSelect = {
   ratingNotes: true,
   edited: true,
   rateCardId: true,
+  // Quoted jobs only (CARD + nulls for everything else): which side is
+  // charged, the quote it came from, and each side's levy, total and free
+  // waiting minutes so a switch between them is exact.
+  priceSource: true,
+  quoteId: true,
+  quoteNote: true,
+  cardLevyPct: true,
+  quotedLevyPct: true,
+  cardGrandTotal: true,
+  quotedGrandTotal: true,
+  cardFreeWaitMinutes: true,
+  quotedFreeWaitMinutes: true,
+  quote: {
+    select: {
+      id: true,
+      ref: true,
+      version: true,
+      createdAt: true,
+      createdByName: true,
+      createdByEmail: true,
+    },
+  },
   priceLines: {
     orderBy: { sortOrder: 'asc' },
     select: {
@@ -114,6 +136,13 @@ const lineSelect = {
       amount: true,
       sortOrder: true,
       editable: true,
+      cardAmount: true,
+      quotedAmount: true,
+      cardDetail: true,
+      quotedDetail: true,
+      source: true,
+      reason: true,
+      reasonBy: true,
     },
   },
   consignment: {
@@ -276,7 +305,8 @@ export function createLines(rows: Prisma.InvoiceLineUncheckedCreateInput[]) {
 export function findLine(invoiceId: string, lineId: string) {
   return prisma.invoiceLine.findFirst({
     where: { id: lineId, invoiceId },
-    select: { ...lineSelect, invoiceId: true, consignmentId: true },
+    // `updatedAt` is the version `replaceLinePrices` checks before writing.
+    select: { ...lineSelect, invoiceId: true, consignmentId: true, updatedAt: true },
   });
 }
 
@@ -284,19 +314,48 @@ export function deleteLine(lineId: string) {
   return prisma.invoiceLine.delete({ where: { id: lineId }, select: { id: true } });
 }
 
-/** Replace a job's money and its whole breakdown in one go. */
+/**
+ * Replace a job's money and its whole breakdown in one go.
+ *
+ * `logs` are `price_log` rows written in the SAME transaction, so a price
+ * change and the record of it commit together or not at all.
+ *
+ * Optimistic, under a lock on the line row: `readAt` is the line's `updatedAt`
+ * as the caller read it (`findLine`), and every caller builds the WHOLE row set
+ * from that read. If the line changed since — another admin's switch, a
+ * Reprice, a hand edit — nothing is written and `false` comes back, so a stale
+ * row set never silently undoes a newer change while that change's append-only
+ * log row stays behind. The lock also keeps two writers from interleaving their
+ * delete-and-recreate into one line with both sets of rows.
+ */
 export function replaceLinePrices(
   lineId: string,
+  readAt: Date,
   data: Prisma.InvoiceLineUpdateInput,
   priceLines: Omit<Prisma.InvoicePriceLineUncheckedCreateInput, 'invoiceLineId'>[],
-) {
-  return prisma.$transaction([
-    prisma.invoicePriceLine.deleteMany({ where: { invoiceLineId: lineId } }),
-    prisma.invoiceLine.update({ where: { id: lineId }, data, select: { id: true } }),
-    prisma.invoicePriceLine.createMany({
-      data: priceLines.map((p) => ({ ...p, invoiceLineId: lineId })),
-    }),
-  ]);
+  logs: Prisma.PriceLogCreateManyInput[] = [],
+): Promise<boolean> {
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$queryRaw`SELECT id FROM invoice_lines WHERE id = ${lineId} FOR UPDATE`;
+      const live = await tx.invoiceLine.findUnique({
+        where: { id: lineId },
+        select: { updatedAt: true },
+      });
+      if (!live || live.updatedAt.getTime() !== readAt.getTime()) return false;
+
+      await tx.invoicePriceLine.deleteMany({ where: { invoiceLineId: lineId } });
+      // Prisma's @updatedAt moves the version on, so a writer that read before
+      // this commit is refused above.
+      await tx.invoiceLine.update({ where: { id: lineId }, data, select: { id: true } });
+      await tx.invoicePriceLine.createMany({
+        data: priceLines.map((p) => ({ ...p, invoiceLineId: lineId })),
+      });
+      if (logs.length > 0) await tx.priceLog.createMany({ data: logs });
+      return true;
+    },
+    { timeout: LINE_TX_TIMEOUT_MS },
+  );
 }
 
 /**
@@ -404,6 +463,10 @@ export function findInvoiceableConsignments(args: {
       // No freight item: pricing never uses it (a rate is card + level + zone).
       serviceLevelId: true,
       clientId: true,
+      // Names only, for the note on a job whose saved quote is for another
+      // customer or service level.
+      client: { select: { name: true } },
+      serviceLevel: { select: { name: true } },
       items: { select: { qty: true, weightLb: true } },
       // Ticked when the order was logged. Ids only: the price is read from
       // the rate card at the moment the job is invoiced.
@@ -448,6 +511,8 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
       deliverBefore: true,
       serviceLevelId: true,
       clientId: true,
+      client: { select: { name: true } },
+      serviceLevel: { select: { name: true } },
       items: { select: { qty: true, weightLb: true } },
       // The name is for jobs with no rate card: their ticked services are
       // listed at $0 for the operator to price by hand.
@@ -595,3 +660,88 @@ export function findClientById(id: string) {
     },
   });
 }
+
+/* ------------------------------------------------------------- quotes */
+
+const currentQuoteSelect = {
+  id: true,
+  ref: true,
+  version: true,
+  consignmentId: true,
+  clientId: true,
+  clientName: true,
+  serviceLevelId: true,
+  serviceLevelName: true,
+  distanceKm: true,
+  base: true,
+  freeKm: true,
+  ratePerKm: true,
+  freeWaitMinutes: true,
+  waitRatePerMinute: true,
+  levyPct: true,
+  afterHoursIncluded: true,
+  createdByName: true,
+  createdByEmail: true,
+  services: { select: { additionalServiceId: true, name: true, isAfterHours: true, price: true } },
+  changes: { select: { field: true, label: true, reason: true, automatic: true } },
+} satisfies Prisma.QuoteSelect;
+
+export type CurrentQuoteRow = Prisma.QuoteGetPayload<{ select: typeof currentQuoteSelect }>;
+
+/**
+ * Each job's current saved quote, if it has one. A partial unique index allows
+ * at most one current quote per order, so the map is unambiguous.
+ */
+export async function findCurrentQuotes(consignmentIds: string[]): Promise<Map<string, CurrentQuoteRow>> {
+  const out = new Map<string, CurrentQuoteRow>();
+  if (consignmentIds.length === 0) return out;
+  const rows = await prisma.quote.findMany({
+    where: { consignmentId: { in: consignmentIds }, isCurrent: true },
+    select: currentQuoteSelect,
+  });
+  for (const r of rows) if (r.consignmentId) out.set(r.consignmentId, r);
+  return out;
+}
+
+/** The ref and version of one quote, for the log of a job repriced onto it. */
+export function findQuoteRef(id: string) {
+  return prisma.quote.findUnique({ where: { id }, select: { id: true, ref: true, version: true } });
+}
+
+/**
+ * How many quoted prices differ from the rate card with a reason, per invoice:
+ * the list screen's "N price changes" tag. A hand-edited row has `source`
+ * null, so it is not counted.
+ */
+export async function countPriceChanges(invoiceIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (invoiceIds.length === 0) return out;
+  const rows = await prisma.$queryRaw<Array<{ invoiceId: string; n: number }>>`
+    SELECT l."invoiceId", COUNT(*)::int AS n
+    FROM invoice_price_lines p
+    JOIN invoice_lines l ON l.id = p."invoiceLineId"
+    WHERE l."invoiceId" IN (${Prisma.join(invoiceIds)})
+      AND p.source = 'QUOTE'
+      AND p.reason IS NOT NULL
+    GROUP BY l."invoiceId"
+  `;
+  for (const r of rows) out.set(r.invoiceId, Number(r.n));
+  return out;
+}
+
+/** A person's display name for the price log, or null when the profile is gone. */
+export async function findUserName(userId: string): Promise<string | null> {
+  const u = await prisma.user.findUnique({ where: { id: userId }, select: { name: true } });
+  return u?.name ?? null;
+}
+
+/** One order's price history, newest first. Append-only: never updated or deleted. */
+export function findPriceLogByConsignment(consignmentId: string, take = 200) {
+  return prisma.priceLog.findMany({
+    where: { consignmentId },
+    orderBy: { at: 'desc' },
+    take,
+  });
+}
+
+export type PriceLogRow = Awaited<ReturnType<typeof findPriceLogByConsignment>>[number];

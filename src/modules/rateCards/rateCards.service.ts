@@ -274,7 +274,7 @@ function toServiceDto(row: repo.ServiceForCardRow) {
 }
 
 /** Every live service priced for this card and level, unchecked. */
-async function servicesFor(cardId: string, serviceLevelId: string) {
+export async function servicesFor(cardId: string, serviceLevelId: string) {
   const rows = await repo.listServicesForCard(cardId, serviceLevelId);
   return rows.map(toServiceDto);
 }

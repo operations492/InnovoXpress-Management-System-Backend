@@ -577,6 +577,9 @@ async function main() {
   await prisma.proofOfDelivery.deleteMany();
   await prisma.trackingEvent.deleteMany();
   await prisma.item.deleteMany();
+  // Quotes before orders (their own cascade would do it, but quick quotes have no
+  // order). price_log is never deleted: it is append-only by trigger.
+  await prisma.quote.deleteMany();
   await prisma.consignment.deleteMany();
   await prisma.orderCounter.deleteMany();
   await prisma.user.deleteMany();

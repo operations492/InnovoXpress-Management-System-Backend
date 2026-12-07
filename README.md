@@ -76,14 +76,18 @@ routes → controller → service → repository → Prisma
 
 `grep -r "config/prisma" backend/src/modules/*/*.service.ts` must print nothing.
 
-**Modules** (`src/modules/`): `auth · chat · clients · consignments · drivers · locations · map · pod · reference
-· routes · routing · serviceLevels · users`. `locations` has no routes file; `drivers.routes.ts` mounts
+**Modules** (`src/modules/`): `auth · chat · clients · consignments · drivers · locations · map · pod · quotes
+· reference · routes · routing · serviceLevels · users`. `locations` has no routes file; `drivers.routes.ts` mounts
 its handlers. `pod` is mounted under `/api/consignments/:id/pod` with `mergeParams`. `routing` owns the
-Google Routes client (`routing.google.ts`); `routes` imports that client for geometry.
+Google Routes client (`routing.google.ts`); `routes` imports that client for geometry. `quotes` has three
+routers: `/api/quotes`, `/api/quote-reports` and `/api/consignments/:id/quotes` (§4.16).
 
 Tolerated cross-module imports (do not add more): `locations.service → drivers.repository`,
 `routes.service → routing.google`, `users.service → map.service` (`nextColorIndex`),
-`consignments.repository` has its own `findDriverById`.
+`consignments.repository` has its own `findDriverById`. Quotes reuse the card path rather than copy it:
+`quotes.calculate → zones.service, rateCards.service (servicesFor), routing.google, invoices/pricing.service
+(after-hours rules)`, and `invoices.service` / `pricing.service → quotes/quote.engine` (the one formula
+for a quoted job).
 
 **Request pipeline** (`src/app.ts`, in order):
 
@@ -91,8 +95,9 @@ Tolerated cross-module imports (do not add more): `locations.service → drivers
    `NODE_ENV=test`.
 2. `express.json({ limit: '1mb' })`.
 3. `GET /health` → runs `SELECT 1`, returns `{ status: "ok" }`.
-4. Routers: `/api/auth`, `/api/reference`, `/api/clients`, `/api/service-levels`, `/api/consignments`, `/api/drivers`,
-   `/api/users`, `/api/chat`, `/api/map`, `/api/routes`.
+4. Routers: `/api/auth`, `/api/reference`, `/api/clients`, `/api/service-levels`, `/api/quotes`,
+   `/api/quote-reports`, `/api/consignments/:id/quotes` (**before** `/api/consignments`), `/api/consignments`,
+   `/api/drivers`, `/api/users`, `/api/chat`, `/api/map`, `/api/routes`.
 5. `notFound` → 404 `Route not found: METHOD /path`.
 6. `errorHandler` → every error leaves as `{ error: { code, message, details? } }`.
 
@@ -645,6 +650,8 @@ snapshot when an operator picks the client.
 | Method | Path | Who | Body / query | Notes |
 |---|---|---|---|---|
 | GET | `/` | operator+ | `?includeInactive=true` to include retired | ordered by name |
+| GET | `/search` | operator+ | `?q=` (2–80) | the quote window's customer picker: active customers, never the walk-in; phone hits first (any formatting, ≥ 4 digits), then name / contact / code prefix / email; at most 20 |
+| POST | `/quick` | operator+ | `{ name, phone (≥ 7 digits), email?, company? }` | 201; operator quick-create, see below |
 | GET | `/:id` | operator+ | | 404 if unknown |
 | POST | `/` | admin | `{ name (1–120), code (2–6 alphanumeric), address? }` | 201; name and code unique case-insensitively → 409; the code is upper-cased |
 | PATCH | `/:id` | admin | `{ name?, code?, active?, address? }` (at least one) | **409 on a code change once the client has orders** |
@@ -667,6 +674,17 @@ returns `address: null` until the row is complete enough to prefill an order and
 
 `GET /api/reference` carries the same `address` on each client, so the consignment form prefills the
 sender without a second request.
+
+**Operator quick-create** (`POST /quick`, from the Quick quote window) is the one client write an
+operator may make. The console searches by phone first; only when nothing matches does it offer
+"+ New customer". The body is a name, a phone and optionally an email and company (`company` becomes
+the client name when given) — no address, billing left at defaults. **The code is generated, never
+sent** (`clientCode.ts`): initials of a two-plus-word name (at most 4), else the first three
+characters, then `base`, `base2`, `base3` … — skipping taken codes and `RESERVED_CODES` (the seeds'
+prefixes and `WLK`), retried on a lost race. Duplicates are refused, not merged: the same phone
+(last ten digits, active or not) or the same name is a 409 telling the operator to pick that customer.
+**"Walk-in" is reserved** (409): it names the one `WLK` row, created on first use, that a quote with no
+customer is saved against.
 
 ### 4.13 Drivers — roster writes and documents
 
@@ -797,6 +815,100 @@ wrong and this is deliberately not bug-compatible with it.
 `scripts/pdfSpike.ts` is the spike this grew out of and is now redundant; it is kept only because it
 renders straight to a file without a server.
 
+### 4.16 Quotes — `/quotes`, `/consignments/:id/quotes`, `/quote-reports` (operator+)
+
+A **quote** is an **estimate** of what a job will cost, worked out from the customer's rate card. It
+fixes the carriage values, the levy and each additional service's price. **Waiting is never in a
+quote's total** — a quote carries only its waiting *terms* (free minutes, price per minute), shown as
+information and used later by the invoice. Every route is operator+, and **drivers never see a price**:
+nothing here is added to the consignment DTO, the driver app or a realtime payload.
+
+Where it is used: the **Quick quote** window beside *New consignment* (a phone enquiry, no order
+needed); the order window's **Quoted price** tab, on create and on edit; a **read-only Quoted price
+tab** in the order view, whose price-log entries merge into Task History; the invoice, which prices a
+quoted job from it; and Finance → Quotes.
+
+| Method | Path | Who | Body / query | Notes |
+|---|---|---|---|---|
+| POST | `/quotes/calculate` | operator+ | `{ clientId (null = Walk-in), serviceLevelId, additionalServiceIds, pickup, drop (postcode required), pickupAfter?, deliverBefore?, afterHours (null = take the suggestion), typedKm?, overrides?, serviceOverrides? }` | prices it, stores nothing: card and final values side by side, the match, blockers, the reasons needed and a `calcHash` |
+| POST | `/quotes` | operator+ | the calculate body + `{ reasons, calcHash, ref? }` | 201, a quick quote (no order); `ref` (`Q-000123`) saves the next version of that quick quote |
+| GET | `/quotes/:quoteId` | operator+ | | `{ quote, versions, priceLog }` |
+| GET | `/consignments/:id/quotes` | operator+ | | `{ current, versions, locked, orderMissing, changedSinceQuote, sourceQuickQuote, priceLog, … }` |
+| POST | `/consignments/:id/quotes` | operator+ | `{ afterHours, typedKm?, overrides?, serviceOverrides?, reasons, calcHash, fromQuickQuote?, sourceQuoteId? }` | priced from the **saved** order; the next version; **409 once locked** |
+| GET | `/quote-reports/saved` | operator+ | `?from&to&q&kind=ALL\|QUICK\|ORDER&match&allVersions&page` | 50 a page, newest first |
+| GET | `/quote-reports/changes` | operator+ | `?from&to&groupBy=operator\|client\|level\|field` | price changes against the card, MATCHED quotes only |
+| GET | `/quote-reports/gaps` | operator+ | `?from&to` | rate card gaps: NO_MATCH quotes grouped by what would fix them |
+| GET | `/quote-reports/vs-invoice` | operator+ | `?from&to&clientId` | what each quoted job was quoted against what its invoice line charged |
+| POST | `/invoices/:id/lines/:lineId/price-source` | **admin** | `{ key: 'base'\|'distance'\|'waiting'\|'service:<id>'\|'levy', source: 'CARD'\|'QUOTE' }` | charge one row of a quoted job from the card or the quote |
+| GET | `/invoices/:id/lines/:lineId/price-log` | operator+ | | the job's price history |
+
+**Card match** (`quotes.calculate.ts`). The customer's rate card in force on the business day of
+`deliverBefore` (else today) → the zone of the drop postcode (`resolveZoneLoose`) → the active route
+rate for service level + zone. `MATCHED` prefills `base`, `freeKm`, `ratePerKm`, `freeWaitMinutes` and
+`waitRatePerMinute` from the route rate, `levyPct` from the card, and each ticked service at the
+level's card price, else its standard `defaultRate`, else 0. Otherwise `NO_MATCH` with one reason:
+
+| `reasonCode` | When |
+|---|---|
+| `NO_CARD` | the customer has no rate card — always, for Walk-in |
+| `CARD_NOT_IN_FORCE` | a card exists but does not cover that day, or is switched off |
+| `INVALID_POSTCODE` | the drop postcode is not a Canadian postcode |
+| `POSTCODE_NOT_IN_ZONE` | the postcode is in no zone of the card's zone list |
+| `NO_RATE_FOR_LEVEL` | the card has no active price for this service level and zone |
+
+On `NO_MATCH` the operator **types** the carriage values (levy defaults to 0); each is stored with the
+automatic reason `No matching rate card — <sentence>`. Distance is Google's billable distance; when the
+engine is down, throttled or over budget the operator types the km (`typedKm`) and a save is blocked
+until they do. The After Hour Charge is *suggested* by the invoice's own rule; the operator decides.
+
+**Every value that differs from the card needs a reason.** A final value that differs from its card
+value at the field's precision, a service price that differs from its card price, and an After Hour
+choice against the suggestion each need a typed reason of at least 3 characters — a 400 names the
+missing ones (no reason is needed when the order itself ticks the charge). **The rate card and the
+catalogue are never modified**: an override lives on the quote alone. A save never trusts the numbers
+it is sent: it recalculates (for an order, from the saved order) and a `calcHash` other than the one
+the operator saw is a 409 "The price changed since you worked it out".
+
+**Versions and the lock.** A lineage has one `ref` and versions 1..n, exactly one `isCurrent`
+(partial unique indexes; at most one current quote per order). Re-saving adds a version; old ones stay
+readable. A quick quote is its own lineage; an order made from one records `fromQuickQuote` and
+`sourceQuoteId`. **An order's quotes lock from `EN_ROUTE_TO_PICKUP`** (`isEditable`): once the driver
+is on the way a save is a 409. `changedSinceQuote` lists what the live order no longer shares with its
+current quote — Customer, Service level, Additional services, After Hour Charge, Pickup/Drop address,
+Drop postcode, Pickup time, Deliver-by time.
+
+**How an invoice prices a quoted job** (`pricing.service.applyQuotes` → `quote.engine.priceQuotedJob`).
+A job whose order has a current quote is priced from the quote's **final values** with the **actual**
+km (the quoted km, with a warning, only if the job was never measured) and the **actual** pickup +
+delivery waits at the quote's waiting terms. A service ticked on the order but **not quoted** is
+charged at the card price, else the standard price. The After Hour Charge is charged **only if the
+quote included it**, whatever the order ticks. A quote saved for **another client or service level**
+than the order now has is not used: the rate card prices the job, with a warning (`quoteNote`) — as it
+does when a quote cannot be applied. A job with no quote is priced exactly as before. Each price row
+keeps both sides (`cardAmount` / `quotedAmount` and their working) and which one is charged
+(`source`); the line has `priceSource = 'QUOTE'`.
+
+- **"Use card price" / "Use quoted price" is admin-only.** Operators see the Rate card | Quoted |
+  Charged columns and the reasons, read-only. Levy and tax follow the switch; the free waiting minutes
+  follow the waiting row's side. 409 when the job is not priced from a quote or the chosen side has no
+  amount. Reprice keeps the admin's switches (any that no longer apply are logged) and still discards
+  hand edits. Writes are optimistic on the line's `updatedAt`: a line changed since it was read is a 409.
+- **"N price changes"** (`priceChangeCount` on the list, a quote banner on the detail) counts quoted
+  rows charged from the quote that carry a change reason; hand-edited rows (`source` null) are not
+  counted.
+- **The customer PDF and email show the charged prices only** — the card side and the reasons stay
+  internal.
+
+**The price log** (`price_log`) records every quote save (`QUOTE_SAVED`), every changed value
+(`VALUE_CHANGED`) and every invoice-line switch (`LINE_SOURCE_SWITCHED`) with actor, values and
+reason, in the same transaction as the change. **It is immutable**: a trigger refuses `UPDATE`,
+`DELETE` and `TRUNCATE`, it has no foreign keys so it outlives what it mentions, and `npm run seed`
+leaves it alone.
+
+**Reports** (`/quote-reports`, Finance → Quotes) are read-only, every figure includes tax, and only
+current versions count (the saved list can show old ones). The default range is the last 30 business
+days.
+
 ---
 
 ## 5. Data model
@@ -821,6 +933,9 @@ renders straight to a file without a server.
 | `chat_messages` | messages | `senderId` is a plain column (history survives deletion); `type` TEXT \| SYSTEM; attachment columns; `attachmentIsImage` set only by magic bytes; `(conversationId, clientMessageId)` unique; `deletedAt` exists for future use, no delete endpoint yet |
 | `routes` | a plan per driver | `status` ACTIVE \| SUPERSEDED (partial unique index: one ACTIVE per driver); `version` for optimistic locking; start/end coordinates and labels; `sequenceSource`; `plannedDistanceM`/`plannedDurationS` (cosmetic, recomputed); `(driverId, clientKey)` unique |
 | `route_stops` | one stop | `seq` ≥ 1, unique per route **DEFERRABLE**; `plannedLat`/`plannedLng` snapshot for detecting moved addresses; `(routeId, consignmentId)` unique |
+| `quotes` | one saved quote version (`quotes.sql`, §4.16) | `ref` `Q-000123` + `version` unique; one `isCurrent` per ref and per order (partial unique indexes); `consignmentId` null for a quick quote; snapshots of client, level, addresses, card values and final values, totals, `match`/`matchReason`, `inputsKey`, `calcHash`, creator name + email |
+| `quote_services` · `quote_changes` | a quote's services; its changed values | changes: `(quoteId, field)` unique, `reason` ≥ 3 characters, `automatic` for NO_MATCH values |
+| `price_log` | immutable price history | no FKs; events `QUOTE_SAVED` \| `VALUE_CHANGED` \| `LINE_SOURCE_SWITCHED`; a trigger refuses UPDATE, DELETE and TRUNCATE |
 
 Enums: `ConsignmentStatus` (8), `PodLeg` PICKUP \| DELIVERY, `Priority` NORMAL \| HIGH \| LOW,
 `TaskType` DELIVERY \| PICKUP \| PICKUP_AND_DELIVERY (the last is what a job actually is; the first two
@@ -979,6 +1094,11 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
 - `priceMany` prices four at a time, and one job that throws comes back unpriceable instead of
   failing the batch. Pricing warnings (e.g. "routing engine unreachable, distance not charged") are
   kept in the line's `ratingNotes`.
+- **A job with a current saved quote is priced from the quote** (§4.16), so pricing now reads the
+  `quotes` table — `quotes.sql` must be applied before this backend is deployed. `invoice_lines`
+  gained `priceSource`, `quoteId`, `quoteNote` and each side's levy, grand total and free waiting
+  minutes; `invoice_price_lines` gained `cardAmount`, `quotedAmount`, `source`, `reason`, `reasonBy`
+  and each side's detail. All are null (or `CARD`) on a job that was never quoted.
 
 ### Time zone — one variable, read everywhere
 
@@ -1049,7 +1169,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql`, in that order, idempotently, over `pg` |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql`, in that order, idempotently, over `pg` |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
 | `test` / `test:watch` | Vitest, serial (`fileParallelism: false`), 30 s timeouts |
 | `prisma:migrate`, `prisma:deploy` | present but unused — the project does not keep migrations |
@@ -1091,6 +1211,13 @@ src/
   schemas/*.schema.ts       every request shape (all .strict())
   modules/<name>/           routes · controller · service · repository (+ chat.guard, chat.rateLimit,
                             chat.storage, chat.upload, pod.storage, routing.google, driverWork.service)
+  modules/quotes/           quote.engine (pure: the one formula, quote and quoted invoice job) ·
+                            quotes.rules (pure: precision, reasons, hashes, changed-since) ·
+                            quotes.calculate (card match, distance, after hours) · quotes.service ·
+                            quotes.repository · quotes.dto · quotes.routes + consignmentQuotes.routes ·
+                            quoteReports.{routes,controller,service,repository,rules}
+  modules/clients/clientCode.ts   pure: generated codes for operator quick-create, Walk-in, reserved codes
+  schemas/quote.schema.ts, quoteReports.schema.ts
 prisma/
   schema.prisma             16 models, 10 enums, documented inline
   sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, two pg_cron jobs
@@ -1102,12 +1229,14 @@ prisma/
                             level, the after-hours CHECKs, the one-time working-hours → range swap
   sql/ratingV3.sql          after-hours times per service level (on rate_card_services); card-wide
                             times dropped
-  applyConstraints.ts       applies the SQL files in order (ratingV3.sql last)
+  sql/quotes.sql            quotes, quote_services, quote_changes, the append-only price_log trigger,
+                            invoice-line price-source columns, RLS lockdown
+  applyConstraints.ts       applies the SQL files in order (quotes.sql last)
   seed.ts                   destructive rebuild
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
   seedBuildings.ts          +72 orders at 58 real GTA buildings (BLD-), --clean
 scripts/pdfSpike.ts         label + POD sheet PDF for one order (spike; superseded by §4.15)
-tests/                      18 Vitest files; helpers/api.ts, factory.ts, files.ts
+tests/                      35 Vitest files; helpers/api.ts, factory.ts, files.ts
 ```
 
 ---
@@ -1152,14 +1281,15 @@ accounts. Use a scratch project (`.env.test`) for either.
 | `npx tsx prisma/seedBuildings.ts [--clean]` | no — additive, `BLD-` prefix, re-run replaces the batch | 72 orders at 58 real buildings geocoded to the building (14 used twice for stacked pins); all three clients with their own hub; a quarter pickups; a third assigned across 4 drivers, some en route; every order has a service level, items with dimensions, and history |
 
 Both additive seeds need `npm run seed` to have run (clients, drivers, admin, service levels).
-`npm run seed` deletes both batches. Higher lifecycle states are never seeded because they would produce
+`npm run seed` deletes both batches. It also deletes every saved quote, but **never `price_log`** —
+the trigger forbids it, and the log has no foreign keys to break. Higher lifecycle states are never seeded because they would produce
 delivered orders with no proof.
 
 ---
 
 ## 11. Tests
 
-21 Vitest files under `tests/`, run serially against one database (`vitest.config.ts`,
+35 Vitest files under `tests/`, run serially against one database (`vitest.config.ts`,
 `fileParallelism: false`). Counted by `it(` blocks on disk:
 
 | File | Cases | Covers |
@@ -1180,6 +1310,13 @@ delivered orders with no proof.
 | `releaseLetter` | 11 | upload/replace/clear, PDF accepted and POD still image-only, driver reads only its own |
 | `documents` | 6 | label page count = pieces, docket is one sheet, `%PDF-` magic, no-store, operator-only |
 | `auth` | 8 | token and profile handling |
+| `quoteEngine` · `quoteRules` | 37 · 21 | pure: quote and quoted-job formulas, card parity, source switching; precision, required reasons, hashes, changed-since-quote |
+| `quoteCalculate` | 29 | mocked repos: every NO_MATCH reason, MATCHED prefill, walk-in, distance fallbacks, after hours, blockers |
+| `quoteReports` | 24 | pure: gap grouping, the date range, query schemas |
+| `pricingQuoted` · `invoiceLineEdits` | 14 · 4 | mocked repos: an invoice priced from a quote, mismatched quotes, hand edits and stale writes on a quoted line |
+| `clientCode` | 19 | pure: generated codes, reserved codes and Walk-in; quick-create on a stubbed repository |
+
+These seven files are pure or mock every repository: they touch no database and no auth user.
 
 Run them rather than trusting the numbers. `tests/helpers/api.ts` creates real Supabase logins at
 `@test.innovoxpress.local` (`seedReference` upserts clients `TCA`/`TCB`, drivers `test-driver-1`/`b`
@@ -1216,13 +1353,18 @@ credentials for the user's and break every later Storage upload.
 | Driver opens a chat conversation | 403 |
 | Add a driver to a space | 404 (uniform, no role leak) |
 | 21st chat message within a second | 429 |
+| Save a quote whose price changed since it was calculated (`calcHash`) | 409 |
+| Save a quote with a changed value and no reason (< 3 characters) | 400 |
+| Save an order quote once the order is `EN_ROUTE_TO_PICKUP` or later | 409 |
+| Operator token on `POST /invoices/:id/lines/:lineId/price-source` | 403 |
+| Quick-create a customer called "Walk-in", or with a phone or name already on file | 409 |
 | Unknown key in any JSON body | 400 |
 
 ---
 
 ## 13. Deliberate omissions
 
-No `CANCELLED` / `FAILED` status. No order delete. No money or pricing columns. No server-side
+No `CANCELLED` / `FAILED` status. No order delete. No COD or fee columns on an order — pricing lives in rate cards, quotes and invoices. No server-side
 geocoding (the console captures coordinates from TomTom or a dragged pin). No push notifications. No
 chat message edit or delete endpoints (the `deletedAt` column is ready for it). No storage reaper for
 orphaned objects beyond the best-effort cleanup on failed uploads. One process only for the chat rate

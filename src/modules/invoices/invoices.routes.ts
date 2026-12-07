@@ -8,6 +8,7 @@ import {
   editLineSchema,
   invoiceIdParamSchema,
   invoiceLineParamSchema,
+  linePriceSourceSchema,
   listInvoicesQuerySchema,
   previewInvoiceSchema,
   invoiceCandidatesSchema,
@@ -142,6 +143,25 @@ router.post(
   requireMinRole('operator'),
   validate(invoiceLineParamSchema, 'params'),
   controller.repriceLine,
+);
+
+/*
+ * A quoted job: charge one row from the rate card or from the quote. Admin
+ * only — operators do not handle invoice prices; the admin decides. Everyone
+ * operator+ may read the job's price history.
+ */
+router.post(
+  '/:id/lines/:lineId/price-source',
+  requireMinRole('admin'),
+  validate(invoiceLineParamSchema, 'params'),
+  validate(linePriceSourceSchema),
+  controller.setPriceSource,
+);
+router.get(
+  '/:id/lines/:lineId/price-log',
+  requireMinRole('operator'),
+  validate(invoiceLineParamSchema, 'params'),
+  controller.linePriceLog,
 );
 
 export default router;
