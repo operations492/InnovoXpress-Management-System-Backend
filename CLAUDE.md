@@ -53,7 +53,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
 | Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
-| Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it); operators may search by phone and quick-create a customer from the quote window (generated code, "Walk-in" reserved) |
+| Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it); operators may search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
 | Quotes | Estimates from the customer's rate card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports |
 | Reference | One call that fills every console dropdown |
 
@@ -298,7 +298,10 @@ logged.
   with pickups, assignments and service levels). `npm run seed` deletes both.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
-  ratingV2.sql → ratingV3.sql → quotes.sql` (`waitBasis.sql` and `rateCardHours.sql` are gone).
+  ratingV2.sql → ratingV3.sql → quotes.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are
+  gone). `removeWalkIn.sql` drops `consignments."customerName"` and is **opt-in**: only
+  `npm run db:removeWalkIn` runs it, after the code that stops using it is deployed (the legacy `WLK`
+  customer and its orders were deleted; README §4.12).
   **Invoice pricing now queries `quotes`, so `quotes.sql` must be applied before deploying this
   backend** — without it every invoice price fails, quoted or not. `ratingV2.sql` swaps
   stored working hours into after-hours ranges and is guarded to do it once. `constraints.sql` revokes across the whole schema, and

@@ -40,7 +40,6 @@ export const VALUE_LABELS: Record<QuoteValueField, string> = {
 export const AFTER_HOURS_KEY = 'afterHours';
 export const AFTER_HOURS_LABEL = 'After Hour Charge';
 export const NO_MATCH_PREFIX = 'No matching rate card — ';
-export const WALK_IN_KEY = 'WALK_IN';
 export const SERVICE_PREFIX = 'service:';
 
 export function roundTo(n: number, dp: number): number {
@@ -82,9 +81,13 @@ export function formatValue(field: QuoteValueField | 'service', v: number): stri
 
 /* ------------------------------------------------------- canonical keys */
 
-/** null, or the Walk-in row's own id, both mean "Walk-in". */
-export function clientKey(clientId: string | null, walkInId: string | null): string {
-  return clientId === null || (walkInId !== null && clientId === walkInId) ? WALK_IN_KEY : clientId;
+/**
+ * The customer part of the canonical inputs: the client id. A stored quote whose
+ * customer was later deleted (quotes.clientId SET NULL) keys as "", so it never
+ * matches a live order.
+ */
+export function clientKey(clientId: string | null): string {
+  return clientId ?? '';
 }
 
 export interface CanonicalInputs {
@@ -129,7 +132,7 @@ export function inputsKeyOf(i: CanonicalInputs): string {
 
 /** The quote-relevant columns of an order, as read normally or under the row lock. */
 export interface OrderCanonicalSource {
-  clientId: string | null;
+  clientId: string;
   serviceLevelId: string | null;
   senderLat: number | null;
   senderLng: number | null;
@@ -148,10 +151,9 @@ export interface OrderCanonicalSource {
 export function canonicalFromOrder(
   o: OrderCanonicalSource,
   afterHoursServiceId: string | null,
-  walkInId: string | null,
 ): CanonicalInputs {
   return {
-    clientKey: clientKey(o.clientId, walkInId),
+    clientKey: clientKey(o.clientId),
     serviceLevelId: o.serviceLevelId ?? '',
     serviceIds: o.serviceIds.filter((s) => s !== afterHoursServiceId),
     afterHoursTicked: afterHoursServiceId !== null && o.serviceIds.includes(afterHoursServiceId),

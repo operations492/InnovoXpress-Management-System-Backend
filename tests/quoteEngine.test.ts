@@ -30,8 +30,8 @@ const row = (rows: ChargedRow[], key: string): ChargedRow => {
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
-/** Walk-in: base, freeKm, ratePerKm, freeWaitMinutes, waitRatePerMinute, levyPct. */
-const WALKIN: QuoteValues = { base: 60, freeKm: 0, ratePerKm: 1.5, freeWaitMinutes: 30, waitRatePerMinute: 0.5, levyPct: 0 };
+/** A customer with no rate card, on typed values: base, freeKm, ratePerKm, freeWaitMinutes, waitRatePerMinute, levyPct. */
+const TYPED_VALUES: QuoteValues = { base: 60, freeKm: 0, ratePerKm: 1.5, freeWaitMinutes: 30, waitRatePerMinute: 0.5, levyPct: 0 };
 
 /** Apple Express card values. */
 const APPLE_CARD: QuoteValues = { base: 80, freeKm: 0, ratePerKm: 2, freeWaitMinutes: 50, waitRatePerMinute: 0.75, levyPct: 0 };
@@ -95,12 +95,12 @@ const opts = (over: Partial<SwitchOptions> = {}): SwitchOptions => ({
 
 const NO_CARD: CardSide = { ok: true, rateCardId: null, levyPct: 0, grandTotal: 0, lines: [] };
 
-const walkInQuote: QuoteForPricing = {
+const noCardQuote: QuoteForPricing = {
   id: 'q0',
   ref: 'Q-000000',
   version: 1,
   distanceKm: 22.4,
-  values: WALKIN,
+  values: TYPED_VALUES,
   services: [{ additionalServiceId: 'TL', name: 'Tail Lift', isAfterHours: false, price: 30 }],
   afterHoursIncluded: false,
   changes: [],
@@ -110,9 +110,9 @@ const walkInQuote: QuoteForPricing = {
 // ── priceQuote ──────────────────────────────────────────────────────────────
 
 describe('priceQuote', () => {
-  it('1. walk-in, no card → 139.67 with no waiting and no levy line', () => {
+  it('1. no card, typed values → 139.67 with no waiting and no levy line', () => {
     const r = priceQuote({
-      values: WALKIN,
+      values: TYPED_VALUES,
       distanceKm: 22.4,
       waitMinutes: null,
       services: [{ key: 'service:TL', label: 'Tail Lift', detail: 'quoted price', price: 30 }],
@@ -361,9 +361,9 @@ describe('changeImpacts', () => {
 // ── priceQuotedJob ──────────────────────────────────────────────────────────
 
 describe('priceQuotedJob', () => {
-  it('2. walk-in on the invoice → 148.14, every cardAmount null', () => {
+  it('2. no-card quote on the invoice → 148.14, every cardAmount null', () => {
     const r = priceQuotedJob({
-      quote: walkInQuote,
+      quote: noCardQuote,
       card: NO_CARD,
       actualKm: 22.4,
       waitMinutes: 45,
@@ -613,10 +613,10 @@ describe('priceQuotedJob', () => {
   });
 
   it('13. automatic NO_MATCH reasons never become row reasons', () => {
-    const auto = 'No matching rate card — Walk-in has no rate card';
+    const auto = 'No matching rate card — Brampton Florist has no rate card';
     const r = priceQuotedJob({
       quote: {
-        ...walkInQuote,
+        ...noCardQuote,
         changes: [
           { field: 'base', label: 'Base price', reason: auto, automatic: true },
           { field: 'freeKm', label: 'Free km', reason: auto, automatic: true },
@@ -692,7 +692,7 @@ describe('switchSource', () => {
 
   it('6. refuses: NO_CARD_AMOUNT, NO_QUOTED_AMOUNT, NOT_SWITCHABLE, NO_SUCH_LINE', () => {
     const noCardRows = priceQuotedJob({
-      quote: walkInQuote,
+      quote: noCardQuote,
       card: NO_CARD,
       actualKm: 22.4,
       waitMinutes: 45,

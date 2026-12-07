@@ -7,24 +7,12 @@
  * one query and lets `pickCode` walk the candidates against that set.
  */
 
-/** The walk-in customer. Never offered in search, never generated. */
-export const WALK_IN_CODE = 'WLK';
-
-/** The walk-in row's name. That row is created on first use (upsert by code), and `clients.name` is unique, so a
- *  customer given this name before the row exists would make every later walk-in save fail. */
-export const WALK_IN_NAME = 'Walk-in';
-
-/** True for the walk-in's name in any case, surrounding space ignored. */
-export function isWalkInName(name: string): boolean {
-  return name.trim().toLowerCase() === WALK_IN_NAME.toLowerCase();
-}
-
-/** Never auto-generated. WLK = walk-in. The rest are owned by seed scripts that delete or overwrite rows by client code or
+/** Never auto-generated. These are owned by seed scripts that delete or overwrite rows by client code or
  *  by order-number prefix (`{code}-…`): prisma/seedGta.ts (GTA), prisma/seedBuildings.ts (BLD),
  *  prisma/seedInvoiceDemo.ts (IXD, its --clean deletes the client and its orders/invoices/cards),
  *  prisma/seedCouriers.ts (PURO, CNPR, LOOM, GLSC, DYRS, ICSC, MANI, CARD — upsert by code + deleteMany by code).
  *  Add a code here whenever a seed gains one. */
-export const RESERVED_CODES = ['WLK', 'GTA', 'BLD', 'IXD', 'PURO', 'CNPR', 'LOOM', 'GLSC', 'DYRS', 'ICSC', 'MANI', 'CARD'];
+export const RESERVED_CODES = ['GTA', 'BLD', 'IXD', 'PURO', 'CNPR', 'LOOM', 'GLSC', 'DYRS', 'ICSC', 'MANI', 'CARD'];
 
 const RESERVED = new Set(RESERVED_CODES);
 

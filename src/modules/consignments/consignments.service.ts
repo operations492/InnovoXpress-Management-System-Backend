@@ -155,25 +155,20 @@ async function resolveServices(ids: string[]) {
 }
 
 /**
- * Who an order belongs to: a picked client, or the Walk-in account with
- * whatever name the operator typed.
- *
- * `customerName` survives only on Walk-in orders. On a named client it would be
- * a second, competing answer to "whose order is this", so it is dropped. A
- * blank name is stored as null — Walk-in with no name — rather than "".
+ * Who an order belongs to: always a real, existing, active customer. There is
+ * no walk-in and no fallback account — a customer who is not on file yet is
+ * added first (POST /api/clients/quick) and then picked, so the company keeps
+ * a record of everyone it deals with.
  */
-async function resolveCustomer(clientId: string | undefined, customerName: string | null | undefined) {
-  const typed = customerName?.trim() || null;
-
-  if (clientId) {
-    const client = await repo.findClientById(clientId);
-    if (!client) throw AppError.badRequest('Unknown client');
-    if (!client.active) throw AppError.badRequest(`Client "${client.name}" is inactive`);
-    return { client, customerName: client.code === repo.WALK_IN.code ? typed : null };
+async function resolveClient(clientId: string) {
+  const client = await repo.findClientById(clientId);
+  if (!client) {
+    throw AppError.badRequest('Unknown customer — pick one from the list, or add a new one');
   }
-
-  const client = await repo.findOrCreateWalkInClient();
-  return { client, customerName: typed };
+  if (!client.active) {
+    throw AppError.badRequest(`Customer "${client.name}" is inactive — pick an active customer`);
+  }
+  return client;
 }
 
 async function resolveFreightItem(id: string) {
@@ -188,8 +183,6 @@ function toSummary(row: repo.SummaryRow) {
     orderNo: row.orderNo,
     clientReference: row.clientReference,
     client: row.client,
-    /** Set only on Walk-in orders. Show `customerName ?? client.name`. */
-    customerName: row.customerName,
     driver: row.driver,
     serviceLevel: row.serviceLevel,
     freightItem: row.freightItem,
@@ -229,8 +222,6 @@ function toDetail(c: repo.FullConsignment) {
     orderNo: c.orderNo,
     clientReference: c.clientReference,
     client: c.client,
-    /** Set only on Walk-in orders. Show `customerName ?? client.name`. */
-    customerName: c.customerName,
     driver: c.driver,
     serviceLevel: c.serviceLevel,
     freightItem: c.freightItem,
@@ -311,8 +302,8 @@ function toDetail(c: repo.FullConsignment) {
 // ---------------------------------------------------------------------------
 
 export async function createConsignment(input: CreateConsignmentInput, actor: Actor) {
-  // No client picked is allowed: the order goes to Walk-in under the typed name.
-  const { client, customerName } = await resolveCustomer(input.clientId, input.customerName);
+  // Every order belongs to a real customer; the schema has already demanded one.
+  const client = await resolveClient(input.clientId);
 
   const serviceLevel = input.serviceLevelId ? await resolveServiceLevel(input.serviceLevelId) : null;
   const freightItem = input.freightItemId ? await resolveFreightItem(input.freightItemId) : null;
@@ -352,7 +343,6 @@ export async function createConsignment(input: CreateConsignmentInput, actor: Ac
       // and no second identifier format has to be invented.
       clientReference: supplied ?? orderNo,
       client: { connect: { id: client.id } },
-      customerName,
       ...(serviceLevel ? { serviceLevel: { connect: { id: serviceLevel.id } } } : {}),
       ...(freightItem ? { freightItem: { connect: { id: freightItem.id } } } : {}),
       status: ConsignmentStatus.UNASSIGNED,
@@ -722,15 +712,14 @@ export async function updateConsignment(
   // same checks a create makes. The order number keeps its original prefix — it
   // is an identifier already printed on labels, not a description of the client.
   //
-  // Either field present means "this is who the order belongs to now". A
-  // clientId wins; a customerName on its own moves the order to Walk-in under
-  // that name. Neither present leaves the customer exactly as it was.
+  // An absent clientId, or the order's own, leaves the customer as it was: the
+  // FK already proves it exists, and a customer deactivated after the order was
+  // logged must not lock the order's other fields — moving it to someone else
+  // just to save a phone fix would falsify who it belongs to. Only a change of
+  // customer runs the create checks, so no order can be moved onto an inactive one.
   let clientId = existing.clientId;
-  let customerName: string | null | undefined;
-  if (input.clientId !== undefined || input.customerName !== undefined) {
-    const resolved = await resolveCustomer(input.clientId, input.customerName);
-    clientId = resolved.client.id;
-    customerName = resolved.customerName;
+  if (input.clientId !== undefined && input.clientId !== existing.clientId) {
+    clientId = (await resolveClient(input.clientId)).id;
   }
 
   // References are unique per client, so a client change re-checks the order's
@@ -756,7 +745,6 @@ export async function updateConsignment(
   const data: Prisma.ConsignmentUpdateInput = { lastUpdatedByUserId: actor.id };
 
   if (clientId !== existing.clientId) data.client = { connect: { id: clientId } };
-  if (customerName !== undefined) data.customerName = customerName;
   if (input.serviceLevelId === null) {
     data.serviceLevel = { disconnect: true };
   } else if (input.serviceLevelId !== undefined) {

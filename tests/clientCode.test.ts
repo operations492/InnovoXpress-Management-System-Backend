@@ -15,14 +15,7 @@ vi.mock('../src/modules/clients/clients.repository.js', () => ({
 
 import * as repo from '../src/modules/clients/clients.repository.js';
 import { quickCreateClient } from '../src/modules/clients/clients.service.js';
-import {
-  RESERVED_CODES,
-  WALK_IN_NAME,
-  codeBase,
-  isWalkInName,
-  phoneDigits,
-  pickCode,
-} from '../src/modules/clients/clientCode.js';
+import { RESERVED_CODES, codeBase, phoneDigits, pickCode } from '../src/modules/clients/clientCode.js';
 
 const NONE: ReadonlySet<string> = new Set();
 const CODE_RULE = /^[A-Za-z0-9]{2,6}$/;
@@ -91,7 +84,6 @@ describe('pickCode', () => {
   });
 
   it.each([
-    ['W L K', 'WLK2'],
     ['Gta', 'GTA2'],
     ['Ink Xpress Delivery', 'IXD2'],
     ['Mike And Nancy Inc', 'MANI2'],
@@ -163,43 +155,26 @@ describe('phoneDigits', () => {
   });
 });
 
-describe('isWalkInName', () => {
-  it('matches the walk-in name in any case, spaces ignored', () => {
-    expect(isWalkInName(WALK_IN_NAME)).toBe(true);
-    expect(isWalkInName('  WALK-IN ')).toBe(true);
-    expect(isWalkInName('walk-in')).toBe(true);
+describe('no built-in walk-in customer', () => {
+  it('WLK is an ordinary code: not reserved, generated when free, skipped only when taken', () => {
+    expect(RESERVED_CODES).not.toContain('WLK');
+    expect(codeFor('W L K')).toBe('WLK');
+    expect(codeFor('W L K', new Set(['WLK']))).toBe('WLK2');
   });
 
-  it('leaves other names alone', () => {
-    expect(isWalkInName('Walk-in Brampton')).toBe(false);
-    expect(isWalkInName('Walkin')).toBe(false);
-    expect(isWalkInName('John Smith')).toBe(false);
-  });
-});
-
-describe('quickCreateClient and the reserved walk-in name', () => {
-  // With no WLK row yet, findByName finds nothing — the name must still be refused,
-  // or the walk-in row's own first-use insert later breaks clients.name @unique.
-  it('refuses "Walk-in" as the name even when no client has it yet', async () => {
+  it('quick-create has no reserved name: "Walk-in" is created like any other customer', async () => {
     vi.mocked(repo.create).mockClear();
-    await expect(quickCreateClient({ name: 'walk-in', phone: '416 555 0100' })).rejects.toMatchObject({
+    const dto = await quickCreateClient({ name: 'Walk-in', phone: '416 555 0100' });
+    expect(dto.name).toBe('Walk-in');
+    expect(repo.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('still refuses a name another customer already has', async () => {
+    vi.mocked(repo.create).mockClear();
+    vi.mocked(repo.findByName).mockResolvedValueOnce({ id: 'c1', name: 'Jane Doe' } as never);
+    await expect(quickCreateClient({ name: 'Jane Doe', phone: '416 555 0101' })).rejects.toMatchObject({
       status: 409,
     });
     expect(repo.create).not.toHaveBeenCalled();
-  });
-
-  it('refuses it as the company too, since the company becomes the name', async () => {
-    vi.mocked(repo.create).mockClear();
-    await expect(
-      quickCreateClient({ name: 'Jane Doe', phone: '416 555 0101', company: ' Walk-in ' }),
-    ).rejects.toMatchObject({ status: 409 });
-    expect(repo.create).not.toHaveBeenCalled();
-  });
-
-  it('still creates an ordinary customer', async () => {
-    vi.mocked(repo.create).mockClear();
-    const dto = await quickCreateClient({ name: 'Walk-in Brampton', phone: '416 555 0102' });
-    expect(dto.name).toBe('Walk-in Brampton');
-    expect(repo.create).toHaveBeenCalledTimes(1);
   });
 });

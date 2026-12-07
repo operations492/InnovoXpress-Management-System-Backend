@@ -119,8 +119,7 @@ function toPinDto(row: repo.PinRow, totalQty: number) {
     senderLng: row.senderLng,
     receiverLat: row.receiverLat,
     receiverLng: row.receiverLng,
-    // Walk-in orders show the typed customer rather than the account name.
-    clientName: row.customerName ?? row.client.name,
+    clientName: row.client.name,
     senderName: row.senderName,
     senderLine1: row.senderLine1,
     senderProvince: row.senderProvince,

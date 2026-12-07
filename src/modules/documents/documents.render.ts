@@ -504,8 +504,7 @@ function drawPodStop(
   podPair(doc, 'Consignment Date:', fmtDate(o.createdAt), POD_RLX, POD_RVX, oy + 17, 150);
 
   podPair(doc, 'To:', o.receiverName.toUpperCase(), POD_LX, POD_VX, oy + 34, 170);
-  // A Walk-in order prints the name the operator typed, not "Walk-in".
-  podPair(doc, 'Customer:', o.customerName ?? o.client.name, POD_RLX, POD_RVX, oy + 34, 150);
+  podPair(doc, 'Customer:', o.client.name, POD_RLX, POD_RVX, oy + 34, 150);
 
   // The reference leaves a wider gap here, separating who the job is for from
   // who actually did it. Kept, because it is the one break in a dense page.

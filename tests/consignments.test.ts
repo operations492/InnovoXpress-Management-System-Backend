@@ -92,6 +92,44 @@ describe('POST /api/consignments', () => {
     expect(res.status).toBe(400);
   });
 
+  // No walk-in: every order belongs to a real, existing, active customer.
+  it('requires a customer — no clientId is a 400 and nothing is created', async () => {
+    const body: Record<string, unknown> = { ...buildConsignment(ref.clientId) };
+    delete body.clientId;
+    const res = await api.post('/api/consignments').set(auth()).send(body);
+
+    expect(res.status).toBe(400);
+    expect(await prisma.consignment.count()).toBe(0);
+  });
+
+  it('rejects a typed customerName — there is no free-text customer', async () => {
+    const res = await api
+      .post('/api/consignments')
+      .set(auth())
+      .send(buildConsignment(ref.clientId, { customerName: 'Jane Doe' }));
+
+    expect(res.status).toBe(400);
+  });
+
+  it('rejects an inactive customer', async () => {
+    const inactive = await prisma.client.upsert({
+      where: { code: 'ZZOFF' },
+      update: { active: false },
+      create: { code: 'ZZOFF', name: 'Inactive Test Customer', active: false },
+    });
+    try {
+      const res = await api
+        .post('/api/consignments')
+        .set(auth())
+        .send(buildConsignment(inactive.id));
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.message).toMatch(/inactive/);
+    } finally {
+      await prisma.client.delete({ where: { id: inactive.id } });
+    }
+  });
+
   it('rejects an order with no items', async () => {
     const res = await api
       .post('/api/consignments')
@@ -201,6 +239,18 @@ describe('GET /api/consignments', () => {
     expect(res.body.data[0].receiverCity).toBe('Karachi');
   });
 
+  it("free-text searches by the customer's name", async () => {
+    const other = await prisma.client.findUniqueOrThrow({
+      where: { id: ref.otherClientId },
+      select: { name: true },
+    });
+    const res = await api.get('/api/consignments').query({ q: other.name }).set(auth());
+
+    expect(res.body.data.length).toBeGreaterThan(0);
+    expect(res.body.data.every((o: { client: { id: string } }) => o.client.id === ref.otherClientId)).toBe(true);
+    expect(res.body.data[0]).not.toHaveProperty('customerName');
+  });
+
   it('free-text searches by order number', async () => {
     const list = await api.get('/api/consignments').set(auth());
     const target = list.body.data[0].orderNo as string;
@@ -249,6 +299,76 @@ describe('GET /api/consignments/:id', () => {
 });
 
 describe('PUT /api/consignments/:id', () => {
+  it('cannot clear the customer or type one in — no walk-in', async () => {
+    const created = await api
+      .post('/api/consignments')
+      .set(auth())
+      .send(buildConsignment(ref.clientId));
+
+    const cleared = await api
+      .put(`/api/consignments/${created.body.id}`)
+      .set(auth())
+      .send({ clientId: null });
+    const typed = await api
+      .put(`/api/consignments/${created.body.id}`)
+      .set(auth())
+      .send({ customerName: 'Jane Doe' });
+
+    expect(cleared.status).toBe(400);
+    expect(typed.status).toBe(400);
+  });
+
+  it('moves the order to another active customer, and leaves it alone when clientId is absent', async () => {
+    const created = await api
+      .post('/api/consignments')
+      .set(auth())
+      .send(buildConsignment(ref.clientId));
+
+    const moved = await api
+      .put(`/api/consignments/${created.body.id}`)
+      .set(auth())
+      .send({ clientId: ref.otherClientId });
+    const untouched = await api
+      .put(`/api/consignments/${created.body.id}`)
+      .set(auth())
+      .send({ priority: 'HIGH' });
+
+    expect(moved.status).toBe(200);
+    expect(moved.body.client.id).toBe(ref.otherClientId);
+    expect(untouched.body.client.id).toBe(ref.otherClientId);
+  });
+
+  it('still edits an order whose customer was deactivated, but never moves one onto an inactive customer', async () => {
+    const created = await api
+      .post('/api/consignments')
+      .set(auth())
+      .send(buildConsignment(ref.clientId));
+
+    await prisma.client.update({ where: { id: ref.otherClientId }, data: { active: false } });
+    await prisma.client.update({ where: { id: ref.clientId }, data: { active: false } });
+    try {
+      // The console always sends clientId; the order's own customer is not re-checked for active.
+      const kept = await api
+        .put(`/api/consignments/${created.body.id}`)
+        .set(auth())
+        .send({ clientId: ref.clientId, priority: 'HIGH' });
+      const moved = await api
+        .put(`/api/consignments/${created.body.id}`)
+        .set(auth())
+        .send({ clientId: ref.otherClientId });
+
+      expect(kept.status).toBe(200);
+      expect(kept.body.client.id).toBe(ref.clientId);
+      expect(moved.status).toBe(400);
+      expect(moved.body.error.message).toMatch(/inactive/);
+    } finally {
+      await prisma.client.updateMany({
+        where: { id: { in: [ref.clientId, ref.otherClientId] } },
+        data: { active: true },
+      });
+    }
+  });
+
   it('updates fields while the order is still editable', async () => {
     const created = await api
       .post('/api/consignments')

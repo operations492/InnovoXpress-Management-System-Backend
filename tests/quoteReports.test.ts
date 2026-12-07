@@ -42,13 +42,13 @@ function gap(over: Partial<GapRow> & Pick<GapRow, 'matchReason'>): GapRow {
 
 describe('groupGaps — keys, labels, hints', () => {
   it('NO_CARD groups by customer', () => {
-    const { groups } = groupGaps([gap({ matchReason: 'NO_CARD', clientName: 'Walk-in' })]);
+    const { groups } = groupGaps([gap({ matchReason: 'NO_CARD', clientName: 'Brampton Florist' })]);
     expect(groups).toHaveLength(1);
     expect(groups[0]).toMatchObject({ reasonCode: 'NO_CARD', label: 'Customer has no rate card', count: 1 });
     expect(groups[0]!.items[0]).toMatchObject({
-      key: 'Walk-in',
-      label: 'Walk-in',
-      hint: 'Create a rate card for Walk-in.',
+      key: 'Brampton Florist',
+      label: 'Brampton Florist',
+      hint: 'Create a rate card for Brampton Florist.',
     });
   });
 
@@ -127,14 +127,20 @@ describe('groupGaps — FSA grouping', () => {
 });
 
 describe('groupGaps — items are keyed by ids, not names', () => {
-  it('every walk-in is one customer, whatever caller name the order quote snapshotted', () => {
+  it('one customer is one gap by id, labelled with the newest snapshot name; code WLK is nothing special', () => {
     const { groups } = groupGaps([
-      gap({ matchReason: 'NO_CARD', clientId: 'wlk', clientCode: 'WLK', clientName: 'Walk-in (Alice)' }),
+      gap({ matchReason: 'NO_CARD', clientId: 'c9', clientCode: 'ACM', clientName: 'Acme Ltd' }),
+      gap({ matchReason: 'NO_CARD', clientId: 'c9', clientCode: 'ACM', clientName: 'Acme' }),
       gap({ matchReason: 'NO_CARD', clientId: 'wlk', clientCode: 'WLK', clientName: 'Walk-in (Bob)' }),
-      gap({ matchReason: 'NO_CARD', clientId: 'wlk', clientCode: 'WLK', clientName: 'Walk-in' }),
     ]);
-    expect(groups[0]!.items).toHaveLength(1);
-    expect(groups[0]!.items[0]).toMatchObject({ count: 3, label: 'Walk-in', hint: 'Create a rate card for Walk-in.' });
+    const items = groups[0]!.items;
+    expect(items).toHaveLength(2);
+    expect(items.find((i) => i.key === 'c9')).toMatchObject({
+      count: 2,
+      label: 'Acme Ltd',
+      hint: 'Create a rate card for Acme Ltd.',
+    });
+    expect(items.find((i) => i.key === 'wlk')).toMatchObject({ count: 1, label: 'Walk-in (Bob)' });
   });
 
   it("two customers' cards with the same name are two gaps", () => {

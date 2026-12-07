@@ -21,6 +21,7 @@
         "db:map": "tsx prisma/applyConstraints.ts",
         "db:positions": "tsx prisma/applyConstraints.ts",
         "db:routes": "tsx prisma/applyConstraints.ts",
+        "db:removeWalkIn": "tsx prisma/applyConstraints.ts --remove-walk-in",
         "typecheck": "tsc -p tsconfig.json --noEmit",
         "db:bootstrap": "prisma db push && tsx prisma/applyConstraints.ts",
         "admin:create": "tsx prisma/createAdmin.ts"

@@ -89,7 +89,6 @@ export function findConsignmentsForDriver(
       priority: true,
       taskType: true,
       client: { select: { name: true } },
-      customerName: true,
       senderName: true,
       senderPhone: true,
       senderLine1: true,

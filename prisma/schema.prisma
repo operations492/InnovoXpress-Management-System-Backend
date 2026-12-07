@@ -477,15 +477,6 @@ model Consignment {
   clientId String
   client   Client @relation(fields: [clientId], references: [id], onDelete: Restrict)
 
-  /// The customer as typed, for an order logged without picking a client.
-  ///
-  /// Such orders still belong to a real client row — the built-in Walk-in
-  /// account (code WLK) — so the order number, the reference rule and every
-  /// query that joins a client keep working. This column carries the name the
-  /// operator actually typed, and is null whenever the order belongs to a
-  /// named client. Display rule everywhere: customerName ?? client.name.
-  customerName String?
-
   /// Restrict (not SetNull): the consignments_driver_status_agree CHECK constraint
   /// requires driverId to be non-null for every non-UNASSIGNED order, so silently
   /// nulling a driver would corrupt in-flight work.

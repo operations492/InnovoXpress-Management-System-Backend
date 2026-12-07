@@ -22,12 +22,25 @@ const SQL_FILES = [
   'avatar.sql',
   'invoices.sql',
   'consignmentServices.sql',
-  'walkIn.sql',
   'invoiceSends.sql',
 
   'financeGuards.sql',
   'fsaBoundaries.sql', 'billableDistance.sql', 'driverAppPassword.sql', 'clientCcEmails.sql', 'invoiceBillTo.sql', 'ratingV2.sql', 'ratingV3.sql', 'quotes.sql',
+  // Last: drops consignments."customerName". Opt-in (see OPT_IN below), so no
+  // routine run of this applier can drop a column a still-deployed old build reads.
+  'removeWalkIn.sql',
 ];
+
+/**
+ * Files that run only when their flag is on the command line. Every db:* script
+ * calls this applier, so a destructive file in the default list would run the
+ * next time anyone re-applies an unrelated feature file. `npm run db:removeWalkIn`
+ * passes the flag — run it only once the backend that no longer uses the column
+ * is live. After that deploy, the entry can move back into the default list.
+ */
+const OPT_IN: Record<string, string> = {
+  'removeWalkIn.sql': '--remove-walk-in',
+};
 
 /**
  * Applies the SQL files in prisma/sql, in order.
@@ -40,6 +53,11 @@ async function main() {
 
   try {
     for (const name of SQL_FILES) {
+      const flag = OPT_IN[name];
+      if (flag && !process.argv.includes(flag)) {
+        console.log(`– skipped prisma/sql/${name} (opt-in: pass ${flag})`);
+        continue;
+      }
       const file = path.join('prisma', 'sql', name);
       const sql = await readFile(file, 'utf8');
 

@@ -338,7 +338,9 @@ plain sums and are never multiplied by `qty`.
 
 **Update body** (`updateConsignmentSchema`) — every field optional; only sent fields change:
 
-- `clientId` — move the order to another active client (400 if unknown/inactive). The `orderNo` keeps its
+- `clientId` — move the order to another active client (400 if unknown/inactive). The order's own id is
+  accepted unchanged even after that customer was deactivated, so its other fields stay editable; only a
+  *change* of customer runs the create checks. `null` is a 400 (no walk-in). The `orderNo` keeps its
   original prefix. The order's `clientReference` is re-checked for uniqueness under the new client.
 - `clientReference` (nullable), `serviceLevelId` (nullable: `null` clears it), `taskType`, `priority`,
   `sender`, `receiver`, the four windows (optional, **not** nullable — the columns are NOT NULL),
@@ -650,7 +652,7 @@ snapshot when an operator picks the client.
 | Method | Path | Who | Body / query | Notes |
 |---|---|---|---|---|
 | GET | `/` | operator+ | `?includeInactive=true` to include retired | ordered by name |
-| GET | `/search` | operator+ | `?q=` (2–80) | the quote window's customer picker: active customers, never the walk-in; phone hits first (any formatting, ≥ 4 digits), then name / contact / code prefix / email; at most 20 |
+| GET | `/search` | operator+ | `?q=` (2–80) | the quote window's and consignment form's customer picker: active customers; phone hits first (any formatting, ≥ 4 digits), then name / contact / code prefix / email; at most 20 |
 | POST | `/quick` | operator+ | `{ name, phone (≥ 7 digits), email?, company? }` | 201; operator quick-create, see below |
 | GET | `/:id` | operator+ | | 404 if unknown |
 | POST | `/` | admin | `{ name (1–120), code (2–6 alphanumeric), address? }` | 201; name and code unique case-insensitively → 409; the code is upper-cased |
@@ -675,16 +677,26 @@ returns `address: null` until the row is complete enough to prefill an order and
 `GET /api/reference` carries the same `address` on each client, so the consignment form prefills the
 sender without a second request.
 
-**Operator quick-create** (`POST /quick`, from the Quick quote window) is the one client write an
+**There is no walk-in.** Every consignment and every quote belongs to a real, existing, active
+customer — no built-in `WLK` account, no free-text customer name on an order. A customer who is not on
+file yet is quick-created on the same page and picked straight away.
+
+**Retiring the old walk-in data.** The legacy `WLK` "Walk-in" customer and every order under it
+(test data) were deleted outright, so no customer row is special any more. After the backend that no
+longer uses it is live, `npm run db:removeWalkIn` drops `consignments."customerName"`. That file is
+opt-in — every other `db:*` script skips it — because a still-deployed old build selects the column and
+would 500.
+
+**Operator quick-create** (`POST /quick`, from the Quick quote window and the consignment form's and
+edit window's customer picker) is the one client write an
 operator may make. The console searches by phone first; only when nothing matches does it offer
 "+ New customer". The body is a name, a phone and optionally an email and company (`company` becomes
 the client name when given) — no address, billing left at defaults. **The code is generated, never
 sent** (`clientCode.ts`): initials of a two-plus-word name (at most 4), else the first three
 characters, then `base`, `base2`, `base3` … — skipping taken codes and `RESERVED_CODES` (the seeds'
-prefixes and `WLK`), retried on a lost race. Duplicates are refused, not merged: the same phone
-(last ten digits, active or not) or the same name is a 409 telling the operator to pick that customer.
-**"Walk-in" is reserved** (409): it names the one `WLK` row, created on first use, that a quote with no
-customer is saved against.
+prefixes; `WLK` is an ordinary code now), retried on a lost race. Duplicates are refused, not merged:
+the same phone (last ten digits, active or not) or the same name is a 409 telling the operator to pick
+that customer. No name is reserved — a customer called "Walk-in" is created like any other.
 
 ### 4.13 Drivers — roster writes and documents
 
@@ -830,7 +842,7 @@ quoted job from it; and Finance → Quotes.
 
 | Method | Path | Who | Body / query | Notes |
 |---|---|---|---|---|
-| POST | `/quotes/calculate` | operator+ | `{ clientId (null = Walk-in), serviceLevelId, additionalServiceIds, pickup, drop (postcode required), pickupAfter?, deliverBefore?, afterHours (null = take the suggestion), typedKm?, overrides?, serviceOverrides? }` | prices it, stores nothing: card and final values side by side, the match, blockers, the reasons needed and a `calcHash` |
+| POST | `/quotes/calculate` | operator+ | `{ clientId (required: an existing, active customer — 400 otherwise), serviceLevelId, additionalServiceIds, pickup, drop (postcode required), pickupAfter?, deliverBefore?, afterHours (null = take the suggestion), typedKm?, overrides?, serviceOverrides? }` | prices it, stores nothing: card and final values side by side, the match, blockers, the reasons needed and a `calcHash` |
 | POST | `/quotes` | operator+ | the calculate body + `{ reasons, calcHash, ref? }` | 201, a quick quote (no order); `ref` (`Q-000123`) saves the next version of that quick quote |
 | GET | `/quotes/:quoteId` | operator+ | | `{ quote, versions, priceLog }` |
 | GET | `/consignments/:id/quotes` | operator+ | | `{ current, versions, locked, orderMissing, changedSinceQuote, sourceQuickQuote, priceLog, … }` |
@@ -850,7 +862,7 @@ level's card price, else its standard `defaultRate`, else 0. Otherwise `NO_MATCH
 
 | `reasonCode` | When |
 |---|---|
-| `NO_CARD` | the customer has no rate card — always, for Walk-in |
+| `NO_CARD` | the customer has no rate card |
 | `CARD_NOT_IN_FORCE` | a card exists but does not cover that day, or is switched off |
 | `INVALID_POSTCODE` | the drop postcode is not a Canadian postcode |
 | `POSTCODE_NOT_IN_ZONE` | the postcode is in no zone of the card's zone list |
@@ -1169,7 +1181,8 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql`, in that order, idempotently, over `pg` |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` |
+| `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
 | `test` / `test:watch` | Vitest, serial (`fileParallelism: false`), 30 s timeouts |
 | `prisma:migrate`, `prisma:deploy` | present but unused — the project does not keep migrations |
@@ -1216,7 +1229,7 @@ src/
                             quotes.calculate (card match, distance, after hours) · quotes.service ·
                             quotes.repository · quotes.dto · quotes.routes + consignmentQuotes.routes ·
                             quoteReports.{routes,controller,service,repository,rules}
-  modules/clients/clientCode.ts   pure: generated codes for operator quick-create, Walk-in, reserved codes
+  modules/clients/clientCode.ts   pure: generated codes for operator quick-create, reserved codes
   schemas/quote.schema.ts, quoteReports.schema.ts
 prisma/
   schema.prisma             16 models, 10 enums, documented inline
@@ -1231,7 +1244,9 @@ prisma/
                             times dropped
   sql/quotes.sql            quotes, quote_services, quote_changes, the append-only price_log trigger,
                             invoice-line price-source columns, RLS lockdown
-  applyConstraints.ts       applies the SQL files in order (quotes.sql last)
+  sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
+                            (`npm run db:removeWalkIn`), after the code that stops using it is deployed
+  applyConstraints.ts       applies the SQL files in order; opt-in files need their flag
   seed.ts                   destructive rebuild
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
   seedBuildings.ts          +72 orders at 58 real GTA buildings (BLD-), --clean
@@ -1296,7 +1311,7 @@ delivered orders with no proof.
 |---|---|---|
 | `statusFlow` | 7 | pure: every edge and gate; POD states unreachable manually |
 | `orderNo` | 3 | concurrent creates get distinct numbers |
-| `consignments` | 25 | create/list/update rules, items diff, cubic and totals, references, strict bodies |
+| `consignments` | 32 | create/list/update rules (a real active customer required; a deactivated customer's order still editable), items diff, cubic and totals, references, strict bodies |
 | `assignment` | 18 | assign/swap/unassign, on-shift 409, driver–status invariant, bulk partial success |
 | `serviceLevels` | 10 | list/permissions, uniqueness, delete vs deactivate, link to orders |
 | `clients` | 8 | permissions, code and postcode normalisation, address as a value object, code frozen by orders, delete vs deactivate, prefill on `/reference` |
@@ -1311,10 +1326,10 @@ delivered orders with no proof.
 | `documents` | 6 | label page count = pieces, docket is one sheet, `%PDF-` magic, no-store, operator-only |
 | `auth` | 8 | token and profile handling |
 | `quoteEngine` · `quoteRules` | 37 · 21 | pure: quote and quoted-job formulas, card parity, source switching; precision, required reasons, hashes, changed-since-quote |
-| `quoteCalculate` | 29 | mocked repos: every NO_MATCH reason, MATCHED prefill, walk-in, distance fallbacks, after hours, blockers |
+| `quoteCalculate` | 33 | mocked repos: every NO_MATCH reason, MATCHED prefill, a required existing active customer (no walk-in), distance fallbacks, after hours, blockers |
 | `quoteReports` | 24 | pure: gap grouping, the date range, query schemas |
 | `pricingQuoted` · `invoiceLineEdits` | 14 · 4 | mocked repos: an invoice priced from a quote, mismatched quotes, hand edits and stale writes on a quoted line |
-| `clientCode` | 19 | pure: generated codes, reserved codes and Walk-in; quick-create on a stubbed repository |
+| `clientCode` | 28 | pure: generated codes and reserved codes (`WLK` is not one); quick-create on a stubbed repository, with no reserved name |
 
 These seven files are pure or mock every repository: they touch no database and no auth user.
 
@@ -1357,7 +1372,8 @@ credentials for the user's and break every later Storage upload.
 | Save a quote with a changed value and no reason (< 3 characters) | 400 |
 | Save an order quote once the order is `EN_ROUTE_TO_PICKUP` or later | 409 |
 | Operator token on `POST /invoices/:id/lines/:lineId/price-source` | 403 |
-| Quick-create a customer called "Walk-in", or with a phone or name already on file | 409 |
+| Quick-create a customer with a phone or name already on file | 409 |
+| Create an order, calculate or quick-save a quote with no `clientId`, or an unknown or inactive customer | 400 |
 | Unknown key in any JSON body | 400 |
 
 ---

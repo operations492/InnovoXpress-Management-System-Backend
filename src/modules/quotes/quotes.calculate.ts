@@ -108,7 +108,7 @@ function cardOf(row: repo.CardForQuote, inForce: boolean): NonNullable<CardMatch
  * zone of the drop postcode → the active route rate for the level and zone.
  */
 export async function resolveCardMatch(a: {
-  client: { id: string; name: string } | null;
+  client: { id: string; name: string };
   level: { id: string; name: string };
   dropPostcode: string;
   on: Date;
@@ -121,8 +121,6 @@ export async function resolveCardMatch(a: {
     card: CardMatch['card'] = null,
     zone: CardMatch['zone'] = null,
   ): CardMatch => ({ status: 'NO_MATCH', reason, message, pricedOn, card, zone, rate: null });
-
-  if (a.client === null) return noMatch('NO_CARD', `${NO_MATCH_PREFIX}Walk-in has no rate card`);
 
   const inForce = await repo.findCardInForce(a.client.id, day);
   if (!inForce) {
@@ -254,8 +252,6 @@ export interface QuoteSaveData {
   header: QuoteSaveHeader;
   services: repo.QuoteServiceWrite[];
   impacts: Record<string, number>;
-  /** Walk-in with no WLK row yet: the save upserts it and sets clientId. */
-  clientRowMissing: boolean;
 }
 
 export interface QuoteCalcResult {
@@ -275,26 +271,19 @@ const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteCalcResult> {
   const warnings: string[] = [];
 
-  // 1. Client
-  let clientRow: repo.ClientForQuote | null;
-  if (input.clientId !== null) {
-    clientRow = await repo.findClientForQuote(input.clientId);
-    if (!clientRow) throw AppError.badRequest('Unknown client');
-    // Walk-in is forced back on whenever it is used, so it never blocks a quote.
-    if (!clientRow.active && clientRow.code !== 'WLK') {
-      throw AppError.badRequest(`Client "${clientRow.name}" is inactive`);
-    }
-  } else {
-    clientRow = await repo.findWalkInClient();
+  // 1. Client — always a real, existing, active customer. There is no walk-in.
+  const clientRow = await repo.findClientForQuote(input.clientId);
+  if (!clientRow) {
+    throw AppError.badRequest('Unknown customer — pick one from the list, or add a new one');
   }
-  const walkIn = input.clientId === null || clientRow?.code === 'WLK';
-  const walkInId = clientRow?.code === 'WLK' ? clientRow.id : null;
+  if (!clientRow.active) {
+    throw AppError.badRequest(`Customer "${clientRow.name}" is inactive — pick an active customer`);
+  }
   const client = {
-    id: clientRow?.id ?? null,
-    name: clientRow?.name ?? 'Walk-in',
-    code: clientRow?.code ?? 'WLK',
-    taxExempt: clientRow?.taxExempt ?? false,
-    walkIn,
+    id: clientRow.id,
+    name: clientRow.name,
+    code: clientRow.code,
+    taxExempt: clientRow.taxExempt,
   };
 
   // 2. Level
@@ -325,7 +314,7 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
 
   // 5. Match
   const match = await resolveCardMatch({
-    client: clientRow ? { id: clientRow.id, name: clientRow.name } : null,
+    client: { id: clientRow.id, name: clientRow.name },
     level: { id: level.id, name: level.name },
     dropPostcode: input.drop.postcode,
     on,
@@ -517,7 +506,7 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
   // 15. Keys
   const quoteServices = [...priced, ...(ahPriced && included ? [ahPriced] : [])];
   const inputsKey = inputsKeyOf({
-    clientKey: clientKey(input.clientId, walkInId),
+    clientKey: clientKey(client.id),
     serviceLevelId: level.id,
     serviceIds: other,
     afterHoursTicked,
@@ -688,7 +677,6 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
         sortOrder: i,
       })),
       impacts,
-      clientRowMissing: clientRow === null,
     },
   };
 }

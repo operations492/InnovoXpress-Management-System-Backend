@@ -47,7 +47,9 @@ const draftFields = {
 /** Built once; both the calculate and the quick-save bodies derive from it. */
 const calcObject = z
   .object({
-    clientId: id.nullable(), // null = Walk-in
+    // Required: every quote is for a real, active customer. A new one is added
+    // first with POST /api/clients/quick.
+    clientId: z.string({ error: 'Pick a customer, or add a new one' }).min(1, 'Pick a customer, or add a new one'),
     serviceLevelId: id,
     additionalServiceIds: z.array(id).max(50).default([]),
     pickup: addressSchema,

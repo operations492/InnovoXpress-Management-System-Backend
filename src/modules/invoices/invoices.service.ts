@@ -772,7 +772,7 @@ export async function listInvoices(q: ListInvoicesQuery) {
             { number: { contains: q.q, mode: 'insensitive' } },
             { client: { name: { contains: q.q, mode: 'insensitive' } } },
             { client: { code: { contains: q.q, mode: 'insensitive' } } },
-            // A cash sale is found by who it was billed to, not just "Walk-in".
+            // An invoice billed to someone other than its customer is found by that name too.
             { billToName: { contains: q.q, mode: 'insensitive' } },
           ],
         }

@@ -36,7 +36,6 @@ export const summarySelect = {
   id: true,
   orderNo: true,
   clientReference: true,
-  customerName: true,
   status: true,
   priority: true,
   taskType: true,
@@ -127,8 +126,8 @@ export function buildWhere(q: ListConsignmentsQuery): Prisma.ConsignmentWhereInp
     where.OR = [
       { orderNo: like },
       { clientReference: like },
-      // So a Walk-in order is findable by the name the operator typed.
-      { customerName: like },
+      // So an order is findable by its customer's name.
+      { client: { name: like } },
       { senderName: like },
       { receiverName: like },
       { senderCity: like },
@@ -157,27 +156,6 @@ export function findClientById(id: string) {
   return prisma.client.findUnique({
     select: { id: true, name: true, code: true, active: true },
     where: { id },
-  });
-}
-
-/** The built-in account an order belongs to when no client was picked. */
-export const WALK_IN = { code: 'WLK', name: 'Walk-in' } as const;
-
-/**
- * The Walk-in client, created the first time anyone needs it.
- *
- * An upsert keyed on the code, so concurrent first creates converge on one row
- * rather than racing to two. It is a real client row on purpose: the order
- * number, the per-client reference rule and every join on clients then work
- * for walk-in orders without a single special case. `active` is forced back on
- * because a deactivated Walk-in would make every unpicked order fail to save.
- */
-export function findOrCreateWalkInClient() {
-  return prisma.client.upsert({
-    where: { code: WALK_IN.code },
-    update: { active: true },
-    create: { code: WALK_IN.code, name: WALK_IN.name, active: true },
-    select: { id: true, name: true, code: true, active: true },
   });
 }
 

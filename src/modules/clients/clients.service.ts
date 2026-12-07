@@ -6,7 +6,7 @@ import type {
   QuickClientInput,
   UpdateClientInput,
 } from '../../schemas/client.schema.js';
-import { codeBase, isWalkInName, phoneDigits, pickCode } from './clientCode.js';
+import { codeBase, phoneDigits, pickCode } from './clientCode.js';
 import * as repo from './clients.repository.js';
 
 /*
@@ -198,7 +198,7 @@ function textMatch(row: repo.ClientHitRow, q: string): ClientSearchDto['matchedB
 }
 
 /**
- * Active customers only, never the walk-in. Phone hits come first — a caller
+ * Active customers only. Phone hits come first — a caller
  * reading out a number is the common case — then name/contact/code/email hits,
  * each group in name order, de-duplicated, at most 20.
  */
@@ -254,14 +254,6 @@ export async function quickCreateClient(input: QuickClientInput): Promise<QuickC
   if (samePhone) {
     throw AppError.conflict(
       `This phone number already belongs to "${samePhone.name}"${samePhone.active ? '' : ' (inactive — ask an admin to re-activate them)'}. Pick them from the search instead.`,
-    );
-  }
-
-  // Reserved even while no Walk-in row exists yet: that row is created on first
-  // use, and a customer already holding the name would make that insert fail.
-  if (isWalkInName(name)) {
-    throw AppError.conflict(
-      `"${name}" is reserved for customers with no details — pick "Walk-in (no details)" instead, or enter the customer's own name.`,
     );
   }
 

@@ -44,7 +44,7 @@ function calc(over: Partial<QuoteCalcDto> = {}): QuoteCalcDto {
   return {
     inputsKey: 'k',
     calcHash: 'h',
-    client: { id: 'c1', name: 'Apple Express', code: 'APX', taxExempt: false, walkIn: false },
+    client: { id: 'c1', name: 'Apple Express', code: 'APX', taxExempt: false },
     serviceLevel: { id: 'sl1', name: '5 Ton Truck' },
     match: {
       status: 'MATCHED',
@@ -89,7 +89,7 @@ function noMatchCalc(levyPct: number): QuoteCalcDto {
   const values = Object.fromEntries(
     VALUE_FIELDS.map((f) => [f, { card: null, final: finals[f], changed: false }]),
   ) as QuoteCalcDto['values'];
-  const message = 'No matching rate card — Walk-in has no rate card';
+  const message = 'No matching rate card — Apple Express has no rate card';
   return calc({
     match: {
       status: 'NO_MATCH',
@@ -120,14 +120,13 @@ describe('inputsKeyOf', () => {
     expect(inputsKeyOf(canonical({ pickupLng: -79.3817 + 1e-5 }))).not.toBe(a);
   });
 
-  it('is identical for clientId null and the Walk-in row id, via clientKey', () => {
-    expect(clientKey(null, 'wlk1')).toBe('WALK_IN');
-    expect(clientKey('wlk1', 'wlk1')).toBe('WALK_IN');
-    expect(clientKey(null, null)).toBe('WALK_IN');
-    expect(clientKey('c1', 'wlk1')).toBe('c1');
-    const a = inputsKeyOf(canonical({ clientKey: clientKey(null, null) }));
-    const b = inputsKeyOf(canonical({ clientKey: clientKey('wlk1', 'wlk1') }));
-    expect(b).toBe(a);
+  it('keys the customer by client id alone — no walk-in alias', () => {
+    expect(clientKey('c1')).toBe('c1');
+    // A quote whose customer was deleted (clientId SET NULL) never matches a live order.
+    expect(clientKey(null)).toBe('');
+    expect(inputsKeyOf(canonical({ clientKey: clientKey('c1') }))).toBe(inputsKeyOf(canonical()));
+    expect(inputsKeyOf(canonical({ clientKey: clientKey('c2') }))).not.toBe(inputsKeyOf(canonical()));
+    expect(inputsKeyOf(canonical({ clientKey: clientKey(null) }))).not.toBe(inputsKeyOf(canonical()));
   });
 });
 

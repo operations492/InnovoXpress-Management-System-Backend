@@ -86,7 +86,7 @@ export interface WaitingTermsDto {
 export interface QuoteCalcDto {
   inputsKey: string;
   calcHash: string;
-  client: { id: string | null; name: string; code: string; taxExempt: boolean; walkIn: boolean };
+  client: { id: string; name: string; code: string; taxExempt: boolean };
   serviceLevel: { id: string; name: string };
   match: QuoteMatchDto;
   distance: QuoteDistanceDto;

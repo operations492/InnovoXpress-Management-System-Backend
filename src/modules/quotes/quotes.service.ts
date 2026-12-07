@@ -129,8 +129,7 @@ export async function saveQuickQuote(input: SaveQuickQuoteInput, actor: Actor): 
   const { reasons, calcHash, ref, ...calcInput } = input;
   const r = await checkedCalculation(calcInput, calcHash, reasons);
 
-  let clientId = r.save.header.clientId ?? null;
-  if (r.save.clientRowMissing) clientId = (await repo.upsertWalkInClient()).id;
+  const clientId = r.dto.client.id;
 
   const changes = buildChanges(r.dto, reasons, r.save.impacts);
   const actorName = await repo.findUserName(actor.id);
@@ -247,8 +246,7 @@ export async function saveOrderQuote(
   if (missing.length > 0) throw AppError.badRequest(`This order can't be quoted yet: ${missing.join(', ')}`);
 
   const r = await checkedCalculation(calcInputFromOrder(o, input), input.calcHash, input.reasons);
-  const clientName =
-    o.customerName && r.dto.client.walkIn ? `Walk-in (${o.customerName})` : o.client.name;
+  const clientName = o.client.name;
 
   if (input.sourceQuoteId) {
     const src = await repo.findQuoteSummary(input.sourceQuoteId);
@@ -256,8 +254,7 @@ export async function saveOrderQuote(
   }
 
   const ahId = r.dto.afterHours.serviceId;
-  const walkInId = (await repo.findWalkInClient())?.id ?? null;
-  const before = inputsKeyOf(canonicalFromOrder(orderSource(o), ahId, walkInId));
+  const before = inputsKeyOf(canonicalFromOrder(orderSource(o), ahId));
 
   const changes = buildChanges(r.dto, input.reasons, r.save.impacts);
   const actorName = await repo.findUserName(actor.id);
@@ -268,7 +265,7 @@ export async function saveOrderQuote(
     guard: (row) => {
       if (!row) throw AppError.notFound('Consignment not found');
       if (!isEditable(row.status)) throw AppError.conflict(LOCKED);
-      if (inputsKeyOf(canonicalFromOrder(row, ahId, walkInId)) !== before) {
+      if (inputsKeyOf(canonicalFromOrder(row, ahId)) !== before) {
         throw AppError.conflict(ORDER_CHANGED);
       }
     },
@@ -312,12 +309,9 @@ export async function getQuote(id: string): Promise<QuoteDetailDto> {
 }
 
 /** A stored quote's canonical inputs, for comparing against the live order. */
-function storedCanonical(
-  q: repo.QuoteFullRow,
-  walkInId: string | null,
-): CanonicalInputs & { afterHoursIncluded: boolean } {
+function storedCanonical(q: repo.QuoteFullRow): CanonicalInputs & { afterHoursIncluded: boolean } {
   return {
-    clientKey: clientKey(q.clientId, walkInId),
+    clientKey: clientKey(q.clientId),
     serviceLevelId: q.serviceLevelId ?? '',
     serviceIds: q.services
       .filter((s) => !s.isAfterHours && s.additionalServiceId !== null)
@@ -339,25 +333,23 @@ export async function getOrderQuotes(id: string): Promise<OrderQuotesDto> {
   if (!o) throw AppError.notFound('Consignment not found');
 
   const missing = orderMissing(o);
-  const [ah, walkIn, current, lineage, log] = await Promise.all([
+  const [ah, current, lineage, log] = await Promise.all([
     repo.findAfterHoursService(),
-    repo.findWalkInClient(),
     repo.findCurrentForOrder(id),
     repo.findOrderLineage(id),
     repo.findPriceLogByConsignment(id),
   ]);
-  const walkInId = walkIn?.id ?? null;
-  const live = canonicalFromOrder(orderSource(o), ah?.id ?? null, walkInId);
+  const live = canonicalFromOrder(orderSource(o), ah?.id ?? null);
 
   let changed: string[] = [];
   if (current) {
     const hidden = new Set(missing.map((m) => MISSING_HIDES[m]));
-    const stored = storedCanonical(current, walkInId);
+    const stored = storedCanonical(current);
     const serviceIds = comparableServiceIds(
       o.services.map((s) => ({ id: s.additionalServiceId, active: s.additionalService.active })),
       stored.serviceIds,
     );
-    const comparable = canonicalFromOrder({ ...orderSource(o), serviceIds }, ah?.id ?? null, walkInId);
+    const comparable = canonicalFromOrder({ ...orderSource(o), serviceIds }, ah?.id ?? null);
     changed = changedSinceQuote(stored, comparable).filter((l) => !hidden.has(l));
   }
 

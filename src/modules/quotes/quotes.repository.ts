@@ -13,27 +13,11 @@ import { prisma } from '../../config/prisma.js';
 /* ------------------------------------------------------------- lookups */
 
 const CLIENT_SELECT = { id: true, name: true, code: true, taxExempt: true, active: true } as const;
-const WALK_IN = { code: 'WLK', name: 'Walk-in' } as const;
 
 export type ClientForQuote = { id: string; name: string; code: string; taxExempt: boolean; active: boolean };
 
 export function findClientForQuote(id: string): Promise<ClientForQuote | null> {
   return prisma.client.findUnique({ where: { id }, select: CLIENT_SELECT });
-}
-
-/** The Walk-in client, if it exists. Never creates it — calculate writes nothing. */
-export function findWalkInClient(): Promise<ClientForQuote | null> {
-  return prisma.client.findUnique({ where: { code: WALK_IN.code }, select: CLIENT_SELECT });
-}
-
-/** Same upsert as consignments.repository findOrCreateWalkInClient: concurrent first creates converge. */
-export function upsertWalkInClient(): Promise<ClientForQuote> {
-  return prisma.client.upsert({
-    where: { code: WALK_IN.code },
-    update: { active: true },
-    create: { code: WALK_IN.code, name: WALK_IN.name, active: true },
-    select: CLIENT_SELECT,
-  });
 }
 
 export function findServiceLevel(id: string) {
@@ -163,7 +147,6 @@ const ORDER_SELECT = {
   orderNo: true,
   status: true,
   clientId: true,
-  customerName: true,
   client: { select: { id: true, name: true, code: true, taxExempt: true, active: true } },
   serviceLevelId: true,
   serviceLevel: { select: { id: true, name: true } },
@@ -265,7 +248,7 @@ export function findPriceLogByRef(ref: string, take = 200) {
 export interface LockedOrder {
   status: ConsignmentStatus;
   orderNo: string;
-  clientId: string | null;
+  clientId: string;
   serviceLevelId: string | null;
   senderLat: number | null;
   senderLng: number | null;

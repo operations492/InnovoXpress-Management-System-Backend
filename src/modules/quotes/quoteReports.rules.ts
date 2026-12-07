@@ -150,9 +150,6 @@ export interface GapRow {
   zoneName: string | null;
 }
 
-/** The Walk-in client's code; its order quotes snapshot "Walk-in (caller)" as the name. */
-const WALK_IN_CODE = 'WLK';
-
 /** The groups, in the order the report shows them. */
 export const GAP_GROUPS: { reasonCode: QuoteMatchReason; label: string }[] = [
   { reasonCode: 'NO_CARD', label: 'Customer has no rate card' },
@@ -167,15 +164,15 @@ const KNOWN_REASONS = new Set<string>(GAP_GROUPS.map((g) => g.reasonCode));
 /**
  * What one gap row is grouped under, and what the report says about it.
  * Items are keyed by ids (names are not unique and get renamed); the names
- * are for the label and hint only. Every walk-in is one customer here.
+ * are for the label and hint only. A quote whose customer was deleted
+ * (clientId null) falls back to its snapshot name.
  */
 export function gapItemOf(row: GapRow): { reasonCode: QuoteMatchReason; key: string; label: string; hint: string } | null {
   if (!row.matchReason || !KNOWN_REASONS.has(row.matchReason)) return null;
   const reasonCode = row.matchReason as QuoteMatchReason;
   const { rateCardName, dropPostcode, zoneListName, serviceLevelName, zoneName } = row;
-  const walkIn = row.clientCode === WALK_IN_CODE;
-  const clientName = walkIn ? 'Walk-in' : row.clientName;
-  const clientKey = walkIn ? 'WALK_IN' : (row.clientId ?? row.clientName);
+  const clientName = row.clientName;
+  const clientKey = row.clientId ?? row.clientName;
   switch (reasonCode) {
     case 'NO_CARD':
       return { reasonCode, key: clientKey, label: clientName, hint: `Create a rate card for ${clientName}.` };

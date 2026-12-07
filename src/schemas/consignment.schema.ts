@@ -78,12 +78,12 @@ export const itemSchema = z
 export const createConsignmentSchema = z
   .object({
     /**
-     * Optional. With no client the order goes to the built-in Walk-in account,
-     * and `customerName` carries whoever the operator typed instead.
+     * Required. Every order belongs to a real customer (a clients row) —
+     * there is no walk-in and no free-text customer. A customer who is not on
+     * file yet is added first with POST /api/clients/quick. Validated to exist
+     * and be active.
      */
-    clientId: z.string().min(1).optional(),
-    /** Free-text customer for an order with no picked client. Null = none. */
-    customerName: z.string().trim().max(120).nullable().optional(),
+    clientId: z.string({ error: 'Pick a customer, or add a new one' }).min(1, 'Pick a customer, or add a new one'),
     clientReference: trimmed(64).optional(),
     /** A row in service_levels. Validated to exist and be active. */
     serviceLevelId: z.string().min(1).optional(),
@@ -142,14 +142,12 @@ export const createConsignmentSchema = z
 
 export const updateConsignmentSchema = z
   .object({
-    /** Optional: move the order to another client. Validated against the clients table. */
-    clientId: z.string().min(1).optional(),
     /**
-     * Sending this WITHOUT a clientId moves the order to Walk-in under that
-     * name (null or blank = Walk-in with no name). Picking a named client
-     * clears it.
+     * Optional: absent leaves the customer as it is; present moves the order
+     * to that customer, which must exist and be active. Never null — every
+     * order belongs to a customer.
      */
-    customerName: z.string().trim().max(120).nullable().optional(),
+    clientId: z.string().min(1, 'Pick a customer, or add a new one').optional(),
     clientReference: trimmed(64).nullable().optional(),
     /** Optional; null clears it. */
     serviceLevelId: z.string().min(1).nullable().optional(),

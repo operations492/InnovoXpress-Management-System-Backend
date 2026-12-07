@@ -3,8 +3,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // Every repository/provider is mocked: nothing here touches the database or Google.
 vi.mock('../src/modules/quotes/quotes.repository.js', () => ({
   findClientForQuote: vi.fn(),
-  findWalkInClient: vi.fn(),
-  upsertWalkInClient: vi.fn(),
   findServiceLevel: vi.fn(),
   findCardInForce: vi.fn(),
   findLatestCard: vi.fn(),
@@ -26,7 +24,7 @@ import { resolveZoneLoose } from '../src/modules/zones/zones.service.js';
 import { servicesFor } from '../src/modules/rateCards/rateCards.service.js';
 import { billableDistanceM, RoutingUnavailableError } from '../src/modules/routing/routing.google.js';
 import { calculateQuote, clearDistanceCache } from '../src/modules/quotes/quotes.calculate.js';
-import type { CalculateQuoteInput } from '../src/schemas/quote.schema.js';
+import { calculateQuoteSchema, saveQuickQuoteSchema, type CalculateQuoteInput } from '../src/schemas/quote.schema.js';
 import { businessTimeToMoment, dayValue } from '../src/utils/businessTime.js';
 
 const m = <T extends (...args: never[]) => unknown>(fn: T) => vi.mocked(fn);
@@ -91,7 +89,6 @@ beforeEach(() => {
   vi.resetAllMocks();
   clearDistanceCache();
   m(repo.findClientForQuote).mockResolvedValue(APPLE as never);
-  m(repo.findWalkInClient).mockResolvedValue(null as never);
   m(repo.findServiceLevel).mockResolvedValue({ id: 'sl1', name: '5 Ton Truck', active: true } as never);
   m(repo.findCardInForce).mockResolvedValue(CARD as never);
   m(repo.findLatestCard).mockResolvedValue(null as never);
@@ -111,17 +108,11 @@ afterEach(() => {
 });
 
 describe('card match reasons', () => {
-  it('walk-in without a WLK row → NO_CARD, and nothing is written', async () => {
-    const r = await calculateQuote(input({ clientId: null }));
-    expect(r.dto.match).toMatchObject({
-      status: 'NO_MATCH',
-      reasonCode: 'NO_CARD',
-      message: 'No matching rate card — Walk-in has no rate card',
-    });
-    expect(r.dto.client).toEqual({ id: null, name: 'Walk-in', code: 'WLK', taxExempt: false, walkIn: true });
-    expect(r.save.clientRowMissing).toBe(true);
-    expect(repo.upsertWalkInClient).not.toHaveBeenCalled();
-    expect(repo.findCardInForce).not.toHaveBeenCalled();
+  it('the customer is the picked client, never a walk-in', async () => {
+    const r = await calculateQuote(input());
+    expect(r.dto.client).toEqual({ id: 'c1', name: 'Apple Express', code: 'APX', taxExempt: false });
+    expect(r.save.header.clientId).toBe('c1');
+    expect(repo.findClientForQuote).toHaveBeenCalledWith('c1');
   });
 
   it('client with no card → NO_CARD', async () => {
@@ -223,25 +214,45 @@ describe('MATCHED prefill', () => {
   });
 });
 
-describe('walk-in on typed values (example 1)', () => {
+describe('a customer with no rate card, on typed values (example 1)', () => {
   it('prices 139.67 with no card side', async () => {
     m(billableDistanceM).mockResolvedValue(22400 as never);
-    m(repo.findWalkInClient).mockResolvedValue({ id: 'wlk', name: 'Walk-in', code: 'WLK', taxExempt: false, active: true } as never);
     m(repo.findCardInForce).mockResolvedValue(null as never);
     const r = await calculateQuote(
       input({
-        clientId: null,
         additionalServiceIds: ['ws'],
         overrides: { base: 60, freeKm: 0, ratePerKm: 1.5, freeWaitMinutes: 30, waitRatePerMinute: 0.5 },
       }),
     );
-    expect(r.dto.match.message).toBe('No matching rate card — Walk-in has no rate card');
+    expect(r.dto.match.message).toBe('No matching rate card — Apple Express has no rate card');
     expect(r.dto.final.total).toBe(139.67);
     expect(r.dto.card).toBeNull();
     expect(r.dto.values.levyPct).toEqual({ card: null, final: 0, changed: false });
     expect(r.dto.complete).toBe(true);
-    expect(r.save.clientRowMissing).toBe(false);
-    expect(r.save.header.clientId).toBe('wlk');
+    expect(r.save.header.clientId).toBe('c1');
+  });
+});
+
+describe('a customer is required (no walk-in)', () => {
+  const body = { serviceLevelId: 'sl1', pickup: input().pickup, drop: input().drop };
+  const PICK = 'Pick a customer, or add a new one';
+
+  it('calculate accepts a picked customer', () => {
+    expect(calculateQuoteSchema.safeParse({ ...body, clientId: 'c1' }).success).toBe(true);
+  });
+
+  it.each([
+    ['missing', {}],
+    ['null', { clientId: null }],
+    ['blank', { clientId: '' }],
+  ])('calculate and quick-save refuse a %s clientId', (_label, bad) => {
+    for (const schema of [calculateQuoteSchema, saveQuickQuoteSchema]) {
+      const r = schema.safeParse({ ...body, calcHash: 'a'.repeat(64), ...bad });
+      expect(r.success).toBe(false);
+      expect(r.error?.issues).toEqual(
+        expect.arrayContaining([expect.objectContaining({ path: ['clientId'], message: PICK })]),
+      );
+    }
   });
 });
 
@@ -427,9 +438,11 @@ describe('blockers and pricedOn', () => {
 
   it('rejects an unknown or inactive client and an unknown level', async () => {
     m(repo.findClientForQuote).mockResolvedValueOnce(null as never);
-    await expect(calculateQuote(input())).rejects.toThrow('Unknown client');
+    await expect(calculateQuote(input())).rejects.toThrow('Unknown customer');
     m(repo.findClientForQuote).mockResolvedValueOnce({ ...APPLE, active: false } as never);
-    await expect(calculateQuote(input())).rejects.toThrow('Client "Apple Express" is inactive');
+    await expect(calculateQuote(input())).rejects.toThrow('Customer "Apple Express" is inactive');
+    m(repo.findClientForQuote).mockResolvedValueOnce({ ...APPLE, code: 'WLK', name: 'Walk-in', active: false } as never);
+    await expect(calculateQuote(input())).rejects.toMatchObject({ status: 400 });
     m(repo.findServiceLevel).mockResolvedValueOnce(null as never);
     await expect(calculateQuote(input())).rejects.toThrow('That service level does not exist');
   });
