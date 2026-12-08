@@ -149,8 +149,10 @@ function friendly(detail: string | null): string | undefined {
   return detail === 'edited by hand' || detail === 'added by hand' ? detail : undefined;
 }
 
-function breakdownRows(line: Line, taxPct: number): BRow[] {
+function breakdownRows(line: Line): BRow[] {
   const rows: BRow[] = [];
+  // The line's own rate: a tax % typed on this job replaces the invoice's.
+  const taxPct = line.taxPct;
 
   rows.push({ level: 0, label: 'Freight', amount: line.baseAmount, col: 'base' });
   for (const p of line.priceLines.filter((x) => ['BASE', 'DISTANCE', 'WAITING'].includes(x.kind))) {
@@ -279,7 +281,7 @@ function nameHeight(doc: PDFKit.PDFDocument, text: string, w: number): number {
 }
 
 /** How tall one job's block will be, so the page break is decided before drawing. */
-function measureRow(doc: PDFKit.PDFDocument, line: Line, taxPct: number) {
+function measureRow(doc: PDFKit.PDFDocument, line: Line) {
   const c = line.consignment;
   const fromName = nameHeight(doc, c.sender.name, col('from').w - 6);
   const toName = nameHeight(doc, c.receiver.name, col('to').w - 6);
@@ -288,7 +290,7 @@ function measureRow(doc: PDFKit.PDFDocument, line: Line, taxPct: number) {
     fromName + LINE, // sender name + city
     toName + LINE * 2, // receiver name + street + city
   );
-  const rows = breakdownRows(line, taxPct);
+  const rows = breakdownRows(line);
   const breakdown = breakdownHeight(rows);
   return { main, fromName, toName, rows, breakdown, total: main + 5 + breakdown + 8 };
 }
@@ -373,8 +375,14 @@ function totals(doc: PDFKit.PDFDocument, inv: Invoice, y: number): number {
    * The same buckets as the columns, in the same order, so the reader can add
    * down the page: Base + Services + Levy = Sub total; Sub total + Tax =
    * Grand total. Levies stay one line per rate, because jobs priced on cards
-   * with different levies cannot share one percentage.
+   * with different levies cannot share one percentage. Tax is one line, and
+   * carries a % only when every job was taxed at the same rate — a job can
+   * have its own tax % typed, and printing the invoice's rate beside a total
+   * that mixes rates would be false. Each job's breakdown names its own rate.
    */
+  const lines = inv.lines ?? [];
+  const taxRates = new Set(lines.map((l) => l.taxPct));
+  const taxPct = lines.length === 0 ? inv.taxPct : taxRates.size === 1 ? lines[0]!.taxPct : null;
   row(`Freight (${inv.lines?.length ?? 0} consignment${inv.lines?.length === 1 ? '' : 's'})`, money(inv.baseTotal));
   row('Additional services', money(inv.serviceTotal));
   if ((inv.levyBreakdown ?? []).length === 0) row('Levy', money(0));
@@ -383,7 +391,7 @@ function totals(doc: PDFKit.PDFDocument, inv: Invoice, y: number): number {
   cy += 2;
   rule(doc, lx, cy - 3, RIGHT, 0.5);
   row('Sub total', money(inv.baseTotal + inv.serviceTotal + inv.levyTotal), true);
-  row(inv.taxPct > 0 ? `Tax ${inv.taxPct}%` : 'Tax (exempt)', money(inv.taxTotal));
+  row(taxPct === null ? 'Tax' : taxPct > 0 ? `Tax ${taxPct}%` : 'Tax (exempt)', money(inv.taxTotal));
 
   cy += 3;
   rule(doc, lx, cy - 3, RIGHT, 1);
@@ -434,7 +442,7 @@ export function drawInvoice(doc: PDFKit.PDFDocument, inv: Invoice) {
   };
 
   for (const line of rows) {
-    const h = measureRow(doc, line, inv.taxPct);
+    const h = measureRow(doc, line);
     if (y + h.total > PAGE_BOTTOM) y = newPage();
     drawRow(doc, line, y, h);
     y += h.total;

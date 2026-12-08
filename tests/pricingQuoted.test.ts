@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/modules/invoices/invoices.repository.js', () => ({
   findCurrentQuotes: vi.fn(),
+  findQuotesByIds: vi.fn(),
   findWaitWindows: vi.fn(),
   findAfterHoursService: vi.fn(),
   findActiveCardFor: vi.fn(),
@@ -131,6 +132,7 @@ const ctx = { taxPct: 13 };
 
 beforeEach(() => {
   vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map());
+  vi.mocked(repo.findQuotesByIds).mockResolvedValue(new Map());
   vi.mocked(repo.findWaitWindows).mockResolvedValue(new Map());
   vi.mocked(repo.findAfterHoursService).mockResolvedValue(null);
   vi.mocked(repo.findActiveCardFor).mockResolvedValue([]);
@@ -349,5 +351,312 @@ describe('applyQuotes — a quote that cannot be applied', () => {
       'earlier',
       'The saved quote could not be applied, so this job was priced from the rate card.',
     ]);
+  });
+});
+
+/* ------------------------------------------- PriceCtx: card-only and picked versions */
+
+/** Keys only a quoted job carries; a card-only job must have none of them. */
+const QUOTE_KEYS = [
+  'priceSource',
+  'quoteId',
+  'quoteNote',
+  'cardLevyPct',
+  'quotedLevyPct',
+  'cardGrandTotal',
+  'quotedGrandTotal',
+  'cardFreeWaitMinutes',
+  'quotedFreeWaitMinutes',
+];
+
+/** An older saved version of the same order's quote: ratePerKm 3 instead of 2.50. */
+const olderVersion = () =>
+  quote({ id: 'q0', version: 1, ratePerKm: 3 } as unknown as Partial<repo.CurrentQuoteRow>);
+
+describe('applyQuotes — cardOnly', () => {
+  it('returns the card result untouched although the job has a current quote', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map([['c1', quote()]]));
+    const card = cardJob();
+    const priced = [card];
+    const out = await applyQuotes([job()], priced, { taxPct: 13, cardOnly: new Set(['c1']) });
+    expect(out).toBe(priced);
+    expect(out[0]).toBe(card);
+    for (const k of QUOTE_KEYS) expect(Object.keys(out[0]!)).not.toContain(k);
+    // A card-only job's quotes are not even looked up.
+    expect(repo.findCurrentQuotes).not.toHaveBeenCalled();
+    expect(repo.findQuotesByIds).not.toHaveBeenCalled();
+    expect(repo.findWaitWindows).not.toHaveBeenCalled();
+  });
+
+  it('wins over a picked version for the same job', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map([['c1', quote()]]));
+    vi.mocked(repo.findQuotesByIds).mockResolvedValue(new Map([['q0', olderVersion()]]));
+    const card = cardJob();
+    const out = await applyQuotes([job()], [card], {
+      taxPct: 13,
+      cardOnly: new Set(['c1']),
+      pickedQuotes: new Map([['c1', 'q0']]),
+    });
+    expect(out[0]).toBe(card);
+    expect(repo.findQuotesByIds).not.toHaveBeenCalled();
+  });
+
+  it('only looks up quotes for the jobs that are not card-only', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(
+      new Map([
+        ['c1', quote()],
+        ['c2', quote({ id: 'q2', consignmentId: 'c2' } as unknown as Partial<repo.CurrentQuoteRow>)],
+      ]),
+    );
+    vi.mocked(repo.findWaitWindows).mockResolvedValue(new Map([['c2', windows]]));
+    const c1 = cardJob();
+    const out = await applyQuotes(
+      [job(), job({ id: 'c2', orderNo: 'APX-2' })],
+      [c1, cardJob({ consignmentId: 'c2', orderNo: 'APX-2' })],
+      { taxPct: 13, cardOnly: new Set(['c1']) },
+    );
+    expect(repo.findCurrentQuotes).toHaveBeenCalledWith(['c2']);
+    expect(repo.findWaitWindows).toHaveBeenCalledWith(['c2']);
+    expect(out[0]).toBe(c1);
+    expect(out[1]!.priceSource).toBe('QUOTE');
+    expect(out[1]!.quoteId).toBe('q2');
+  });
+
+  it('priceMany gives a card-only job exactly what priceConsignment does', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map([['c1', quote()]]));
+    const j = job();
+    const [viaMany] = await priceMany([j], { taxPct: 13, cardOnly: new Set(['c1']) });
+    const direct = await priceConsignment(j, ctx);
+    expect(viaMany).toEqual(direct);
+    for (const k of QUOTE_KEYS) expect(Object.keys(viaMany!)).not.toContain(k);
+    expect(repo.findCurrentQuotes).not.toHaveBeenCalled();
+  });
+});
+
+describe('applyQuotes — a picked quote version', () => {
+  it('prices the job from the picked version, not the current one', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map([['c1', quote()]]));
+    vi.mocked(repo.findQuotesByIds).mockResolvedValue(new Map([['q0', olderVersion()]]));
+    vi.mocked(repo.findWaitWindows).mockResolvedValue(new Map([['c1', windows]]));
+    const card = cardJob();
+    const [out] = await applyQuotes([job()], [card], {
+      taxPct: 13,
+      pickedQuotes: new Map([['c1', 'q0']]),
+    });
+    expect(repo.findQuotesByIds).toHaveBeenCalledWith(['q0']);
+    expect(out!.priceSource).toBe('QUOTE');
+    expect(out!.quoteId).toBe('q0');
+    // 80 + 30 km x 3 + 9 waiting + 2 Lift Gate = 181, tax 13% = 23.53.
+    expect(out!.grandTotal).toBe(204.53);
+    expect(out!.lines.find((l) => l.key === 'distance')).toMatchObject({ amount: 90, quotedAmount: 90, cardAmount: 60 });
+    expect(out!.ratingNotes.split('\n')[0]).toBe('Priced from quote Q-000123 v1 (by Sam Operator).');
+    expect(out!.warnings.join('\n')).not.toContain('picked');
+    // Exactly what the picked version gives when applied directly.
+    expect(out).toEqual(quotedJob(job(), card, olderVersion(), windows, null, ctx));
+  });
+
+  it('asks for each picked id once across a batch', async () => {
+    vi.mocked(repo.findQuotesByIds).mockResolvedValue(new Map([['q0', olderVersion()]]));
+    await applyQuotes(
+      [job(), job({ id: 'c2', orderNo: 'APX-2' })],
+      [cardJob(), cardJob({ consignmentId: 'c2', orderNo: 'APX-2' })],
+      { taxPct: 13, pickedQuotes: new Map([['c1', 'q0'], ['c2', 'q0']]) },
+    );
+    expect(repo.findQuotesByIds).toHaveBeenCalledTimes(1);
+    expect(repo.findQuotesByIds).toHaveBeenCalledWith(['q0']);
+  });
+
+  const FELL_BACK =
+    'The quote version picked for this job is no longer available, so its current quote Q-000123 v2 was used.';
+
+  it('falls back to the current quote, with a warning, when the pick belongs to another order', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map([['c1', quote()]]));
+    vi.mocked(repo.findQuotesByIds).mockResolvedValue(
+      new Map([['q9', quote({ id: 'q9', consignmentId: 'c9' } as unknown as Partial<repo.CurrentQuoteRow>)]]),
+    );
+    vi.mocked(repo.findWaitWindows).mockResolvedValue(new Map([['c1', windows]]));
+    const [out] = await applyQuotes([job()], [cardJob()], {
+      taxPct: 13,
+      pickedQuotes: new Map([['c1', 'q9']]),
+    });
+    expect(out!.priceSource).toBe('QUOTE');
+    expect(out!.quoteId).toBe('q1');
+    expect(out!.grandTotal).toBe(187.58);
+    expect(out!.warnings).toContain(FELL_BACK);
+  });
+
+  it('falls back to the current quote, with a warning, when the pick is gone', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map([['c1', quote()]]));
+    vi.mocked(repo.findWaitWindows).mockResolvedValue(new Map([['c1', windows]]));
+    const [out] = await applyQuotes([job()], [cardJob()], {
+      taxPct: 13,
+      pickedQuotes: new Map([['c1', 'gone']]),
+    });
+    expect(repo.findQuotesByIds).toHaveBeenCalledWith(['gone']);
+    expect(out!.quoteId).toBe('q1');
+    expect(out!.grandTotal).toBe(187.58);
+    expect(out!.warnings).toContain(FELL_BACK);
+    expect(out!.warnings.filter((w) => w === FELL_BACK)).toHaveLength(1);
+  });
+
+  it('falls back to the rate card, with a warning, when the pick is gone and there is no current quote', async () => {
+    const card = cardJob({ warnings: ['earlier'] });
+    const [out] = await applyQuotes([job()], [card], {
+      taxPct: 13,
+      pickedQuotes: new Map([['c1', 'gone']]),
+    });
+    expect(out).not.toBe(card);
+    expect(out!.priceSource).toBeUndefined();
+    expect(out!.grandTotal).toBe(174.02);
+    expect(out!.lines).toBe(card.lines);
+    expect(out!.warnings).toEqual([
+      'earlier',
+      'The quote version picked for this job is no longer available, and it has no current quote, so it was priced from the rate card.',
+    ]);
+  });
+});
+
+describe('applyQuotes — jobs with no ctx extras behave as before', () => {
+  it('empty cardOnly and pickedQuotes change nothing', async () => {
+    const priced = [cardJob(), cardJob({ consignmentId: 'c2', orderNo: 'APX-2' })];
+    const out = await applyQuotes([job(), job({ id: 'c2', orderNo: 'APX-2' })], priced, {
+      taxPct: 13,
+      cardOnly: new Set(),
+      pickedQuotes: new Map(),
+    });
+    expect(out).toBe(priced);
+    expect(repo.findQuotesByIds).not.toHaveBeenCalled();
+    expect(repo.findWaitWindows).not.toHaveBeenCalled();
+  });
+
+  it('a job in neither set is priced from its current quote, beside jobs that are', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(
+      new Map([
+        ['c1', quote()],
+        ['c2', quote({ id: 'q2', consignmentId: 'c2' } as unknown as Partial<repo.CurrentQuoteRow>)],
+        ['c3', quote({ id: 'q3', consignmentId: 'c3' } as unknown as Partial<repo.CurrentQuoteRow>)],
+      ]),
+    );
+    vi.mocked(repo.findQuotesByIds).mockResolvedValue(
+      new Map([['q3old', quote({ id: 'q3old', version: 1, consignmentId: 'c3' } as unknown as Partial<repo.CurrentQuoteRow>)]]),
+    );
+    vi.mocked(repo.findWaitWindows).mockResolvedValue(new Map([['c1', windows]]));
+    const jobs = [job(), job({ id: 'c2', orderNo: 'APX-2' }), job({ id: 'c3', orderNo: 'APX-3' }), job({ id: 'c4', orderNo: 'APX-4' })];
+    const card1 = cardJob();
+    const card2 = cardJob({ consignmentId: 'c2', orderNo: 'APX-2' });
+    const card4 = cardJob({ consignmentId: 'c4', orderNo: 'APX-4' });
+    const out = await applyQuotes(
+      jobs,
+      [card1, card2, cardJob({ consignmentId: 'c3', orderNo: 'APX-3' }), card4],
+      { taxPct: 13, cardOnly: new Set(['c2']), pickedQuotes: new Map([['c3', 'q3old']]) },
+    );
+    expect(repo.findCurrentQuotes).toHaveBeenCalledWith(['c1', 'c3', 'c4']);
+    // c1: exactly what the current quote gives with no extras at all.
+    expect(out[0]).toEqual(quotedJob(job(), card1, quote(), windows, null, ctx));
+    expect(out[0]!.warnings.join('\n')).not.toContain('picked');
+    expect(out[1]).toBe(card2);
+    expect(out[2]!.quoteId).toBe('q3old');
+    // c4: no quote, no pick — the very same object.
+    expect(out[3]).toBe(card4);
+  });
+});
+
+/* ----------------------------------------------- the After Hours row is editable */
+
+/** Weekday 00:00–23:59 and whole weekends: after hours in any business zone. */
+const afterHoursService = {
+  id: 'AH',
+  name: 'After Hour Charge',
+  defaultRate: 25,
+  weekdayFrom: '00:00',
+  weekdayTo: '23:59',
+  weekendFrom: null,
+  weekendTo: null,
+  weekendAllDay: true,
+};
+const BOOKED_LATE = new Date('2026-12-01T14:30:00Z');
+
+describe('priceConsignment — the automatic After Hour Charge', () => {
+  it('is editable on the no-card path', async () => {
+    vi.mocked(repo.findAfterHoursService).mockResolvedValue(afterHoursService as never);
+    const out = await priceConsignment(job({ pickupAfter: BOOKED_LATE }), ctx);
+    expect(out.rateCardId).toBeNull();
+    expect(out.lines.find((l) => l.key === 'service:AH')).toMatchObject({
+      kind: 'SERVICE',
+      amount: 25,
+      editable: true,
+    });
+    expect(out.lines.find((l) => l.key === 'tax')!.editable).toBe(false);
+  });
+
+  it('is editable on the no-card path when it has no standard price', async () => {
+    vi.mocked(repo.findAfterHoursService).mockResolvedValue({ ...afterHoursService, defaultRate: null } as never);
+    const out = await priceConsignment(job({ deliverBefore: BOOKED_LATE }), ctx);
+    expect(out.lines.find((l) => l.key === 'service:AH')).toMatchObject({ amount: 0, editable: true });
+    expect(out.warnings.join('\n')).toContain('has no standard price');
+  });
+
+  it('is editable on the card path, beside a ticked service, while tax is not', async () => {
+    vi.mocked(repo.findAfterHoursService).mockResolvedValue(afterHoursService as never);
+    vi.mocked(repo.findActiveCardFor).mockResolvedValue([{ id: 'rc1', name: 'Card', levyPct: 0 }] as never);
+    // The level lists the charge without its own times: the standard ones apply.
+    vi.mocked(repo.findLevelAfterHours).mockResolvedValue({
+      rate: 30,
+      weekdayFrom: null,
+      weekdayTo: null,
+      weekendFrom: null,
+      weekendTo: null,
+      weekendAllDay: false,
+    } as never);
+    vi.mocked(quoteRateCard).mockResolvedValue({
+      ok: true,
+      problem: null,
+      warnings: [],
+      card: { client: { name: 'Apple Express' } },
+      serviceLevel: { name: 'Expedite' },
+      from: null,
+      to: { zoneName: 'Z1' },
+      total: 129.95,
+      freeWaitMinutes: 50,
+      lines: [
+        { key: 'base', label: 'Base rate', detail: null, amount: 80 },
+        { key: 'service:LG', label: 'Lift Gate', detail: null, amount: 5 },
+        { key: 'service:AH', label: 'After Hour Charge', detail: null, amount: 30 },
+        { key: 'tax', label: 'Tax 13%', detail: null, amount: 14.95 },
+      ],
+    } as never);
+
+    const out = await priceConsignment(job({ pickupAfter: BOOKED_LATE }), ctx);
+
+    expect(vi.mocked(quoteRateCard).mock.calls[0]![1].additionalServiceIds).toEqual(['LG', 'AH']);
+    const by = (k: string) => out.lines.find((l) => l.key === k)!;
+    expect(by('service:AH')).toMatchObject({ kind: 'SERVICE', amount: 30, editable: true });
+    expect(by('service:LG').editable).toBe(true);
+    expect(by('tax').editable).toBe(false);
+  });
+
+  it('is editable on the quoted path, quoted or not', () => {
+    const card = cardJob({
+      lines: [
+        ...cardJob().lines.slice(0, 4),
+        { kind: 'SERVICE', key: 'service:AH', label: 'After Hour Charge', detail: null, amount: 30, sortOrder: 4, editable: true },
+        { kind: 'TAX', key: 'tax', label: 'Tax 13%', detail: null, amount: 23.92, sortOrder: 5, editable: false },
+      ],
+    });
+    const q = quote({
+      afterHoursIncluded: true,
+      services: [
+        { additionalServiceId: 'LG', name: 'Lift Gate', isAfterHours: false, price: 2 },
+        { additionalServiceId: 'AH', name: 'After Hour Charge', isAfterHours: true, price: 20 },
+      ],
+    } as unknown as Partial<repo.CurrentQuoteRow>);
+    const ah = (o: PricedJob) => o.lines.find((l) => l.key === 'service:AH')!;
+    const out = quotedJob(job({ pickupAfter: BOOKED_LATE }), card, q, windows, 'AH', ctx);
+    expect(ah(out)).toMatchObject({ amount: 20, cardAmount: 30, source: 'QUOTE', editable: true });
+    // Not quoted: After Hour is charged only if quoted, and the row may still be corrected.
+    const q2 = quote({ afterHoursIncluded: false } as unknown as Partial<repo.CurrentQuoteRow>);
+    const out2 = quotedJob(job({ pickupAfter: BOOKED_LATE }), card, q2, windows, 'AH', ctx);
+    expect(ah(out2)).toMatchObject({ amount: 0, editable: true });
+    expect(out2.grandTotal).toBe(187.58);
   });
 });

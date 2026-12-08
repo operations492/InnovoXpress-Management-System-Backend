@@ -3,13 +3,29 @@ import { z } from 'zod';
 /**
  * Money arrives as a number and is stored as Decimal(12,2). Two decimals is
  * enforced here rather than left to the database, because a rounding surprise
- * found at INSERT time is a 500 and found here is a readable 400.
+ * found at INSERT time is a 500 and found here is a readable 400. The check
+ * allows for binary float noise — 19.99 * 100 is 1998.9999999999998 — so an
+ * amount an operator can type is not refused for it.
  */
 const money = z.coerce
   .number()
   .min(-9_999_999)
   .max(9_999_999)
-  .refine((n) => Number.isFinite(n) && Math.round(n * 100) === n * 100, {
+  .refine((n) => Number.isFinite(n) && Math.abs(Math.round(n * 100) - n * 100) < 1e-6, {
+    message: 'Use at most two decimal places',
+  });
+
+/**
+ * A rate in percent (levy, tax), stored as Decimal(5,2), so the same two
+ * decimals as money, with the same allowance for float noise (8.13 * 100 is
+ * 813.0000000000001). Not coerced: a JSON body sends a number, and coercion
+ * would turn null, "" or false into a typed 0% rate rather than a 400.
+ */
+const pct = z
+  .number()
+  .min(0)
+  .max(100)
+  .refine((n) => Number.isFinite(n) && Math.abs(Math.round(n * 100) - n * 100) < 1e-6, {
     message: 'Use at most two decimal places',
   });
 
@@ -127,21 +143,30 @@ export const addLinesSchema = z.object({ consignmentIds: ids }).strict();
 /**
  * Editing one job's money.
  *
- * Only the base-side amounts can be set. Levy and tax are percentages of
- * something else and are always recomputed — letting them be typed over would
- * let an invoice disagree with its own arithmetic.
+ * The base-side amounts can be set, and so can the levy and tax PERCENTAGES —
+ * never their amounts, and never a total. Levy and tax are percentages of
+ * something else and their amounts are always computed from the rate, so the
+ * invoice still agrees with its own arithmetic. A Reprice, a quote version
+ * pick or "Use rate card price" puts the system's rates back (tax to the
+ * invoice's own).
  */
 export const editLineSchema = z
   .object({
     baseAmount: money.optional(),
     distanceAmount: money.optional(),
     waitingAmount: money.optional(),
+    /** The levy rate for this job, in percent. Its amount is still computed. */
+    levyPct: pct.optional(),
+    /** The tax rate for this job only, in percent. Its amount is still computed. */
+    taxPct: pct.optional(),
     /**
      * Corrections to individual service charges, keyed by the price line's own
      * key (`service:<id>`).
      *
-     * Only charges an operator ticked can be set this way; one the system added
-     * from the clock is refused, because editing it would let the invoice
+     * Charges an operator ticked can be set this way, and so can the After
+     * Hours charge even when the system added it from the clock — it is a rate,
+     * and the one system charge an operator is trusted to correct. Any other
+     * system-added charge is refused, because editing it would let the invoice
      * disagree with the rule that produced it. A key that is not on the line,
      * or is not editable, is a 400 rather than a silent no-op.
      */
@@ -213,6 +238,12 @@ export const linePriceSourceSchema = z
   })
   .strict();
 
+/**
+ * Which saved version of the job's quote prices this line. Admin only (see the
+ * route). `null` is the rate card alone, exactly as if the job had no quote.
+ */
+export const lineQuoteSchema = z.object({ quoteId: id.nullable() }).strict();
+
 export type PreviewInvoiceInput = z.infer<typeof previewInvoiceSchema>;
 export type InvoiceCandidatesInput = z.infer<typeof invoiceCandidatesSchema>;
 export type PriceJobsInput = z.infer<typeof priceJobsSchema>;
@@ -225,3 +256,4 @@ export type ListInvoicesQuery = z.infer<typeof listInvoicesQuerySchema>;
 export type UpdateFinanceSettingsInput = z.infer<typeof updateFinanceSettingsSchema>;
 export type SendInvoiceInput = z.infer<typeof sendInvoiceSchema>;
 export type LinePriceSourceInput = z.infer<typeof linePriceSourceSchema>;
+export type LineQuoteInput = z.infer<typeof lineQuoteSchema>;

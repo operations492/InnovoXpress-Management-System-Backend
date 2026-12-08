@@ -1428,7 +1428,7 @@ model InvoiceLine {
   /// exact. Columns and FK live in prisma/sql/quotes.sql.
   priceSource           String   @default("CARD")
   quoteId               String?
-  quote                 Quote?   @relation(fields: [quoteId], references: [id], onDelete: SetNull)
+  quote                 Quote?   @relation("InvoiceLineQuote", fields: [quoteId], references: [id], onDelete: SetNull)
   quoteNote             String?
   cardLevyPct           Decimal? @db.Decimal(5, 2)
   quotedLevyPct         Decimal? @db.Decimal(5, 2)
@@ -1437,6 +1437,19 @@ model InvoiceLine {
   cardFreeWaitMinutes   Int?
   quotedFreeWaitMinutes Int?
 
+  /// An admin's choice of what prices this line, kept so Reprice and the PDF
+  /// keep using it. pickedQuoteId is the quote version chosen; null means the
+  /// job's current version. cardOnly ignores quotes altogether and prices from
+  /// the rate card exactly as if the job had none. Columns and FK live in
+  /// prisma/sql/invoiceLineChoices.sql.
+  pickedQuoteId String?
+  pickedQuote   Quote?  @relation("InvoiceLinePickedQuote", fields: [pickedQuoteId], references: [id], onDelete: SetNull)
+  cardOnly      Boolean @default(false)
+
+  /// Tax % typed for this line; null means the invoice's taxPct. A rate, never
+  /// an amount — taxAmount stays computed. Reprice puts it back to null.
+  taxPct Decimal? @db.Decimal(5, 2)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1444,6 +1457,7 @@ model InvoiceLine {
 
   @@index([invoiceId])
   @@index([quoteId])
+  @@index([pickedQuoteId])
   @@map("invoice_lines")
 }
 
@@ -1638,7 +1652,9 @@ model Quote {
   createdAt             DateTime      @default(now())
   services              QuoteService[]
   changes               QuoteChange[]
-  invoiceLines          InvoiceLine[]
+  invoiceLines          InvoiceLine[] @relation("InvoiceLineQuote")
+  /// Invoice lines an admin pinned to this version (InvoiceLine.pickedQuoteId).
+  pickedByInvoiceLines  InvoiceLine[] @relation("InvoiceLinePickedQuote")
 
   @@unique([ref, version])
   @@index([consignmentId, createdAt])

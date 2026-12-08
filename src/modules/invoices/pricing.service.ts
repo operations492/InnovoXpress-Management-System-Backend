@@ -71,6 +71,22 @@ export interface PricedJob {
   quotedFreeWaitMinutes?: number | null;
 }
 
+/**
+ * What a batch is priced under. Both sets are keyed by consignment id and are
+ * an admin's choices stored on the invoice line:
+ *
+ * - `cardOnly` — quotes ignored: the job is priced exactly as if it had none.
+ * - `pickedQuotes` — the saved quote VERSION (a quote id) that prices the job
+ *   instead of its current one.
+ *
+ * A job in neither is priced as it always was: from its current quote, if any.
+ */
+export interface PriceCtx {
+  taxPct: number;
+  cardOnly?: ReadonlySet<string>;
+  pickedQuotes?: ReadonlyMap<string, string>;
+}
+
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /**
@@ -90,11 +106,12 @@ function kindOf(key: string): PriceLineKind {
 }
 
 /**
- * Only the carriage is editable.
+ * Only the carriage is editable (service rows are decided per row, below).
  *
  * Levy and tax are percentages of the rows above them. If a person could type
  * over them the invoice would stop agreeing with its own arithmetic, and the
- * printed "Levy 27.5%" would be a label rather than a fact.
+ * printed "Levy 27.5%" would be a label rather than a fact. Their RATES may be
+ * changed on a line (a levy % and a tax %); the amounts always follow from them.
  */
 const EDITABLE: PriceLineKind[] = ['BASE', 'DISTANCE', 'WAITING', 'MANUAL'];
 
@@ -395,6 +412,9 @@ export async function priceConsignment(
       if (!extras.includes(afterHours.id)) extras.push(afterHours.id);
     }
   }
+  // Its row's key, on both paths below: the one service row a person may
+  // correct even when the system, not the operator, put it there.
+  const afterHoursKey = afterHours ? `service:${afterHours.id}` : null;
 
   /* --- no rate card: priced by hand ------------------------------------- */
   /*
@@ -410,8 +430,8 @@ export async function priceConsignment(
    *
    * After hours, when the booked times fall in the standard after-hours range,
    * is added automatically at the After Hour Charge's standard price ($0 with
-   * a warning when it has none). It is a system charge, so like every
-   * system-added line it is not editable.
+   * a warning when it has none). The clock decides THAT it is charged; what it
+   * costs may still be corrected, so it is editable like a ticked service.
    */
   if (!card) {
     const enterByHand = 'no rate card, enter by hand';
@@ -444,7 +464,6 @@ export async function priceConsignment(
 
     // The automatic After Hour Charge, unless the operator already ticked it
     // (then it is their line, at the price above, and must not appear twice).
-    const afterHoursKey = afterHours ? `service:${afterHours.id}` : null;
     const afterHoursStd = afterHours?.defaultRate ?? null;
     if (afterHours && afterHoursApplies && !lines.some((l) => l.key === afterHoursKey)) {
       lines.push({
@@ -457,7 +476,7 @@ export async function priceConsignment(
             : 'booked outside business hours, standard price, no rate card',
         amount: afterHoursStd == null ? 0 : round2(Number(afterHoursStd)),
         sortOrder: 10 + job.services.length,
-        editable: false,
+        editable: true,
       });
       if (afterHoursStd == null) {
         warnings.push(
@@ -553,9 +572,10 @@ export async function priceConsignment(
    * Which service lines a person may correct.
    *
    * A charge an operator ticked is a judgement they made, so they may change
-   * what it costs. A charge the system added from the clock is not — editing
-   * it would let the invoice disagree with the rule that produced it. The
-   * ticked ids are the whole distinction; nothing else has to be looked up.
+   * what it costs. So is the After Hour Charge, even when the system added it
+   * from the clock: the clock decides THAT it applies, not what this customer
+   * pays for it. The ticked ids and that one key are the whole distinction;
+   * nothing else has to be looked up. (Levy and tax amounts are never typed.)
    */
   const ticked = new Set(job.services.map((s) => `service:${s.additionalServiceId}`));
 
@@ -574,7 +594,8 @@ export async function priceConsignment(
       detail: l.detail,
       amount: l.amount,
       sortOrder: i,
-      editable: kind === 'SERVICE' ? ticked.has(l.key) : EDITABLE.includes(kind),
+      editable:
+        kind === 'SERVICE' ? ticked.has(l.key) || l.key === afterHoursKey : EDITABLE.includes(kind),
     };
   });
 
@@ -645,7 +666,7 @@ const PRICE_CONCURRENCY = 4;
  */
 export async function priceMany(
   jobs: repo.InvoiceableRow[],
-  ctx: { taxPct: number },
+  ctx: PriceCtx,
 ): Promise<PricedJob[]> {
   const out: PricedJob[] = new Array<PricedJob>(jobs.length);
   let next = 0;
@@ -668,40 +689,80 @@ export async function priceMany(
 /* ------------------------------------------------------- saved quotes */
 
 /**
- * Re-price, from its saved quote, every job that has a current one.
+ * Re-price, from its saved quote, every job that has one to use: the version
+ * an admin picked for it (`ctx.pickedQuotes`), else its current one.
  *
- * A job with no current quote gets back the very object `priceConsignment`
- * returned — no new keys — so a customer who never asked for a quote is billed
- * exactly as before. A quote that cannot be applied (it throws) falls back to
- * the rate card with a warning, rather than failing the batch.
+ * A job with no quote to use — none saved, or marked `ctx.cardOnly` — gets back
+ * the very object `priceConsignment` returned, no new keys, so it is billed
+ * exactly as a customer who never asked for a quote. A card-only job's quotes
+ * are not even looked up. A picked version that is gone, or belongs to another
+ * order, falls back to the current quote with a warning. A quote that cannot be
+ * applied (it throws) falls back to the rate card with a warning, rather than
+ * failing the batch.
  *
  * Exported for tests.
  */
 export async function applyQuotes(
   jobs: repo.InvoiceableRow[],
   priced: PricedJob[],
-  ctx: { taxPct: number },
+  ctx: PriceCtx,
 ): Promise<PricedJob[]> {
   if (jobs.length === 0) return priced;
-  const quotes = await repo.findCurrentQuotes(jobs.map((j) => j.id));
-  if (quotes.size === 0) return priced;
-  const ids = jobs.filter((j) => quotes.has(j.id)).map((j) => j.id);
+  const quotable = jobs.filter((j) => !ctx.cardOnly?.has(j.id)).map((j) => j.id);
+  if (quotable.length === 0) return priced;
+  const pickIds = [
+    ...new Set(quotable.map((id) => ctx.pickedQuotes?.get(id)).filter((q): q is string => q != null)),
+  ];
+  const [current, picked] = await Promise.all([
+    repo.findCurrentQuotes(quotable),
+    pickIds.length > 0
+      ? repo.findQuotesByIds(pickIds)
+      : Promise.resolve(new Map<string, repo.CurrentQuoteRow>()),
+  ]);
+
+  // Which quote each job is priced from, and why not the one picked for it.
+  const quotes = new Map<string, repo.CurrentQuoteRow>();
+  const pickWarnings = new Map<string, string>();
+  for (const id of quotable) {
+    const pickId = ctx.pickedQuotes?.get(id);
+    const pq = pickId ? picked.get(pickId) : undefined;
+    if (pq && pq.consignmentId === id) {
+      quotes.set(id, pq);
+      continue;
+    }
+    const cur = current.get(id);
+    if (cur) quotes.set(id, cur);
+    if (pickId) {
+      pickWarnings.set(
+        id,
+        cur
+          ? `The quote version picked for this job is no longer available, so its current quote ${cur.ref} v${cur.version} was used.`
+          : 'The quote version picked for this job is no longer available, and it has no current quote, so it was priced from the rate card.',
+      );
+    }
+  }
+  if (quotes.size === 0 && pickWarnings.size === 0) return priced;
+
+  const ids = [...quotes.keys()];
   const [windows, ah] = await Promise.all([repo.findWaitWindows(ids), repo.findAfterHoursService()]);
   return priced.map((p, i) => {
     const job = jobs[i]!;
     const q = quotes.get(job.id);
-    if (!q) return p; // same object: parity
+    const pickWarning = pickWarnings.get(job.id);
+    const warn = (out: PricedJob): PricedJob =>
+      pickWarning ? { ...out, warnings: [...out.warnings, pickWarning] } : out;
+    if (!q) return warn(p); // same object, unless a pick fell through: parity
     try {
-      return quotedJob(job, p, q, windows.get(job.id), ah?.id ?? null, ctx);
+      return warn(quotedJob(job, p, q, windows.get(job.id), ah?.id ?? null, ctx));
     } catch (err) {
       console.error('[pricing] quote not applied', job.orderNo, err);
-      return {
+      return warn({
         ...p,
         warnings: [
           ...p.warnings,
           'The saved quote could not be applied, so this job was priced from the rate card.',
         ],
-      };
+      });
     }
   });
 }

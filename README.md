@@ -853,6 +853,8 @@ quoted job from it; and Finance → Quotes.
 | GET | `/quote-reports/vs-invoice` | operator+ | `?from&to&clientId` | what each quoted job was quoted against what its invoice line charged |
 | POST | `/invoices/:id/lines/:lineId/price-source` | **admin** | `{ key: 'base'\|'distance'\|'waiting'\|'service:<id>'\|'levy', source: 'CARD'\|'QUOTE' }` | charge one row of a quoted job from the card or the quote |
 | GET | `/invoices/:id/lines/:lineId/price-log` | operator+ | | the job's price history |
+| POST | `/invoices/:id/lines/:lineId/quote` | **admin** | `{ quoteId: string \| null }` | which saved version of the job's quote prices this line; `null` = rate card only. Returns the invoice detail |
+| POST | `/invoices/:id/use-card-price` | **admin** | (none) | reprices every job on the invoice from the rate card only; `{ invoice, priced, skipped: [{ lineId, orderNo, reason }] }` |
 
 **Card match** (`quotes.calculate.ts`). The customer's rate card in force on the business day of
 `deliverBefore` (else today) → the zone of the drop postcode (`resolveZoneLoose`) → the active route
@@ -905,11 +907,29 @@ keeps both sides (`cardAmount` / `quotedAmount` and their working) and which one
   follow the waiting row's side. 409 when the job is not priced from a quote or the chosen side has no
   amount. Reprice keeps the admin's switches (any that no longer apply are logged) and still discards
   hand edits. Writes are optimistic on the line's `updatedAt`: a line changed since it was read is a 409.
+- **Line choices** (`prisma/sql/invoiceLineChoices.sql`, apply after `quotes.sql`) add three additive
+  columns to `invoice_lines`: `pickedQuoteId` (FK → `quotes`, `ON DELETE SET NULL`; null = the current
+  version), `cardOnly` (boolean, default false) and `taxPct` (`numeric(5,2)`, 0–100; null = the
+  invoice's rate). Line DTOs carry `pickedQuoteId`, `cardOnly` and the **effective** `taxPct`.
+  - **Quote version picker — admin.** `POST /invoices/:id/lines/:lineId/quote` `{ quoteId }` prices the
+    line from that saved version of the job's quote; `null` sets `cardOnly` and prices it exactly as
+    if it had no quote. Stored on the line, so Reprice, totals and the PDF keep using it. A picked
+    quote that is gone or belongs to another order falls back to the current one, with a warning.
+  - **"Use rate card price" — admin, whole invoice.** `POST /invoices/:id/use-card-price` reprices
+    every job from the rate card only and sets `cardOnly` on each line it priced. A job the card
+    cannot price is skipped, left unchanged and listed in `skipped` with its reason.
+  - **Editable rates — operator+, through the existing line edit (`PATCH`).** The edit now also takes
+    `levyPct` and `taxPct` (0–100, at most 2 decimals) and the After Hour Charge row — including the
+    one the system adds automatically (it is now `editable`; older stored lines report it editable
+    too). **Only rates are typed, never a total**: levy, tax, sub total and grand total amounts stay
+    computed. Like any hand edit these mark the line edited, and a Reprice, a version pick or "Use
+    rate card price" puts the system rates back (the tax % back to the invoice's).
 - **"N price changes"** (`priceChangeCount` on the list, a quote banner on the detail) counts quoted
   rows charged from the quote that carry a change reason; hand-edited rows (`source` null) are not
   counted.
 - **The customer PDF and email show the charged prices only** — the card side and the reasons stay
-  internal.
+  internal. Each job's breakdown prints its own tax %; the totals block prints a % beside Tax only
+  when every job was taxed at one rate, else just "Tax".
 
 **The price log** (`price_log`) records every quote save (`QUOTE_SAVED`), every changed value
 (`VALUE_CHANGED`) and every invoice-line switch (`LINE_SOURCE_SWITCHED`) with actor, values and
@@ -1065,8 +1085,9 @@ network call, and a pre-flight read rejects a wrong status before the upload sta
   more. Who is charged:
   - **Client with a rate card:** only if the job's service level has **added** the After Hour Charge —
     then at that level's times (or the standard times) and that level's price. Not added → not charged.
-  - **Client with no rate card:** standard times; when inside, an automatic, non-editable After Hour
-    Charge line at the standard price. Approval then checks the job's **base** is still $0, not its total.
+  - **Client with no rate card:** standard times; when inside, an automatic After Hour Charge line at
+    the standard price (its rate can be edited on the invoice line, §4.16 "Line choices"). Approval
+    then checks the job's **base** is still $0, not its total.
   The charge is added **once** if the requested `pickupAfter` **or** `deliverBefore` falls after hours.
 - **Waiting is pickup + delivery combined**, with the rate's free minutes taken off once per job:
   60 + 40 = 100 min, 50 free → 50 charged. A stop's wait runs from the newest "arrived" event to that
@@ -1111,6 +1132,10 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
   gained `priceSource`, `quoteId`, `quoteNote` and each side's levy, grand total and free waiting
   minutes; `invoice_price_lines` gained `cardAmount`, `quotedAmount`, `source`, `reason`, `reasonBy`
   and each side's detail. All are null (or `CARD`) on a job that was never quoted.
+- **Line choices** (`invoiceLineChoices.sql`, after `quotes.sql`) add `invoice_lines.pickedQuoteId`,
+  `cardOnly` and `taxPct`, which pricing reads too — apply it before deploying the backend that
+  selects them. The admin quote-version picker, the invoice-wide "Use rate card price" and the
+  editable levy % / tax % / After Hour rates are in §4.16.
 
 ### Time zone — one variable, read everywhere
 
@@ -1181,7 +1206,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
 | `test` / `test:watch` | Vitest, serial (`fileParallelism: false`), 30 s timeouts |
@@ -1244,6 +1269,8 @@ prisma/
                             times dropped
   sql/quotes.sql            quotes, quote_services, quote_changes, the append-only price_log trigger,
                             invoice-line price-source columns, RLS lockdown
+  sql/invoiceLineChoices.sql  invoice_lines.pickedQuoteId (FK → quotes, SET NULL), cardOnly, taxPct
+                            (0–100 CHECK); additive, after quotes.sql
   sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
                             (`npm run db:removeWalkIn`), after the code that stops using it is deployed
   applyConstraints.ts       applies the SQL files in order; opt-in files need their flag

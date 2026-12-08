@@ -114,6 +114,25 @@ export const setPriceSource = asyncHandler(async (req, res) => {
     );
 });
 
+/** Price the line from one saved quote version, or the rate card alone (admin). */
+export const setLineQuote = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(
+      await service.setLineQuote(
+        req.params.id as string,
+        req.params.lineId as string,
+        req.body,
+        actorWithEmail(req),
+      ),
+    );
+});
+
+/** Reprice every job from the rate card alone; reports what it skipped (admin). */
+export const useCardPrices = asyncHandler(async (req, res) => {
+  res.status(200).json(await service.useCardPrices(req.params.id as string, actorWithEmail(req)));
+});
+
 /** The job's price history: quotes saved for it and every switch. */
 export const linePriceLog = asyncHandler(async (req, res) => {
   res

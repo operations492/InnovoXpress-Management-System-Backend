@@ -490,7 +490,8 @@ describe('priceQuotedJob', () => {
       quotedAmount: 45,
       cardAmount: 0,
       sortOrder: 10,
-      editable: false,
+      // After Hours is editable like any service row; only levy and tax are not.
+      editable: true,
       detail: 'quoted price',
       source: 'QUOTE',
     });
@@ -528,7 +529,7 @@ describe('priceQuotedJob', () => {
       quotedDetail: 'not in quote',
       cardDetail: 'after hours',
       sortOrder: 12,
-      editable: false,
+      editable: true,
       source: 'QUOTE',
       reason: 'After Hour Charge: Booked in hours',
       reasonBy: 'Ops One',

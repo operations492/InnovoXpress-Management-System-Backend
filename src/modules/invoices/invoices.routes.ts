@@ -9,6 +9,7 @@ import {
   invoiceIdParamSchema,
   invoiceLineParamSchema,
   linePriceSourceSchema,
+  lineQuoteSchema,
   listInvoicesQuerySchema,
   previewInvoiceSchema,
   invoiceCandidatesSchema,
@@ -157,11 +158,33 @@ router.post(
   validate(linePriceSourceSchema),
   controller.setPriceSource,
 );
+// Which saved version of the job's quote prices the line, or null for the
+// rate card alone. Admin only, for the same reason as price-source.
+router.post(
+  '/:id/lines/:lineId/quote',
+  requireMinRole('admin'),
+  validate(invoiceLineParamSchema, 'params'),
+  validate(lineQuoteSchema),
+  controller.setLineQuote,
+);
 router.get(
   '/:id/lines/:lineId/price-log',
   requireMinRole('operator'),
   validate(invoiceLineParamSchema, 'params'),
   controller.linePriceLog,
+);
+
+/*
+ * Reprice every job on the invoice from the rate card alone, as if none had a
+ * quote. Admin only, like the per-line choices above. A job the card cannot
+ * price is skipped, left as it was, and reported. No `/:id/:x` route exists,
+ * so nothing above can swallow this path.
+ */
+router.post(
+  '/:id/use-card-price',
+  requireMinRole('admin'),
+  validate(invoiceIdParamSchema, 'params'),
+  controller.useCardPrices,
 );
 
 export default router;

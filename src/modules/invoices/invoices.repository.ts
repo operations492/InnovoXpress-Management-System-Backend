@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { Prisma, type InvoiceStatus } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
 
 /* ------------------------------------------------------------- settings */
@@ -115,6 +115,13 @@ const lineSelect = {
   quotedGrandTotal: true,
   cardFreeWaitMinutes: true,
   quotedFreeWaitMinutes: true,
+  // The admin's choices, kept so Reprice, totals and the PDF honour them:
+  // which saved version prices the job (null = the current one), whether
+  // quotes are ignored for it (rate card only), and a tax % typed for this
+  // line (null = the invoice's).
+  pickedQuoteId: true,
+  cardOnly: true,
+  taxPct: true,
   quote: {
     select: {
       id: true,
@@ -201,6 +208,16 @@ export function listInvoices(where: Prisma.InvoiceWhereInput): Promise<InvoiceLi
 
 export function findInvoiceById(id: string): Promise<InvoiceDetailRow | null> {
   return prisma.invoice.findUnique({ where: { id }, select: invoiceDetailSelect });
+}
+
+/**
+ * Just the status and number, for a long run that must re-check, between
+ * writes, that the invoice has not been approved (or deleted) meanwhile.
+ */
+export function findInvoiceStatus(
+  id: string,
+): Promise<{ status: InvoiceStatus | string; number: string } | null> {
+  return prisma.invoice.findUnique({ where: { id }, select: { status: true, number: true } });
 }
 
 export function createInvoice(data: Prisma.InvoiceUncheckedCreateInput) {
@@ -701,6 +718,32 @@ export async function findCurrentQuotes(consignmentIds: string[]): Promise<Map<s
   });
   for (const r of rows) if (r.consignmentId) out.set(r.consignmentId, r);
   return out;
+}
+
+/**
+ * Particular saved versions, current or not, keyed by QUOTE id: the ones an
+ * admin picked to price their jobs. The caller checks each still belongs to
+ * the job it was picked for.
+ */
+export async function findQuotesByIds(ids: string[]): Promise<Map<string, CurrentQuoteRow>> {
+  const out = new Map<string, CurrentQuoteRow>();
+  if (ids.length === 0) return out;
+  const rows = await prisma.quote.findMany({
+    where: { id: { in: ids } },
+    select: currentQuoteSelect,
+  });
+  for (const r of rows) out.set(r.id, r);
+  return out;
+}
+
+/** One quote, enough to check a version picked for a line is that job's. */
+export function findQuoteForPick(
+  id: string,
+): Promise<{ id: string; ref: string; version: number; consignmentId: string | null } | null> {
+  return prisma.quote.findUnique({
+    where: { id },
+    select: { id: true, ref: true, version: true, consignmentId: true },
+  });
 }
 
 /** The ref and version of one quote, for the log of a job repriced onto it. */

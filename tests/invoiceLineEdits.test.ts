@@ -11,6 +11,8 @@ vi.mock('../src/modules/invoices/invoices.repository.js', () => ({
   refreshTotals: vi.fn(),
   findWaitWindows: vi.fn(),
   findUserName: vi.fn(),
+  // The After Hour Charge's row may be re-priced by hand; the service looks it up.
+  findAfterHoursService: vi.fn(),
 }));
 vi.mock('../src/modules/invoices/pricing.service.js', () => ({
   priceMany: vi.fn(),
@@ -108,6 +110,8 @@ beforeEach(() => {
   vi.mocked(repo.refreshTotals).mockResolvedValue({ id: 'inv1' });
   vi.mocked(repo.findWaitWindows).mockResolvedValue(new Map());
   vi.mocked(repo.findUserName).mockResolvedValue('Ada Admin' as never);
+  // No After Hour Charge service: every row keeps its stored editable flag.
+  vi.mocked(repo.findAfterHoursService).mockResolvedValue(null as never);
 });
 
 afterEach(() => {

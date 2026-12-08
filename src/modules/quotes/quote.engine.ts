@@ -452,6 +452,8 @@ export function priceQuotedJob(i: QuotedJobInput): QuotedJobResult {
   });
 
   // After Hour: charged iff the quote included it — regardless of what the order ticked.
+  // Editable like any service row: whether it applies is the quote's call, but
+  // its price may still be corrected on the invoice. (Levy and tax never are.)
   if (ahId !== null) {
     const key = `service:${ahId}`;
     const sortOrder = 10 + i.ticked.length;
@@ -464,7 +466,7 @@ export function priceQuotedJob(i: QuotedJobInput): QuotedJobResult {
             kind: 'SERVICE',
             label: quotedAh.name,
             sortOrder,
-            editable: false,
+            editable: true,
             quotedAmount: round2(quotedAh.price),
             cardAmount: cardLine(key),
             quotedDetail: 'quoted price',
@@ -480,7 +482,7 @@ export function priceQuotedJob(i: QuotedJobInput): QuotedJobResult {
             kind: 'SERVICE',
             label: cardAh.label,
             sortOrder,
-            editable: false,
+            editable: true,
             quotedAmount: 0,
             cardAmount: cardAh.amount,
             quotedDetail: 'not in quote',
