@@ -220,6 +220,18 @@ export async function getProofs(consignmentId: string) {
         url: await storage.signedUrl(p.signaturePath),
       },
       replacedAt: p.replacedAt,
+      // Where the driver was, snapshotted from driver_positions at capture.
+      // fixAt is the device's fix time, not the capture time, so a stale
+      // position can be told apart from a fresh one. Null when no fix existed.
+      gps:
+        p.podLat != null && p.podLng != null
+          ? {
+              lat: p.podLat,
+              lng: p.podLng,
+              accuracyM: p.podAccuracyM,
+              fixAt: p.podFixAt?.toISOString() ?? null,
+            }
+          : null,
       expiresInSeconds: env.POD_SIGNED_URL_TTL,
     })),
   );

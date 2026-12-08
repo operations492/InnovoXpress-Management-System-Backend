@@ -171,6 +171,7 @@ const lineSelect = {
       receiverCity: true,
       receiverProvince: true,
       receiverPostcode: true,
+      serviceLevel: { select: { id: true, name: true } },
       items: { select: { qty: true, description: true, weightLb: true } },
     },
   },

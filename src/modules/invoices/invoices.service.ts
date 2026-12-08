@@ -188,6 +188,8 @@ function toLineDto(
         province: c.receiverProvince,
         postcode: c.receiverPostcode,
       },
+      // Null when the order has none; also tolerates mocked rows that omit it.
+      serviceLevel: c.serviceLevel ? { id: c.serviceLevel.id, name: c.serviceLevel.name } : null,
       qty: c.items.reduce((s, i) => s + i.qty, 0),
       weightLb: round2(c.items.reduce((s, i) => s + Number(i.weightLb ?? 0), 0)),
       items: c.items.map((i) => ({

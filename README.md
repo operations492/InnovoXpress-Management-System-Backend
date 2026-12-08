@@ -407,8 +407,9 @@ Rules, in the order they are checked:
 **Read DTO** per leg:
 
 ```json
-{ "leg": "PICKUP", "capturedAt": "…", "signedByName": "…" | null,
+{ "leg": "PICKUP", "capturedAt": "…", "signedByName": "…" | null, "itemCount": 3 | null,
   "capturedByDriver": { "id", "name" } | null,
+  "gps": { "lat", "lng", "accuracyM": 12 | null, "fixAt": "…" | null } | null,  // pod* columns; fixAt = device fix time, not capture
   "photo":     { "mime", "bytes", "url" },      // url is a signed link
   "signature": { "mime", "bytes", "url" },
   "replacedAt": null, "expiresInSeconds": 300 }  // POD_SIGNED_URL_TTL
@@ -1094,6 +1095,7 @@ network call, and a pre-flight read rejects a wrong status before the upload sta
   stop's proof (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf`. `invoice_lines.waitMinutes` is
   the combined figure and `invoice_lines.freeWaitMinutes` the allowance used; lines and priced jobs carry
   `waitMinutes`, `pickupWaitMinutes`, `deliveryWaitMinutes`, `freeWaitMinutes` and `chargedWaitMinutes`.
+  An invoice line's `consignment` also carries `serviceLevel: { id, name } | null` (the jobs table's Level column).
   There is no wait basis any more: `consignments.waitBasis` and `PUT /api/invoices/jobs/:id/wait-basis`
   were removed.
 
