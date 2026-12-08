@@ -1,6 +1,47 @@
-import { billableDistanceM } from '../routing/routing.google.js';
-import { plottable } from '../../utils/geo.js';
+import { billableDistanceM, RoutingUnavailableError } from '../routing/routing.google.js';
+import { plottable, type LatLng } from '../../utils/geo.js';
 import * as repo from './consignments.repository.js';
+
+export interface DistancePreview {
+  distanceKm: number | null;
+  distanceM: number | null;
+  /** False only when the engine could not be asked; true when it answered, even with "no route". */
+  available: boolean;
+  message: string | null;
+}
+
+/**
+ * The billable distance between two pins, for the order form to show before
+ * anything is saved. Stores nothing.
+ *
+ * It asks the same `billableDistanceM` that `refreshBillableDistance` does,
+ * with the same pins, so both land on the same cache key: previewing an order
+ * and then saving it costs one Google call, not two.
+ *
+ * An engine that is down, keyless or over its daily budget is not an error
+ * here — the order can still be saved, and its distance is measured then.
+ * Anything else is a real fault and is left to the error handler.
+ */
+export async function previewBillableDistance(from: LatLng, to: LatLng): Promise<DistancePreview> {
+  let m: number | null;
+  try {
+    m = await billableDistanceM(from, to);
+  } catch (err) {
+    if (err instanceof RoutingUnavailableError) {
+      return {
+        distanceKm: null,
+        distanceM: null,
+        available: false,
+        message: 'Distance is unavailable right now — it will be measured when the order is saved.',
+      };
+    }
+    throw err;
+  }
+  if (m === null) {
+    return { distanceKm: null, distanceM: null, available: true, message: 'No driving route between these two pins.' };
+  }
+  return { distanceKm: Math.round(m / 10) / 100, distanceM: Math.round(m), available: true, message: null };
+}
 
 /**
  * Work out and store an order's billable road distance (pickup pin -> delivery

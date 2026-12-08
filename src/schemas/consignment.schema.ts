@@ -203,3 +203,21 @@ export type ChangeStatusInput = z.infer<typeof changeStatusSchema>;
 export type CreateConsignmentInput = z.infer<typeof createConsignmentSchema>;
 export type UpdateConsignmentInput = z.infer<typeof updateConsignmentSchema>;
 export type ItemInput = z.infer<typeof itemSchema>;
+
+/**
+ * Two pins for the order form's billable-distance preview. The same ranges as
+ * an address's coordinates, but required and NOT coerced: a coerced null or ''
+ * would become 0 and spend a paid lookup on (0, 0). The form only asks once
+ * both ends are pinned, so anything else is refused.
+ */
+const pin = z
+  .object({
+    lat: z.number().finite().min(-90).max(90),
+    lng: z.number().finite().min(-180).max(180),
+  })
+  .strict()
+  .refine((p) => p.lat !== 0 || p.lng !== 0, { message: 'Pin is not set' });
+
+export const distancePreviewSchema = z.object({ from: pin, to: pin }).strict();
+
+export type DistancePreviewInput = z.infer<typeof distancePreviewSchema>;

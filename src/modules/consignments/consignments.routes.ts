@@ -9,6 +9,7 @@ import {
   changeStatusSchema,
   consignmentIdParamSchema,
   createConsignmentSchema,
+  distancePreviewSchema,
   updateConsignmentSchema,
 } from '../../schemas/consignment.schema.js';
 import podRoutes from '../pod/pod.routes.js';
@@ -44,6 +45,18 @@ router.use(authenticate);
 // Driver assignment (Feature 2), proof of delivery (Feature 3) and manual status
 // progression (Feature 4) mount here later.
 router.post('/', requireMinRole('operator'), validate(createConsignmentSchema), controller.create);
+
+/*
+ * The billable distance between two pins, shown read-only on the order form
+ * once both ends are pinned. Writes nothing. Before any `/:id` route, so
+ * "distance" is never read as an order id.
+ */
+router.post(
+  '/distance',
+  requireMinRole('operator'),
+  validate(distancePreviewSchema),
+  controller.previewDistance,
+);
 
 /*
  * What this customer can be charged on top of the freight, for the order

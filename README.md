@@ -248,6 +248,7 @@ gets 403 on every request because it has no profile.
 | Method | Path | Who | Purpose |
 |---|---|---|---|
 | POST | `/` | operator+ | create |
+| POST | `/distance` | operator+ | billable-distance preview for two pins (below) |
 | GET | `/` | operator+ | paginated list of slim rows |
 | GET | `/:id` | operator, or the assigned driver | full record |
 | PUT | `/:id` | operator+ | edit while editable |
@@ -325,6 +326,7 @@ itemCount, totalQty, totalWeightLb, totalCubic
 …everything in the summary row, plus
 sender   { name, phone, email, line1, province, city, postcode, instructions, lat, lng }
 receiver { name, phone, email, line1, province, city, postcode, notes, lat, lng }
+billableDistanceKm   // billableDistanceM ÷ 1000, 2 dp; null until measured
 assignedAt, pickedUpAt, deliveredAt, updatedAt,
 items: [{ id, barcode, description, qty, weightLb, lengthIn, widthIn, heightIn, cubic }],
 totals: { itemCount, totalQty, totalWeightLb, totalCubic },
@@ -335,6 +337,13 @@ timeline: [{ id, fromStatus, toStatus, fromStatusLabel, toStatusLabel, driver { 
 `cubic` per item = `lengthIn × widthIn × heightIn ÷ 61,023.744` (cubic inches → cubic metres), four
 decimals, `null` when any dimension is missing. `weightLb` is the **whole line as typed**; totals are
 plain sums and are never multiplied by `qty`.
+
+**Distance preview** — `POST /distance` `{ from: { lat, lng }, to: { lat, lng } }` (strict, real numbers,
+never coerced; a pin at exactly 0,0 is refused) → `{ distanceKm, distanceM, available, message }`. The order
+form's read-only "Billable distance" box. It measures with the same `billableDistanceM` the order is
+measured with after saving, behind the same one-hour cache key, so previewing and then saving costs one
+Google call. **It stores nothing.** No road route → `available: true` with a message; engine down or
+over budget → `available: false`; any other error is a 500.
 
 **Update body** (`updateConsignmentSchema`) — every field optional; only sent fields change:
 

@@ -254,6 +254,8 @@ function toDetail(c: repo.FullConsignment) {
       lat: c.receiverLat,
       lng: c.receiverLng,
     },
+    // Measured once when the order is logged (or a pin moves), driving route avoiding tolls; null until then.
+    billableDistanceKm: c.billableDistanceM === null ? null : Math.round(c.billableDistanceM / 10) / 100,
     pickupAfter: c.pickupAfter,
     pickupBefore: c.pickupBefore,
     deliverAfter: c.deliverAfter,
