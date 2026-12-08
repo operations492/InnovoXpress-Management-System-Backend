@@ -74,7 +74,9 @@ export async function refreshBillableDistance(id: string): Promise<void> {
       { lat: receiverLat, lng: receiverLng },
     );
     if (m === null) return;
-    await repo.storeBillableDistance(id, { senderLat, senderLng, receiverLat, receiverLng }, Math.round(m));
+    const stored = await repo.storeBillableDistance(id, { senderLat, senderLng, receiverLat, receiverLng }, Math.round(m));
+    // The write is guarded on the pins just read, so matching no row is otherwise silent.
+    if (stored.count === 0) console.warn('[distance] not stored for', id, '- its pins no longer match the ones measured');
   } catch (err) {
     console.warn('[distance] not stored for', id, err instanceof Error ? err.message : err);
   }

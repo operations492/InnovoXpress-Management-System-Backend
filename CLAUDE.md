@@ -321,6 +321,12 @@ logged.
 - **Supabase connection**: use the **session-mode pooler** (`:5432`), never the transaction pooler
   (`:6543`) — Prisma's advisory lock breaks. Never `db.<ref>.supabase.co` (IPv6-only, hangs on Windows).
   URL-encode `@` in passwords as `%40`. `prisma.config.ts` uses `DIRECT_URL` first for CLI work.
+- **The pooler rounds floats unless told not to.** Every Supabase pooler session starts with
+  `extra_float_digits = 0`, so a `Float` column comes back at 15 significant digits. A map-dragged pin
+  has 17, and the billable-distance write is guarded on exact pin equality, so it matched nothing and
+  stored nothing, silently. `src/config/prisma.ts` sends `SET extra_float_digits = 3` in the pool's
+  `onConnect`; a startup `options` parameter does not work because the pooler drops it. Any other
+  `pg` client that compares floats it read back needs the same.
 - **RLS is enabled with no policies on every application table, deliberately.** Supabase publishes
   `public` tables through PostgREST with a public key; this locks that door. The backend connects as
   `postgres`, which bypasses RLS. The only policies are three SELECT policies on `realtime.messages`
