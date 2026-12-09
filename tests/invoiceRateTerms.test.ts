@@ -16,6 +16,7 @@ vi.mock('../src/modules/invoices/invoices.repository.js', () => ({
   findAfterHoursService: vi.fn(),
   findPriceableConsignment: vi.fn(),
   findQuoteRef: vi.fn(),
+  findQuoteForPick: vi.fn(),
   findActiveCardFor: vi.fn(),
   findGenericCard: vi.fn(),
 }));
@@ -35,6 +36,7 @@ import {
   getInvoice,
   listLineServiceOptions,
   repriceLine,
+  setLineQuote,
 } from '../src/modules/invoices/invoices.service.js';
 
 const READ_AT = new Date('2026-12-07T10:00:00.123Z');
@@ -354,6 +356,181 @@ describe('repriceLine — puts the card terms back', () => {
       freeWaitMinutes: 7,
       edited: false,
     });
+  });
+});
+
+describe('price lines added by hand survive a reprice', () => {
+  const added = [
+    row({ kind: 'MANUAL', key: 'manual:0', label: 'Pallet wrap', detail: 'added by hand', amount: 25, sortOrder: 500 }),
+    row({ kind: 'MANUAL', key: 'manual:1', label: 'Extra stop', detail: 'added by hand', amount: 12.5, sortOrder: 501 }),
+  ];
+  /** What a kept added line must still be, field for field. */
+  const keptAdded = added.map(({ id: _id, ...r }) => r);
+
+  /** The rate card's price for the job: a 10% levy on the carriage, 10% tax on the sub total. */
+  const cardPriced = (over: Record<string, unknown> = {}) => ({
+    consignmentId: 'c1',
+    orderNo: 'APX-20261201-0001',
+    ok: true,
+    problem: null,
+    rateCardId: 'rc1',
+    rateCardName: 'Apple 2026',
+    rateCardIsGeneric: false,
+    rateCardRevision: 4,
+    cardTerms: { freeKm: 4, ratePerKm: 6, freeWaitMinutes: 7, waitRatePerMinute: 10 },
+    quotedTerms: null,
+    levyPct: 10,
+    distanceKm: 12.4,
+    waitMinutes: 43,
+    freeWaitMinutes: 7,
+    baseAmount: 510.4,
+    serviceAmount: 15,
+    levyAmount: 51.04,
+    taxAmount: 57.64,
+    grandTotal: 634.08,
+    ratingNotes: '',
+    lines: [
+      { kind: 'BASE', key: 'base', label: 'Base rate', detail: null, amount: 100, sortOrder: 0, editable: true },
+      { kind: 'DISTANCE', key: 'distance', label: 'Distance', detail: '12.4 km, 4 free x 6', amount: 50.4, sortOrder: 1, editable: true },
+      { kind: 'WAITING', key: 'waiting', label: 'Waiting', detail: '43 min, 7 free x 10', amount: 360, sortOrder: 2, editable: true },
+      { kind: 'SERVICE', key: 'service:TG', label: 'Tailgate', detail: null, amount: 15, sortOrder: 3, editable: true },
+      { kind: 'LEVY', key: 'levy', label: 'Levy 10%', detail: '10% of 510.40 base price', amount: 51.04, sortOrder: 4, editable: false },
+      { kind: 'TAX', key: 'tax', label: 'Tax', detail: '10% of 576.44 sub total', amount: 57.64, sortOrder: 5, editable: false },
+    ],
+    warnings: [],
+    priceSource: 'CARD',
+    ...over,
+  });
+
+  const allRows = () => savedRows() as unknown as Array<Record<string, unknown>>;
+  const addedRows = () => allRows().filter((r) => r.kind === 'MANUAL');
+
+  beforeEach(() => {
+    vi.mocked(repo.findInvoiceById).mockResolvedValue({ ...invoice(), taxPct: 10 } as never);
+    vi.mocked(repo.findLine).mockResolvedValue(
+      cardLine({
+        edited: true,
+        levyPct: 10,
+        priceLines: [
+          // Typed over by hand: a reprice puts the card's base back.
+          row({ kind: 'BASE', key: 'base', label: 'Base rate', detail: 'edited by hand', amount: 140, sortOrder: 0 }),
+          row({ kind: 'SERVICE', key: 'service:TG', label: 'Tailgate', amount: 15, sortOrder: 3 }),
+          ...added,
+          row({ kind: 'LEVY', key: 'levy', label: 'Levy 10%', amount: 14, sortOrder: 900, editable: false }),
+          row({ kind: 'TAX', key: 'tax', label: 'Tax', amount: 21.15, sortOrder: 950, editable: false }),
+        ],
+      }) as never,
+    );
+    vi.mocked(repo.findPriceableConsignment).mockResolvedValue({ id: 'c1' } as never);
+    vi.mocked(priceMany).mockResolvedValue([cardPriced()] as never);
+  });
+
+  it('Reprice keeps both, rebuilds the priced rows, and totals them as a hand edit does', async () => {
+    await repriceLine('inv1', 'l1');
+
+    expect(addedRows()).toEqual(keptAdded);
+    // The hand-typed base is the card's again; the levy rides on the carriage only.
+    expect(byKey('base')).toMatchObject({ amount: 100, detail: null });
+    expect(byKey('levy')).toMatchObject({ amount: 51.04 });
+    // Taxed with the rest: 510.40 + (15 + 25 + 12.50) + 51.04 = 613.94; 10% = 61.39.
+    expect(byKey('tax')).toMatchObject({ amount: 61.39, detail: '10% of 613.94 sub total' });
+    expect(allRows().map((r) => r.key)).toEqual([
+      'base', 'distance', 'waiting', 'service:TG', 'levy', 'manual:0', 'manual:1', 'tax',
+    ]);
+    const repriced = savedData();
+    expect(repriced).toMatchObject({
+      baseAmount: 510.4,
+      serviceAmount: 52.5,
+      levyAmount: 51.04,
+      taxAmount: 61.39,
+      grandTotal: 675.33,
+      cardRevision: 4,
+      taxPct: null,
+      // The added lines are still hand additions, so the line stays edited.
+      edited: true,
+    });
+
+    // The same rows through a hand edit that changes nothing give the same totals.
+    const stored = allRows().map((r) => row(r));
+    vi.mocked(repo.replaceLinePrices).mockClear();
+    vi.mocked(repo.findLine).mockResolvedValue(cardLine({ levyPct: 10, priceLines: stored }) as never);
+    await editLine('inv1', 'l1', {} as never);
+    const { baseAmount, serviceAmount, levyAmount, taxAmount, grandTotal } = repriced;
+    expect(savedData()).toMatchObject({ baseAmount, serviceAmount, levyAmount, taxAmount, grandTotal });
+  });
+
+  it('a quote version picked for the job keeps them too', async () => {
+    vi.mocked(repo.findQuoteForPick).mockResolvedValue({ id: 'q2', consignmentId: 'c1', ref: 'Q-000124', version: 3 } as never);
+    vi.mocked(repo.findQuoteRef).mockResolvedValue({ id: 'q2', ref: 'Q-000124', version: 3 } as never);
+    vi.mocked(priceMany).mockResolvedValue([
+      cardPriced({
+        priceSource: 'QUOTE',
+        quoteId: 'q2',
+        levyPct: 0,
+        baseAmount: 300,
+        serviceAmount: 15,
+        levyAmount: 0,
+        taxAmount: 31.5,
+        grandTotal: 346.5,
+        lines: [
+          { kind: 'BASE', key: 'base', label: 'Base rate', detail: null, amount: 300, sortOrder: 0, editable: true, cardAmount: 100, quotedAmount: 300, source: 'QUOTE', reason: 'Two-man lift', reasonBy: 'Sam' },
+          { kind: 'SERVICE', key: 'service:TG', label: 'Tailgate', detail: null, amount: 15, sortOrder: 1, editable: true, cardAmount: 15, quotedAmount: 15, source: 'QUOTE' },
+          { kind: 'TAX', key: 'tax', label: 'Tax', detail: '10% of 315.00 sub total', amount: 31.5, sortOrder: 950, editable: false, cardAmount: 11.5, quotedAmount: 31.5, source: null },
+        ],
+      }),
+    ] as never);
+
+    await setLineQuote('inv1', 'l1', { quoteId: 'q2' } as never, { id: 'u1', email: 'ada@example.com' });
+
+    expect(addedRows()).toEqual(keptAdded);
+    expect(byKey('base')).toMatchObject({ amount: 300, source: 'QUOTE' });
+    // 300 + (15 + 25 + 12.50) = 352.50; 10% = 35.25.
+    expect(byKey('tax')).toMatchObject({ amount: 35.25, detail: '10% of 352.50 sub total' });
+    expect(savedData()).toMatchObject({
+      priceSource: 'QUOTE',
+      quote: { connect: { id: 'q2' } },
+      pickedQuote: { connect: { id: 'q2' } },
+      cardOnly: false,
+      baseAmount: 300,
+      serviceAmount: 52.5,
+      levyAmount: 0,
+      taxAmount: 35.25,
+      grandTotal: 387.75,
+      edited: true,
+    });
+    // The log rows record the line's new total, added lines included.
+    const logs = vi.mocked(repo.replaceLinePrices).mock.calls[0]![4] as Array<{ field: string; amount: number }>;
+    expect(logs.map((l) => [l.field, l.amount])).toEqual([
+      ['priceSource', 387.75],
+      ['quoteVersion', 387.75],
+    ]);
+  });
+
+  it('a Reprice with no added lines leaves the line not edited', async () => {
+    vi.mocked(repo.findLine).mockResolvedValue(
+      cardLine({
+        edited: true,
+        levyPct: 10,
+        priceLines: [
+          row({ kind: 'BASE', key: 'base', label: 'Base rate', detail: 'edited by hand', amount: 140, sortOrder: 0 }),
+          row({ kind: 'SERVICE', key: 'service:TG', label: 'Tailgate', amount: 15, sortOrder: 3 }),
+        ],
+      }) as never,
+    );
+
+    await repriceLine('inv1', 'l1');
+
+    expect(addedRows()).toEqual([]);
+    // Exactly the card's price, as before.
+    expect(savedData()).toMatchObject({ serviceAmount: 15, taxAmount: 57.64, grandTotal: 634.08, edited: false });
+  });
+
+  it('a hand edit sending an empty list of added lines still removes them', async () => {
+    await editLine('inv1', 'l1', { manualLines: [] } as never);
+
+    expect(addedRows()).toEqual([]);
+    // Base 140, levy 10% = 14; 140 + 15 + 14 = 169; tax 16.90.
+    expect(savedData()).toMatchObject({ baseAmount: 140, serviceAmount: 15, levyAmount: 14, taxAmount: 16.9, grandTotal: 185.9 });
   });
 });
 

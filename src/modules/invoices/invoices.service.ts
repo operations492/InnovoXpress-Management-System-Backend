@@ -972,6 +972,67 @@ export async function removeLine(id: string, lineId: string) {
 }
 
 /**
+ * A line's carriage and service totals from its rows: the one sum a hand edit
+ * and a reprice that keeps added lines both use. The carriage (base, distance,
+ * waiting) is what the levy rides on; services and lines added by hand are not
+ * levied.
+ */
+function carriageAndServices(rows: { kind: string; amount: number }[]) {
+  const sumOf = (...kinds: string[]) =>
+    round2(rows.filter((p) => kinds.includes(p.kind)).reduce((s, p) => s + p.amount, 0));
+  return { baseAmount: sumOf('BASE', 'DISTANCE', 'WAITING'), serviceAmount: sumOf('SERVICE', 'MANUAL') };
+}
+
+/** Tax on everything above it — carriage, services, added lines and levy — and the line's total. */
+function taxOnSubTotal(baseAmount: number, serviceAmount: number, levyAmount: number, taxPct: number) {
+  const subTotal = round2(baseAmount + serviceAmount + levyAmount);
+  const taxAmount = taxPct > 0 ? round2((subTotal * taxPct) / 100) : 0;
+  return { subTotal, taxAmount, grandTotal: round2(subTotal + taxAmount) };
+}
+
+/** The Tax row a line's own arithmetic writes, keeping the card's tax beside it. */
+function taxRowOf(taxPct: number, subTotal: number, taxAmount: number, cardAmount: number | null) {
+  return {
+    kind: 'TAX' as const,
+    key: 'tax',
+    label: 'Tax',
+    detail: `${taxPct}% of ${subTotal.toFixed(2)} sub total`,
+    amount: taxAmount,
+    sortOrder: 950,
+    editable: false,
+    cardAmount,
+    quotedAmount: null,
+    cardDetail: null,
+    quotedDetail: null,
+    source: null,
+    reason: null,
+    reasonBy: null,
+  };
+}
+
+/** The price lines an operator added to a job by hand, exactly as stored. */
+function manualRowsOf(line: { priceLines: repo.InvoiceLineRow['priceLines'] }) {
+  return line.priceLines
+    .filter((p) => p.kind === 'MANUAL')
+    .map((p) => ({
+      kind: 'MANUAL' as const,
+      key: p.key,
+      label: p.label,
+      detail: p.detail,
+      amount: Number(p.amount),
+      sortOrder: p.sortOrder,
+      editable: p.editable ?? true,
+      cardAmount: optNum(p.cardAmount),
+      quotedAmount: optNum(p.quotedAmount),
+      cardDetail: p.cardDetail ?? null,
+      quotedDetail: p.quotedDetail ?? null,
+      source: sourceOf(p.source ?? null),
+      reason: p.reason ?? null,
+      reasonBy: p.reasonBy ?? null,
+    }));
+}
+
+/**
  * Override one job's carriage amounts, its manual lines, or its levy and tax
  * RATES.
  *
@@ -1208,27 +1269,11 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       sortOrder: 500 + i,
       editable: true,
       ...noQuote,
-    })) ??
-    line.priceLines
-      .filter((p) => p.kind === 'MANUAL')
-      .map((p) => ({
-        kind: 'MANUAL' as const,
-        key: p.key,
-        label: p.label,
-        detail: p.detail,
-        amount: Number(p.amount),
-        sortOrder: p.sortOrder,
-        editable: true,
-        ...noQuote,
-      }));
+    })) ?? manualRowsOf(line);
 
   const rebuilt = [...kept, ...manual].sort((a, b) => a.sortOrder - b.sortOrder);
 
-  const sumOf = (...kinds: string[]) =>
-    round2(rebuilt.filter((p) => kinds.includes(p.kind)).reduce((s, p) => s + p.amount, 0));
-
-  const baseAmount = sumOf('BASE', 'DISTANCE', 'WAITING');
-  const serviceAmount = sumOf('SERVICE', 'MANUAL');
+  const { baseAmount, serviceAmount } = carriageAndServices(rebuilt);
 
   // The levy rides on the carriage only, exactly as the quote engine has it.
   // Its % may be typed; as with amounts, only a value that differs counts.
@@ -1266,21 +1311,10 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
 
   // The line's own tax % when one was typed, else the invoice's.
   const taxPct = input.taxPct ?? lineTaxPct(line, row.taxPct);
-  const subTotal = round2(baseAmount + serviceAmount + levyAmount);
-  const taxAmount = taxPct > 0 ? round2((subTotal * taxPct) / 100) : 0;
+  const { subTotal, taxAmount, grandTotal } = taxOnSubTotal(baseAmount, serviceAmount, levyAmount, taxPct);
   if (taxAmount !== 0) {
     const oldTax = line.priceLines.find((p) => p.kind === 'TAX');
-    rebuilt.push({
-      kind: 'TAX',
-      key: 'tax',
-      label: 'Tax',
-      detail: `${taxPct}% of ${subTotal.toFixed(2)} sub total`,
-      amount: taxAmount,
-      sortOrder: 950,
-      editable: false,
-      ...noQuote,
-      cardAmount: oldTax ? num(oldTax.cardAmount) : null,
-    });
+    rebuilt.push(taxRowOf(taxPct, subTotal, taxAmount, oldTax ? num(oldTax.cardAmount) : null));
   }
 
   const saved = await repo.replaceLinePrices(
@@ -1297,7 +1331,7 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       serviceAmount,
       levyAmount,
       taxAmount,
-      grandTotal: round2(subTotal + taxAmount),
+      grandTotal,
       edited: true,
     },
     rebuilt,
@@ -1364,6 +1398,7 @@ function lineLog(args: {
  * Throw away the hand edits on one job and ask the rate card — or its saved
  * quote — again, in the way the line is set to be priced: from the version an
  * admin picked, from the rate card only, or (neither) from the current quote.
+ * Price lines added by hand are kept as they are (see `repriceCore`).
  *
  * On a quoted job the admin's explicit card/quoted choices survive a reprice;
  * any that can no longer be applied are logged, in the same transaction. A
@@ -1496,6 +1531,29 @@ async function repriceCore(
     lost.push(...re.lost);
   }
 
+  /*
+   * Lines an operator added by hand are not the card's or the quote's to put
+   * back, so a reprice keeps them exactly as they are and takes them into the
+   * totals the way a hand edit does: not levied, taxed with the rest. Only the
+   * priced rows are rebuilt; the levy rides on the carriage, so it stands.
+   */
+  const manual = manualRowsOf(line);
+  if (manual.length > 0) {
+    const kept: PricedLine[] = [...rows.filter((r) => r.kind !== 'TAX'), ...manual].sort(
+      (a, b) => a.sortOrder - b.sortOrder,
+    );
+    const { baseAmount, serviceAmount } = carriageAndServices(kept);
+    // The line's own tax % goes in a reprice, so the invoice's applies.
+    const taxPct = Number(row.taxPct);
+    const t = taxOnSubTotal(baseAmount, serviceAmount, money.levyAmount, taxPct);
+    if (t.taxAmount !== 0) {
+      const pricedTax = rows.find((r) => r.kind === 'TAX');
+      kept.push(taxRowOf(taxPct, t.subTotal, t.taxAmount, pricedTax?.cardAmount ?? null));
+    }
+    rows = kept;
+    money = { ...money, baseAmount, serviceAmount, taxAmount: t.taxAmount, grandTotal: t.grandTotal };
+  }
+
   const moved = line.priceSource !== newSource;
   const logs: Prisma.PriceLogCreateManyInput[] = [];
   if (lost.length > 0 || moved) {
@@ -1534,7 +1592,8 @@ async function repriceCore(
           fromValue: side(line.priceSource, line.quote?.ref),
           toValue: side(newSource, newQuote?.ref),
           reason: 'Repriced',
-          amount: p.grandTotal,
+          // The line's new total: the priced one, plus any lines added by hand.
+          amount: money.grandTotal,
         }),
       );
     }
@@ -1570,7 +1629,8 @@ async function repriceCore(
       // With its warnings, as when the line was added ("the picked quote was
       // not found, so the current one priced it" must not be thrown away).
       ratingNotes: notesOf(p),
-      edited: false,
+      // Still edited while lines added by hand survive; clean only when none do.
+      edited: manual.length > 0,
       // The system's tax % again, not one typed for the line.
       taxPct: null,
       priceSource: newSource,
