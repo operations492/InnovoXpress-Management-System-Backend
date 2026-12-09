@@ -173,6 +173,14 @@ router.get(
   validate(invoiceLineParamSchema, 'params'),
   controller.linePriceLog,
 );
+// Services the operator may add to the job: price and where it came from
+// (customer card, Generic card or standard). Read-only, so operator+.
+router.get(
+  '/:id/lines/:lineId/service-options',
+  requireMinRole('operator'),
+  validate(invoiceLineParamSchema, 'params'),
+  controller.lineServiceOptions,
+);
 
 /*
  * Reprice every job on the invoice from the rate card alone, as if none had a

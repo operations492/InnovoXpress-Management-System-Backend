@@ -11,10 +11,12 @@ import type {
   ListInvoicesQuery,
   PreviewInvoiceInput,
   PriceJobsInput,
+  RateTermsInput,
   UpdateFinanceSettingsInput,
   UpdateInvoiceInput,
 } from '../../schemas/invoice.schema.js';
 import * as repo from './invoices.repository.js';
+import { servicesFor } from '../rateCards/rateCards.service.js';
 import {
   addDays,
   businessToday,
@@ -27,6 +29,7 @@ import {
 import { priceMany, waitsOf, type PricedJob, type PricedLine } from './pricing.service.js';
 import {
   reapplySources,
+  round2 as engineRound2,
   switchSource,
   type ChargedRow,
   type SwitchOptions,
@@ -35,6 +38,8 @@ import {
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const num = (d: Prisma.Decimal | number | null) => (d === null ? null : Number(d));
+/** A nullable column as a number; also null when a (mocked) row leaves the column out. */
+const optNum = (d: Prisma.Decimal | number | null | undefined) => (d == null ? null : Number(d));
 
 /** Who did it: the signed-in user, for the price log. */
 type Actor = { id: string; email: string };
@@ -156,6 +161,48 @@ function waitFields(waitMinutes: number | null, freeWaitMinutes: number | null) 
   };
 }
 
+/**
+ * One side's distance and waiting terms as stored on a line. A field is null
+ * where the side never said (a line priced before terms were kept, or a side
+ * that did not price the job).
+ */
+type RateTerms = {
+  freeKm: number | null;
+  ratePerKm: number | null;
+  freeWaitMinutes: number | null;
+  waitRatePerMinute: number | null;
+};
+
+/** A quote priced the job, or one is attached to it: the line has a quote side. */
+const isQuotedLine = (l: { priceSource: string; quoteId: string | null }) =>
+  l.priceSource === 'QUOTE' || l.quoteId != null;
+
+/**
+ * Both sides' terms for the line panel. The card side is null when none of its
+ * four is known; the quote side exists on a quoted job only. On a job that is
+ * not quoted the card's free minutes are the line's own.
+ */
+function rateTermsOf(row: repo.InvoiceLineRow): { card: RateTerms | null; quote: RateTerms | null } {
+  const quoted = isQuotedLine(row);
+  const card: RateTerms = {
+    freeKm: optNum(row.cardFreeKm),
+    ratePerKm: optNum(row.cardRatePerKm),
+    freeWaitMinutes: (quoted ? row.cardFreeWaitMinutes : row.freeWaitMinutes) ?? null,
+    waitRatePerMinute: optNum(row.cardWaitRatePerMinute),
+  };
+  return {
+    card: Object.values(card).every((v) => v === null) ? null : card,
+    quote: quoted
+      ? {
+          freeKm: optNum(row.quotedFreeKm),
+          ratePerKm: optNum(row.quotedRatePerKm),
+          freeWaitMinutes: row.quotedFreeWaitMinutes ?? null,
+          waitRatePerMinute: optNum(row.quotedWaitRatePerMinute),
+        }
+      : null,
+  };
+}
+
 function toLineDto(
   row: repo.InvoiceLineRow,
   invoiceTaxPct: Prisma.Decimal | number,
@@ -164,6 +211,8 @@ function toLineDto(
 ) {
   const c = row.consignment;
   const waits = waitsOf(w, c);
+  // Tolerates mocked rows that leave the card out.
+  const card = row.rateCard ?? null;
   return {
     id: row.id,
     consignment: {
@@ -199,6 +248,17 @@ function toLineDto(
       })),
     },
     rateCardId: row.rateCardId,
+    /** The card that priced the card side: the customer's own, or the Generic card. */
+    rateCard: card ? { id: card.id, name: card.name, isGeneric: card.isGeneric } : null,
+    /**
+     * The card's prices have changed since this line was priced from it, so a
+     * Reprice would give a different answer. False for lines priced before
+     * revisions were kept.
+     */
+    cardChanged:
+      row.rateCardId !== null && row.cardRevision != null && card !== null && card.revision !== row.cardRevision,
+    /** The free km, rate per km, free minutes and rate per minute each side priced with. */
+    rateTerms: rateTermsOf(row),
     levyPct: Number(row.levyPct),
     /** The tax % this line is charged at: typed for it, else the invoice's. */
     taxPct: lineTaxPct(row, invoiceTaxPct),
@@ -639,6 +699,11 @@ export async function previewInvoice(input: PreviewInvoiceInput) {
 function pricedJobDto(p: PricedJob, job: repo.InvoiceableRow, w?: repo.WaitWindow) {
   return {
     ...p,
+    /** The card that priced it: the customer's own or the Generic card; null when none did. */
+    rateCard:
+      p.rateCardId !== null
+        ? { id: p.rateCardId, name: p.rateCardName ?? '', isGeneric: p.rateCardIsGeneric === true }
+        : null,
     ...summaryOf(job, w),
     // Last, so the combined minutes and free minutes are the ones it was priced on.
     ...waitFields(p.waitMinutes, p.freeWaitMinutes),
@@ -759,7 +824,27 @@ function lineCreate(invoiceId: string, p: PricedJob): Prisma.InvoiceLineUnchecke
     quotedGrandTotal: p.quotedGrandTotal ?? null,
     cardFreeWaitMinutes: p.cardFreeWaitMinutes ?? null,
     quotedFreeWaitMinutes: p.quotedFreeWaitMinutes ?? null,
+    ...pricedTermsColumns(p),
     priceLines: { create: p.lines.map(priceLineCreate) },
+  };
+}
+
+/**
+ * What a priced job stores about the terms it was priced on: the revision of
+ * the card that priced it (so the line can say when that card has changed
+ * since) and each side's distance and waiting rates. Written on insert and on
+ * every reprice, so a reprice also puts back any terms typed for the line. The
+ * free waiting minutes are stored with the line's other wait figures.
+ */
+function pricedTermsColumns(p: PricedJob) {
+  return {
+    cardRevision: p.rateCardRevision ?? null,
+    cardFreeKm: p.cardTerms?.freeKm ?? null,
+    cardRatePerKm: p.cardTerms?.ratePerKm ?? null,
+    cardWaitRatePerMinute: p.cardTerms?.waitRatePerMinute ?? null,
+    quotedFreeKm: p.quotedTerms?.freeKm ?? null,
+    quotedRatePerKm: p.quotedTerms?.ratePerKm ?? null,
+    quotedWaitRatePerMinute: p.quotedTerms?.waitRatePerMinute ?? null,
   };
 }
 
@@ -895,6 +980,9 @@ export async function removeLine(id: string, lineId: string) {
  * the *rate*, because the whole point of an override is that the rate card got
  * it wrong. The levy % and tax % may be typed; the levy, tax and total AMOUNTS
  * never are — they are always computed from the rates.
+ *
+ * A side's distance and waiting terms may be typed too (`rateTerms`): they are
+ * stored, and that side's Distance and Waiting rows are worked out from them.
  */
 export async function editLine(id: string, lineId: string, input: EditLineInput) {
   const row = await invoiceOr404(id);
@@ -902,6 +990,11 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
 
   const line = await repo.findLine(id, lineId);
   if (!line) throw AppError.notFound('That job is not on this invoice');
+  const terms = input.rateTerms ?? {};
+  const quoted = isQuotedLine(line);
+  if (terms.quote && !quoted) {
+    throw AppError.badRequest('This job has no quote, so it has no quoted terms to change.');
+  }
   const ahKey = input.serviceAmounts?.length ? await afterHoursKey() : null;
 
   /*
@@ -974,9 +1067,115 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
     }
   };
 
+  /*
+   * Terms typed for a side work its Distance and Waiting rows out again, so
+   * they win over an amount sent for the same row in this body (the console
+   * resends the whole group) — but only where that side sets the row's charged
+   * amount. A row with no figure to work from — no distance or no wait
+   * recorded — keeps its amount, and an amount sent for it applies; so does
+   * one for a quoted row charged from the side whose terms were not sent,
+   * rather than being dropped without a word.
+   */
+  const distanceKm = optNum(line.distanceKm);
+  const waitMinutes = line.waitMinutes ?? null;
+  const fromQuote = line.priceSource === 'QUOTE';
+  const sentSides = (['card', 'quote'] as const).filter((s) => terms[s] !== undefined);
+  const termsCharge = (kind: 'DISTANCE' | 'WAITING', figure: number | null) => {
+    if (figure === null) return false;
+    const found = kept.find((p) => p.kind === kind);
+    return sentSides.some((s) =>
+      found && fromQuote
+        ? found.source === (s === 'card' ? 'CARD' : 'QUOTE')
+        : fromQuote
+          ? s === 'quote'
+          : s === 'card',
+    );
+  };
+
   set('BASE', input.baseAmount);
-  set('DISTANCE', input.distanceAmount);
-  set('WAITING', input.waitingAmount);
+  if (!termsCharge('DISTANCE', distanceKm)) set('DISTANCE', input.distanceAmount);
+  if (!termsCharge('WAITING', waitMinutes)) set('WAITING', input.waitingAmount);
+
+  /*
+   * A job priced from its quote keeps both sides on each row, and charges each
+   * row from one of them (`source`): a side's terms change that side's amount,
+   * and the charged amount only when the row is charged from that side. On any
+   * other job the card side is the row's own amount. The row keeps its source
+   * either way, and its working in the format the PDF reads back.
+   */
+  const termsData: Prisma.InvoiceLineUpdateInput = {};
+  let freeWaitMinutes: number | undefined;
+
+  const applyTerms = (side: 'card' | 'quote', t: RateTermsInput) => {
+    const charged = side === 'card' ? 'CARD' : 'QUOTE';
+    const chargedHere = (r: { source: 'CARD' | 'QUOTE' | null }) =>
+      fromQuote ? r.source === charged : side === 'card';
+    const rows = [
+      { kind: 'DISTANCE' as const, label: 'Distance', figure: distanceKm, unit: 'km', free: t.freeKm, rate: t.ratePerKm },
+      { kind: 'WAITING' as const, label: 'Waiting', figure: waitMinutes, unit: 'min', free: t.freeWaitMinutes, rate: t.waitRatePerMinute },
+    ];
+    for (const w of rows) {
+      if (w.figure === null) continue;
+      // Rounded exactly as the card (quoteRateCard) and the quote engine round
+      // it, so the same terms always give the same cent they were priced at.
+      const amount = engineRound2(Math.max(0, w.figure - w.free) * w.rate);
+      const detail = `${w.figure} ${w.unit}, ${w.free} free x ${w.rate}`;
+      const found = kept.find((p) => p.kind === w.kind);
+      if (found) {
+        if (side === 'quote') {
+          found.quotedAmount = amount;
+          found.quotedDetail = detail;
+        } else if (fromQuote || found.cardAmount !== null) {
+          found.cardAmount = amount;
+          found.cardDetail = detail;
+        }
+        if (chargedHere(found)) {
+          found.amount = amount;
+          found.detail = detail;
+        }
+      } else if (amount !== 0 && (fromQuote ? side === 'quote' : side === 'card')) {
+        // No such row yet, and this side is the one the job is charged from.
+        kept.push({
+          kind: w.kind,
+          key: w.kind.toLowerCase(),
+          label: w.label,
+          detail,
+          amount,
+          sortOrder: kept.length,
+          editable: true,
+          ...noQuote,
+          ...(fromQuote ? { quotedAmount: amount, quotedDetail: detail, source: 'QUOTE' as const } : {}),
+        });
+      }
+    }
+
+    // The line's free minutes are those of the side its Waiting row is charged
+    // from, so the charged minutes it reports agree with that row.
+    const waitRow = kept.find((p) => p.kind === 'WAITING');
+    if (waitRow ? chargedHere(waitRow) : fromQuote ? side === 'quote' : side === 'card') {
+      freeWaitMinutes = t.freeWaitMinutes;
+    }
+
+    if (side === 'card') {
+      Object.assign(termsData, {
+        cardFreeKm: t.freeKm,
+        cardRatePerKm: t.ratePerKm,
+        cardWaitRatePerMinute: t.waitRatePerMinute,
+        // On a job that is not quoted the card's free minutes are the line's own.
+        ...(quoted ? { cardFreeWaitMinutes: t.freeWaitMinutes } : {}),
+      });
+    } else {
+      Object.assign(termsData, {
+        quotedFreeKm: t.freeKm,
+        quotedRatePerKm: t.ratePerKm,
+        quotedFreeWaitMinutes: t.freeWaitMinutes,
+        quotedWaitRatePerMinute: t.waitRatePerMinute,
+      });
+    }
+  };
+
+  if (terms.card) applyTerms('card', terms.card);
+  if (terms.quote) applyTerms('quote', terms.quote);
 
   /*
    * Service charges, corrected one by one.
@@ -1091,6 +1290,9 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       // Rates are stored only when typed; a Reprice puts the system's back.
       ...(input.levyPct !== undefined ? { levyPct } : {}),
       ...(input.taxPct !== undefined ? { taxPct: input.taxPct } : {}),
+      // Terms are stored only when typed, like the rates; a Reprice puts both sides' back.
+      ...termsData,
+      ...(freeWaitMinutes !== undefined ? { freeWaitMinutes } : {}),
       baseAmount,
       serviceAmount,
       levyAmount,
@@ -1390,6 +1592,8 @@ async function repriceCore(
       quotedGrandTotal: p.quotedGrandTotal ?? null,
       cardFreeWaitMinutes: p.cardFreeWaitMinutes ?? null,
       quotedFreeWaitMinutes: p.quotedFreeWaitMinutes ?? null,
+      // The card's revision and both sides' terms again: typed terms go too.
+      ...pricedTermsColumns(p),
     },
     rows.map(priceLineCreate),
     logs,
@@ -1617,6 +1821,83 @@ export async function getLinePriceLog(id: string, lineId: string) {
   if (!line) throw AppError.notFound('That job is not on this invoice');
   const rows = await repo.findPriceLogByConsignment(line.consignmentId);
   return { rows: rows.map(toPriceLogDto) };
+}
+
+/**
+ * No card, or no service level: `servicesFor` with an id that names no card or
+ * no level lists every active service at its standard price, with no card's
+ * price beside it.
+ */
+const NONE = '';
+
+/**
+ * The service charges that could be added to one job, each at the price it
+ * would be charged, starting from the card that actually priced the job's card
+ * side (`line.rateCardId`), not whatever card is in force for the customer now:
+ *
+ * - the customer's own card: that card's price for the job's service level,
+ *   else the Generic card's, else the service's standard price;
+ * - the Generic card, or no card at all: the Generic card's price (the one that
+ *   priced it, or the one in force on the delivery day), else standard.
+ *
+ * A service priced nowhere is left out, and so is the After Hour Charge (the
+ * clock adds it, not a tick). With no service level on the job, standard prices
+ * only. `onJob` marks the ones the job is already charged for. `rateCard` is
+ * that starting card, null when the line has none.
+ */
+export async function listLineServiceOptions(invoiceId: string, lineId: string) {
+  await invoiceOr404(invoiceId);
+  const line = await repo.findLine(invoiceId, lineId);
+  if (!line) throw AppError.notFound('That job is not on this invoice');
+
+  const c = line.consignment;
+  const levelId = c.serviceLevel?.id ?? null;
+  // The card that priced the card side: the customer's own, the Generic one, or none.
+  const start = line.rateCardId ? (line.rateCard ?? null) : null;
+  const own = start && start.isGeneric !== true ? start : null;
+  // The Generic card to fall back on: the one that priced the job, else the one
+  // in force on the business day the job was delivered, as pricing reads it.
+  const generic = !levelId
+    ? null
+    : start && start.isGeneric === true
+      ? start
+      : await repo.findGenericCard(businessToday(c.deliveredAt ?? new Date()));
+
+  const [ownList, genericList, standardList] = await Promise.all([
+    own && levelId ? servicesFor(own.id, levelId) : null,
+    generic && levelId ? servicesFor(generic.id, levelId) : null,
+    servicesFor(NONE, levelId ?? NONE),
+  ]);
+  /** The prices a card has added for this level, by service. */
+  const pricesOf = (list: typeof standardList | null) =>
+    new Map(
+      (list ?? []).flatMap((s) =>
+        s.override?.rate != null ? [[s.id, s.override.rate] as const] : [],
+      ),
+    );
+  const ownPrices = pricesOf(ownList);
+  const genericPrices = pricesOf(genericList);
+  const charged = new Set(line.priceLines.filter((p) => p.kind === 'SERVICE').map((p) => p.key));
+
+  const services = standardList
+    .filter((s) => s.trigger === 'MANUAL')
+    .flatMap((s) => {
+      const priced: { rate: number; source: 'CARD' | 'GENERIC' | 'STANDARD' } | null =
+        ownPrices.has(s.id)
+          ? { rate: ownPrices.get(s.id)!, source: 'CARD' }
+          : genericPrices.has(s.id)
+            ? { rate: genericPrices.get(s.id)!, source: 'GENERIC' }
+            : s.defaultRate != null
+              ? { rate: s.defaultRate, source: 'STANDARD' }
+              : null;
+      if (!priced) return [];
+      return [{ id: s.id, name: s.name, ...priced, onJob: charged.has(`service:${s.id}`) }];
+    });
+
+  return {
+    rateCard: start ? { id: start.id, name: start.name, isGeneric: start.isGeneric === true } : null,
+    services,
+  };
 }
 
 /* ----------------------------------------------------------- approval */

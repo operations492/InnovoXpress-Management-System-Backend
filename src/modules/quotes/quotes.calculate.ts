@@ -46,7 +46,8 @@ import {
 } from './quotes.dto.js';
 
 /*
- * calculateQuote — works out a quote from the customer's rate card. Never
+ * calculateQuote — works out a quote from the customer's rate card, or from
+ * the Generic card when theirs cannot price the job. Never
  * writes; Google Routes is the only external call. The same function prices
  * the operator's screen and re-prices the save, so a save can prove (by
  * calcHash) that it stores exactly what the operator was shown.
@@ -68,12 +69,15 @@ export interface CardMatch {
     name: string;
     levyPct: number;
     currency: string;
-    zoneListId: string;
-    zoneListName: string;
+    /** null while the card has no zone list — it can price nothing yet */
+    zoneListId: string | null;
+    zoneListName: string | null;
     validFrom: Date;
     validTo: Date;
     active: boolean;
     inForce: boolean;
+    /** the Generic fallback card (it has no customers of its own) */
+    isGeneric: boolean;
   } | null;
   zone: { id: string; name: string; matched: string; via: 'FULL' | 'FSA' } | null;
   rate: {
@@ -95,17 +99,45 @@ function cardOf(row: repo.CardForQuote, inForce: boolean): NonNullable<CardMatch
     levyPct: num(row.levyPct),
     currency: row.currency,
     zoneListId: row.zoneListId,
-    zoneListName: row.zoneList.name,
+    zoneListName: row.zoneList?.name ?? null,
     validFrom: row.validFrom,
     validTo: row.validTo,
     active: row.active,
     inForce,
+    isGeneric: row.isGeneric === true,
   };
 }
+
+const noMatchOf = (
+  pricedOn: string,
+  reason: MatchReason,
+  message: string,
+  card: CardMatch['card'] = null,
+  zone: CardMatch['zone'] = null,
+): CardMatch => ({ status: 'NO_MATCH', reason, message, pricedOn, card, zone, rate: null });
+
+/**
+ * The reasons the Generic card is tried for: the customer's own card cannot
+ * price this job. INVALID_POSTCODE is not one — the postcode text itself is
+ * wrong, and no other card can fix that.
+ */
+const GENERIC_FALLBACK: ReadonlySet<MatchReason> = new Set<MatchReason>([
+  'NO_CARD',
+  'CARD_NOT_IN_FORCE',
+  'POSTCODE_NOT_IN_ZONE',
+  'NO_RATE_FOR_LEVEL',
+]);
 
 /**
  * Card match: the customer's card in force on the business day of `on` → the
  * zone of the drop postcode → the active route rate for the level and zone.
+ *
+ * When the customer has no card in force, or theirs has no zone list, does
+ * not cover the drop postcode, or has no price for the level, the Generic
+ * card is tried with exactly the same matching. A Generic match prices the
+ * job as an ordinary card (its id, name, levy, services, after hours); when
+ * Generic misses too — or is switched off, out of date or missing — the
+ * customer's own NO_MATCH is returned unchanged.
  */
 export async function resolveCardMatch(a: {
   client: { id: string; name: string };
@@ -115,46 +147,74 @@ export async function resolveCardMatch(a: {
 }): Promise<CardMatch> {
   const day = businessToday(a.on);
   const pricedOn = businessDate(a.on);
-  const noMatch = (
-    reason: MatchReason,
-    message: string,
-    card: CardMatch['card'] = null,
-    zone: CardMatch['zone'] = null,
-  ): CardMatch => ({ status: 'NO_MATCH', reason, message, pricedOn, card, zone, rate: null });
+  const target = { level: a.level, dropPostcode: a.dropPostcode, pricedOn };
 
-  const inForce = await repo.findCardInForce(a.client.id, day);
+  const own = await matchCustomerCard(a.client, day, target);
+  if (own.status === 'MATCHED' || own.reason === null || !GENERIC_FALLBACK.has(own.reason)) return own;
+  // Missing data (no postcode, no level) is not something another card can answer.
+  if (!a.dropPostcode.trim() || !a.level.id) return own;
+
+  const genericRow = await repo.findGenericCardInForce(day);
+  if (!genericRow) return own;
+  const generic = await matchOnCard(cardOf(genericRow, true), target);
+  return generic.status === 'MATCHED' ? generic : own;
+}
+
+type MatchTarget = { level: { id: string; name: string }; dropPostcode: string; pricedOn: string };
+
+/** The customer's own card in force on `day`, matched — or why it cannot be. */
+async function matchCustomerCard(
+  client: { id: string; name: string },
+  day: Date,
+  t: MatchTarget,
+): Promise<CardMatch> {
+  const inForce = await repo.findCardInForce(client.id, day);
   if (!inForce) {
-    const latest = await repo.findLatestCard(a.client.id, day);
-    if (!latest) return noMatch('NO_CARD', `${NO_MATCH_PREFIX}${a.client.name} has no rate card`);
-    return noMatch(
+    const latest = await repo.findLatestCard(client.id, day);
+    if (!latest) return noMatchOf(t.pricedOn, 'NO_CARD', `${NO_MATCH_PREFIX}${client.name} has no rate card`);
+    return noMatchOf(
+      t.pricedOn,
       'CARD_NOT_IN_FORCE',
-      `${NO_MATCH_PREFIX}${latest.name} is not in force on ${pricedOn} (it covers ${dayOf(latest.validFrom)} to ${dayOf(latest.validTo)}${latest.active ? '' : ' and is switched off'})`,
+      `${NO_MATCH_PREFIX}${latest.name} is not in force on ${t.pricedOn} (it covers ${dayOf(latest.validFrom)} to ${dayOf(latest.validTo)}${latest.active ? '' : ' and is switched off'})`,
       cardOf(latest, false),
     );
   }
+  return matchOnCard(cardOf(inForce, true), t);
+}
 
-  const card = cardOf(inForce, true);
-  const z = await resolveZoneLoose(card.zoneListId, a.dropPostcode);
+/**
+ * One card in force → the zone of the drop postcode → the active route rate
+ * for the level and zone. The customer's card and the Generic fallback both
+ * go through here, so the two can never match by different rules.
+ */
+async function matchOnCard(card: NonNullable<CardMatch['card']>, t: MatchTarget): Promise<CardMatch> {
+  if (card.zoneListId === null) {
+    return noMatchOf(t.pricedOn, 'POSTCODE_NOT_IN_ZONE', `${NO_MATCH_PREFIX}${card.name} has no zone list`, card);
+  }
+  const z = await resolveZoneLoose(card.zoneListId, t.dropPostcode);
   if (!z.ok) {
     return z.reason === 'INVALID_POSTAL_CODE'
-      ? noMatch(
+      ? noMatchOf(
+          t.pricedOn,
           'INVALID_POSTCODE',
-          `${NO_MATCH_PREFIX}drop postcode "${a.dropPostcode}" is not a Canadian postcode`,
+          `${NO_MATCH_PREFIX}drop postcode "${t.dropPostcode}" is not a Canadian postcode`,
           card,
         )
-      : noMatch(
+      : noMatchOf(
+          t.pricedOn,
           'POSTCODE_NOT_IN_ZONE',
-          `${NO_MATCH_PREFIX}postcode ${a.dropPostcode} is not in the "${card.zoneListName}" zone list`,
+          `${NO_MATCH_PREFIX}postcode ${t.dropPostcode} is not in the "${card.zoneListName}" zone list`,
           card,
         );
   }
   const zone = { id: z.zoneId, name: z.zoneName, matched: z.matched, via: z.via };
 
-  const rate = await repo.findRouteRate(card.id, a.level.id, z.zoneId);
+  const rate = await repo.findRouteRate(card.id, t.level.id, z.zoneId);
   if (!rate || !rate.active) {
-    return noMatch(
+    return noMatchOf(
+      t.pricedOn,
       'NO_RATE_FOR_LEVEL',
-      `${NO_MATCH_PREFIX}${card.name} has no ${a.level.name} price for zone ${z.zoneName}`,
+      `${NO_MATCH_PREFIX}${card.name} has no ${t.level.name} price for zone ${z.zoneName}`,
       card,
       zone,
     );
@@ -164,7 +224,7 @@ export async function resolveCardMatch(a: {
     status: 'MATCHED',
     reason: null,
     message: null,
-    pricedOn,
+    pricedOn: t.pricedOn,
     card,
     zone,
     rate: {

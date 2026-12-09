@@ -103,6 +103,20 @@ const lineSelect = {
   ratingNotes: true,
   edited: true,
   rateCardId: true,
+  // The card that priced the card side (a customer's or the Generic one) as
+  // it is now; `cardRevision` is its revision when the line was priced, so
+  // the two differing means the card changed since.
+  rateCard: { select: { id: true, name: true, isGeneric: true, revision: true } },
+  cardRevision: true,
+  // Each side's distance and waiting terms (free km, rate per km, rate per
+  // waiting minute; the free minutes are `freeWaitMinutes` / the card and
+  // quoted ones below). Null where that side did not price the job.
+  cardFreeKm: true,
+  cardRatePerKm: true,
+  cardWaitRatePerMinute: true,
+  quotedFreeKm: true,
+  quotedRatePerKm: true,
+  quotedWaitRatePerMinute: true,
   // Quoted jobs only (CARD + nulls for everything else): which side is
   // charged, the quote it came from, and each side's levy, total and free
   // waiting minutes so a switch between them is exact.
@@ -542,22 +556,52 @@ export async function findPriceableConsignment(id: string): Promise<InvoiceableR
 
 /* ------------------------------------------------------ pricing inputs */
 
+/** What pricing reads of a card: the same for a customer's card and the Generic one. */
+const pricingCardSelect = {
+  id: true,
+  name: true,
+  levyPct: true,
+  currency: true,
+  // Null on a card still being set up: it prices nothing, so the job falls
+  // through to the Generic card.
+  zoneListId: true,
+  isGeneric: true,
+  // Stored on the invoice line, so a line can tell its card changed since.
+  revision: true,
+} satisfies Prisma.RateCardSelect;
+
+export type PricingCardRow = Prisma.RateCardGetPayload<{ select: typeof pricingCardSelect }>;
+
 /**
  * The active rate card for this client on this day, if there is exactly one.
- * `on` is a CALENDAR DAY (midnight UTC, see `businessToday`), not a moment: the
- * card columns are dates, and a moment late on the last day would miss it.
+ * Cards are shared, so "this client's" means linked to it through
+ * `rate_card_clients`. `on` is a CALENDAR DAY (midnight UTC, see
+ * `businessToday`), not a moment: the card columns are dates, and a moment
+ * late on the last day would miss it.
  */
-export function findActiveCardFor(clientId: string, on: Date) {
+export function findActiveCardFor(clientId: string, on: Date): Promise<PricingCardRow[]> {
   return prisma.rateCard.findMany({
-    where: { clientId, active: true, validFrom: { lte: on }, validTo: { gte: on } },
-    orderBy: { validFrom: 'desc' },
-    select: {
-      id: true,
-      name: true,
-      levyPct: true,
-      currency: true,
-      zoneListId: true,
+    where: {
+      clients: { some: { clientId } },
+      active: true,
+      validFrom: { lte: on },
+      validTo: { gte: on },
     },
+    orderBy: { validFrom: 'desc' },
+    select: pricingCardSelect,
+  });
+}
+
+/**
+ * The Generic rate card, when it is switched on and in force on this calendar
+ * day (same rule as `findActiveCardFor`); null otherwise. There is at most one
+ * (a unique partial index on `isGeneric`).
+ */
+export function findGenericCard(on: Date): Promise<PricingCardRow | null> {
+  return prisma.rateCard.findFirst({
+    where: { isGeneric: true, active: true, validFrom: { lte: on }, validTo: { gte: on } },
+    orderBy: { validFrom: 'desc' },
+    select: pricingCardSelect,
   });
 }
 

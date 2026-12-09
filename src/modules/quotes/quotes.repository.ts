@@ -33,14 +33,19 @@ const CARD_SELECT = {
   validFrom: true,
   validTo: true,
   active: true,
+  isGeneric: true,
   zoneList: { select: { name: true } },
 } as const;
 
+/** `zoneListId` / `zoneList` are null for a card that has no zone list yet. */
 export type CardForQuote = Prisma.RateCardGetPayload<{ select: typeof CARD_SELECT }>;
+
+/** Cards are shared: a customer's cards are the ones linked to it through rate_card_clients. */
+const linkedTo = (clientId: string) => ({ clients: { some: { clientId } } });
 
 export function findCardInForce(clientId: string, day: Date): Promise<CardForQuote | null> {
   return prisma.rateCard.findFirst({
-    where: { clientId, active: true, validFrom: { lte: day }, validTo: { gte: day } },
+    where: { ...linkedTo(clientId), active: true, validFrom: { lte: day }, validTo: { gte: day } },
     orderBy: { validFrom: 'desc' },
     select: CARD_SELECT,
   });
@@ -52,18 +57,31 @@ export function findCardInForce(clientId: string, day: Date): Promise<CardForQuo
  */
 export async function findLatestCard(clientId: string, day: Date): Promise<CardForQuote | null> {
   const covering = await prisma.rateCard.findFirst({
-    where: { clientId, validFrom: { lte: day }, validTo: { gte: day } },
+    where: { ...linkedTo(clientId), validFrom: { lte: day }, validTo: { gte: day } },
     orderBy: { validFrom: 'desc' },
     select: CARD_SELECT,
   });
   return (
     covering ??
     prisma.rateCard.findFirst({
-      where: { clientId },
+      where: linkedTo(clientId),
       orderBy: { validTo: 'desc' },
       select: CARD_SELECT,
     })
   );
+}
+
+/**
+ * The Generic card, when it is switched on and its dates cover `day` — the
+ * fallback for a customer whose own card cannot price the job. There is at
+ * most one (a unique partial index on isGeneric).
+ */
+export function findGenericCardInForce(day: Date): Promise<CardForQuote | null> {
+  return prisma.rateCard.findFirst({
+    where: { isGeneric: true, active: true, validFrom: { lte: day }, validTo: { gte: day } },
+    orderBy: { validFrom: 'desc' },
+    select: CARD_SELECT,
+  });
 }
 
 export function findRouteRate(rateCardId: string, serviceLevelId: string, toZoneId: string) {

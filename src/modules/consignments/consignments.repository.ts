@@ -188,37 +188,59 @@ export function replaceServices(consignmentId: string, additionalServiceIds: str
 }
 
 /**
- * The manual charges available to this customer: the ones priced on their
- * active rate card.
+ * What the consignment form reads off a rate card: its manual charges and the
+ * service levels it prices.
  *
  * AFTER_HOURS is excluded by design — the system decides that one for itself
  * from the requested times, and offering it as a tick-box would invite an
  * operator to disagree with it.
  */
-export async function findServicesForClient(clientId: string, on: Date) {
-  const card = await prisma.rateCard.findFirst({
-    where: { clientId, active: true, validFrom: { lte: on }, validTo: { gte: on } },
-    orderBy: { validFrom: 'desc' },
+const cardServicesSelect = {
+  id: true,
+  name: true,
+  // A card with no zone list prices nothing; the service falls back past it.
+  zoneListId: true,
+  services: {
+    where: { additionalService: { active: true, trigger: 'MANUAL' } },
+    orderBy: { additionalService: { sortOrder: 'asc' } },
     select: {
-      id: true,
-      name: true,
-      services: {
-        where: { additionalService: { active: true, trigger: 'MANUAL' } },
-        orderBy: { additionalService: { sortOrder: 'asc' } },
-        select: {
-          rate: true,
-          additionalService: { select: { id: true, name: true, defaultRate: true } },
-        },
-      },
-      // The service levels this card actually prices. A level only has a price
-      // through a route rate, so "their levels" are the ones that appear in one.
-      rates: {
-        where: { active: true, serviceLevel: { active: true } },
-        select: { serviceLevel: { select: { id: true, name: true, sortOrder: true } } },
-      },
+      rate: true,
+      additionalService: { select: { id: true, name: true, defaultRate: true } },
     },
+  },
+  // The service levels this card actually prices. A level only has a price
+  // through a route rate, so "their levels" are the ones that appear in one.
+  rates: {
+    where: { active: true, serviceLevel: { active: true } },
+    select: { serviceLevel: { select: { id: true, name: true, sortOrder: true } } },
+  },
+} satisfies Prisma.RateCardSelect;
+
+/**
+ * The customer's own rate card in force on `on` (a business day), reached
+ * through the link table because one card may serve many customers. Newest
+ * start date first, as every other card lookup does.
+ */
+export function findServicesForClient(clientId: string, on: Date) {
+  return prisma.rateCard.findFirst({
+    where: {
+      clients: { some: { clientId } },
+      active: true,
+      validFrom: { lte: on },
+      validTo: { gte: on },
+    },
+    orderBy: { validFrom: 'desc' },
+    select: cardServicesSelect,
   });
-  return card;
+}
+
+/** The Generic card in force on `on`, or null when it is inactive or out of dates. */
+export function findGenericCardServices(on: Date) {
+  return prisma.rateCard.findFirst({
+    where: { isGeneric: true, active: true, validFrom: { lte: on }, validTo: { gte: on } },
+    orderBy: { validFrom: 'desc' },
+    select: cardServicesSelect,
+  });
 }
 
 export function findActiveServicesByIds(ids: string[]) {

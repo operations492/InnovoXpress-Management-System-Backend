@@ -140,6 +140,18 @@ export const linePriceLog = asyncHandler(async (req, res) => {
     .json(await service.getLinePriceLog(req.params.id as string, req.params.lineId as string));
 });
 
+/**
+ * The additional services the job's line could add, priced from the
+ * customer's card, else the Generic card, else the standard rate.
+ */
+export const lineServiceOptions = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(
+      await service.listLineServiceOptions(req.params.id as string, req.params.lineId as string),
+    );
+});
+
 /* ---------------------------------------------------------------- email */
 
 export const send = asyncHandler(async (req, res) => {

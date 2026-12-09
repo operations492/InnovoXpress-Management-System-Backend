@@ -11,32 +11,51 @@ import type {
 import * as repo from './rateCards.repository.js';
 import { businessDate, businessToday } from '../../utils/businessTime.js';
 import * as zones from '../zones/zones.service.js';
+import type { ZoneResolution } from '../zones/zones.service.js';
 
 /*
- * A rate card is one customer's price book over one zone list, for one window of
- * dates. Inside it, a price is found by three things only: this card, the job's
- * service level, and the zone the delivery postcode falls in.
+ * A rate card is a price book over one zone list, for one window of dates, that
+ * any number of customers can share (through rate_card_clients). Inside it, a
+ * price is found by three things only: this card, the job's service level, and
+ * the zone the delivery postcode falls in.
  *
- * Two rules are worth stating because they are easy to "improve" by mistake:
+ * Three rules are worth stating because they are easy to "improve" by mistake:
  *
  *   - Only the delivery zone decides the price. Where the job was collected
  *     and what it carries play no part in finding the rate, and there is no
- *     fallback to "some other rate that looks close": either the card prices
- *     that level into that zone or the job is not priced.
- *   - Two active cards for one customer may not overlap in time. The database
- *     enforces it with an exclusion constraint; the check below exists so the
- *     operator is told which card is in the way.
+ *     fallback to "some other rate that looks close" inside a card: either the
+ *     card prices that level into that zone or the card does not price the job.
+ *   - A customer may not be on two active cards whose dates overlap. The
+ *     database enforces it with an exclusion constraint on the link table; the
+ *     checks below exist so the operator is told which customer and which card
+ *     are in the way.
+ *   - There is exactly one Generic card, seeded by the database. It prices any
+ *     job its customer's own card cannot, so it never has customers of its own,
+ *     and it is deactivated rather than deleted.
  */
 
 /** Decimal to a plain number for JSON. Via the string, so no Decimal API leaks. */
 const num = (d: Prisma.Decimal) => Number(d.toString());
 
+/** A calendar day as the API speaks it: YYYY-MM-DD. */
+const dayOf = (d: Date) => d.toISOString().slice(0, 10);
+
+const NO_ZONE_LIST = 'Choose a zone list for this card first.';
+const GENERIC_NO_CUSTOMERS =
+  "The Generic card applies to every customer without a matching card; customers can't be added to it.";
+const GENERIC_NO_DELETE = "The Generic rate card can't be deleted. Deactivate it instead.";
+
 function toCardDto(row: repo.CardRow) {
   return {
     id: row.id,
     name: row.name,
-    client: row.client,
+    /** Every customer sharing this card, by name. Empty for the Generic card. */
+    clients: row.clients.map((link) => link.client),
+    /** Null until one is chosen; no rate or service can be written before that. */
     zoneList: row.zoneList,
+    isGeneric: row.isGeneric,
+    /** Bumped by the database whenever anything that could change a price changes. */
+    revision: row.revision,
     validFrom: row.validFrom,
     validTo: row.validTo,
     currency: row.currency,
@@ -49,6 +68,8 @@ function toCardDto(row: repo.CardRow) {
     updatedAt: row.updatedAt,
   };
 }
+
+export type RateCardDto = ReturnType<typeof toCardDto>;
 
 function toRateDto(row: repo.RateRow) {
   return {
@@ -95,45 +116,100 @@ export async function getRateCard(id: string) {
   };
 }
 
+type CardSpan = { id: string; name: string; validFrom: Date; validTo: Date };
+
+/** The 409 for a customer who is already on another active card for these dates. */
+function overlapConflict(customerName: string, clash: CardSpan) {
+  return AppError.conflict(
+    `${customerName} already has an active rate card for these dates: ${clash.name} (${dayOf(clash.validFrom)} – ${dayOf(clash.validTo)}).`,
+    { conflictCardId: clash.id, conflictCardName: clash.name },
+  );
+}
+
+/** Refuse when any of these customers is already on another active card for these dates. */
 async function assertNoOverlap(
-  clientId: string,
+  clientIds: string[],
   validFrom: Date,
   validTo: Date,
-  exceptId?: string,
+  exceptCardId?: string,
 ) {
-  const clash = await repo.findOverlappingCard(clientId, validFrom, validTo, exceptId);
-  if (!clash) return;
-
-  const span = (a: Date, b: Date) =>
-    `${a.toISOString().slice(0, 10)} to ${b.toISOString().slice(0, 10)}`;
-  throw AppError.conflict(
-    `"${clash.name}" already covers this customer for ${span(clash.validFrom, clash.validTo)}`,
-  );
+  if (clientIds.length === 0) return;
+  const clash = await repo.findOverlappingLink(clientIds, validFrom, validTo, exceptCardId);
+  if (clash) throw overlapConflict(clash.client.name, clash.rateCard);
 }
 
-export async function createRateCard(input: CreateRateCardInput) {
-  const client = await repo.findClientById(input.clientId);
-  if (!client) throw AppError.badRequest('That customer does not exist');
-
-  const zoneList = await repo.findZoneListById(input.zoneListId);
-  if (!zoneList) throw AppError.badRequest('That zone list does not exist');
-
-  await assertNoOverlap(input.clientId, input.validFrom, input.validTo);
-
-  return toCardDto(
-    await repo.createCard({
-      name: input.name,
-      clientId: input.clientId,
-      zoneListId: input.zoneListId,
-      validFrom: input.validFrom,
-      validTo: input.validTo,
-      ...(input.memo !== undefined ? { memo: input.memo } : {}),
-      ...(input.levyPct !== undefined ? { levyPct: input.levyPct } : {}),
-    }),
-  );
+/**
+ * Run a write the exclusion constraint may refuse. The checks above normally
+ * get there first; this covers the race they can lose. The database's refusal
+ * becomes the same friendly 409 when the clash can still be named, and a plain
+ * one when it cannot. Any other failure passes through untouched.
+ */
+async function withOverlapBackstop<T>(
+  write: () => Promise<T>,
+  clientIds: string[],
+  validFrom: Date,
+  validTo: Date,
+  exceptCardId?: string,
+): Promise<T> {
+  try {
+    return await write();
+  } catch (err) {
+    if (!repo.isOverlapViolation(err)) throw err;
+    await assertNoOverlap(clientIds, validFrom, validTo, exceptCardId);
+    throw AppError.conflict(
+      'A customer on this card already has an active rate card for these dates.',
+    );
+  }
 }
 
-export async function updateRateCard(id: string, input: UpdateRateCardInput) {
+const linkedClientIds = (card: repo.CardRow) => card.clients.map((link) => link.client.id);
+
+/**
+ * A new card, with any customers it starts with. Neither the customers nor
+ * the zone list are required: a card can be drafted first and filled in after.
+ * A new card is active, so each customer on it must be free for its dates.
+ */
+export async function createRateCard(input: CreateRateCardInput): Promise<RateCardDto> {
+  const clientIds = [...new Set(input.clientIds ?? [])];
+  if (clientIds.length > 0) {
+    const found = await repo.findClientsByIds(clientIds);
+    const missing = clientIds.length - found.length;
+    if (missing > 0) {
+      throw AppError.badRequest(
+        missing === 1 ? 'That customer does not exist' : `${missing} of those customers do not exist`,
+      );
+    }
+  }
+
+  const zoneListId = input.zoneListId ?? null;
+  if (zoneListId !== null) {
+    const zoneList = await repo.findZoneListById(zoneListId);
+    if (!zoneList) throw AppError.badRequest('That zone list does not exist');
+  }
+
+  await assertNoOverlap(clientIds, input.validFrom, input.validTo);
+
+  const created = await withOverlapBackstop(
+    () =>
+      repo.createCard(
+        {
+          name: input.name,
+          zoneListId,
+          validFrom: input.validFrom,
+          validTo: input.validTo,
+          ...(input.memo !== undefined ? { memo: input.memo } : {}),
+          ...(input.levyPct !== undefined ? { levyPct: input.levyPct } : {}),
+        },
+        clientIds,
+      ),
+    clientIds,
+    input.validFrom,
+    input.validTo,
+  );
+  return toCardDto(created);
+}
+
+export async function updateRateCard(id: string, input: UpdateRateCardInput): Promise<RateCardDto> {
   const existing = await cardOr404(id);
 
   const validFrom = input.validFrom ?? existing.validFrom;
@@ -142,45 +218,66 @@ export async function updateRateCard(id: string, input: UpdateRateCardInput) {
     throw AppError.badRequest('The expiry date cannot be before the effective date');
   }
 
-  // Re-check whenever the window moves or the card is being switched back on.
+  // Re-check every customer on the card whenever its window moves or it is
+  // being switched back on: the database copies both onto each customer's link.
+  const clientIds = linkedClientIds(existing);
   const movedOrRevived =
     input.validFrom !== undefined || input.validTo !== undefined || input.active === true;
   if (movedOrRevived && (input.active ?? existing.active)) {
-    await assertNoOverlap(existing.clientId, validFrom, validTo, id);
+    await assertNoOverlap(clientIds, validFrom, validTo, id);
   }
 
-  if (input.zoneListId !== undefined && input.zoneListId !== existing.zoneListId) {
+  const zoneListChanges =
+    input.zoneListId !== undefined && input.zoneListId !== existing.zoneListId;
+  if (zoneListChanges) {
     if (existing._count.rates > 0) {
       throw AppError.conflict(
         'This card already prices routes, so its zone list cannot be changed; clear the rates first',
       );
     }
-    const zoneList = await repo.findZoneListById(input.zoneListId);
-    if (!zoneList) throw AppError.badRequest('That zone list does not exist');
+    if (input.zoneListId) {
+      const zoneList = await repo.findZoneListById(input.zoneListId);
+      if (!zoneList) throw AppError.badRequest('That zone list does not exist');
+    }
   }
 
+  const data: Prisma.RateCardUpdateInput = {
+    ...(input.name !== undefined ? { name: input.name } : {}),
+    ...(zoneListChanges
+      ? {
+          zoneList: input.zoneListId
+            ? { connect: { id: input.zoneListId } }
+            : { disconnect: true },
+        }
+      : {}),
+    ...(input.validFrom !== undefined ? { validFrom: input.validFrom } : {}),
+    ...(input.validTo !== undefined ? { validTo: input.validTo } : {}),
+    ...(input.memo !== undefined ? { memo: input.memo } : {}),
+    ...(input.active !== undefined ? { active: input.active } : {}),
+    ...(input.levyPct !== undefined ? { levyPct: input.levyPct } : {}),
+  };
+
   return toCardDto(
-    await repo.updateCard(id, {
-      ...(input.name !== undefined ? { name: input.name } : {}),
-      ...(input.zoneListId !== undefined
-        ? { zoneList: { connect: { id: input.zoneListId } } }
-        : {}),
-      ...(input.validFrom !== undefined ? { validFrom: input.validFrom } : {}),
-      ...(input.validTo !== undefined ? { validTo: input.validTo } : {}),
-      ...(input.memo !== undefined ? { memo: input.memo } : {}),
-      ...(input.active !== undefined ? { active: input.active } : {}),
-      ...(input.levyPct !== undefined ? { levyPct: input.levyPct } : {}),
-    }),
+    await withOverlapBackstop(() => repo.updateCard(id, data), clientIds, validFrom, validTo, id),
   );
 }
 
 export async function deleteRateCard(id: string) {
   const card = await cardOr404(id);
+  // The Generic card is the price of last resort; switching it off is how it
+  // stops pricing. The database refuses the delete too.
+  if (card.isGeneric) throw AppError.conflict(GENERIC_NO_DELETE);
+
   // Deactivate-instead, the same rule as service levels: a card that has
-  // priced jobs, or would price this customer's delivered jobs still waiting to
+  // priced jobs, or would price its customers' delivered jobs still waiting to
   // be invoiced, is billing history. Disabling it stops it pricing anything new
   // and keeps every link intact; deleting is only for a card nothing used.
-  const { invoiceLines, unbilledJobs } = await repo.countCardUsage(card);
+  const { invoiceLines, unbilledJobs } = await repo.countCardUsage({
+    id: card.id,
+    clientIds: linkedClientIds(card),
+    validFrom: card.validFrom,
+    validTo: card.validTo,
+  });
   if (invoiceLines > 0 || unbilledJobs > 0) {
     const why = [
       invoiceLines > 0 ? `${invoiceLines} invoiced job${invoiceLines === 1 ? ' was' : 's were'} priced from it` : '',
@@ -194,8 +291,53 @@ export async function deleteRateCard(id: string) {
       `${card.name} cannot be deleted: ${why}. Switch it to Disabled instead.`,
     );
   }
-  // Rates and the additional services added to its levels cascade with the card.
+  // Rates, the additional services added to its levels, and its customer links
+  // cascade with the card.
   await repo.deleteCard(id);
+}
+
+/* -------------------------------------------------------------- customers */
+
+/**
+ * Put one customer on a card. Asking for a customer who is already on it
+ * changes nothing and is not an error. While the card is active the customer
+ * must not be on another active card for any of its days; an inactive card
+ * takes anyone, and is checked again the day it is switched on.
+ */
+export async function addClientToCard(cardId: string, clientId: string): Promise<RateCardDto> {
+  const card = await cardOr404(cardId);
+  if (card.isGeneric) throw AppError.badRequest(GENERIC_NO_CUSTOMERS);
+
+  const client = await repo.findClientById(clientId);
+  if (!client) throw AppError.badRequest('That customer does not exist');
+
+  if (card.clients.some((link) => link.client.id === clientId)) return toCardDto(card);
+
+  if (card.active) {
+    const clash = await repo.findOverlappingCard(clientId, card.validFrom, card.validTo, card.id);
+    if (clash) throw overlapConflict(client.name, clash);
+  }
+
+  await withOverlapBackstop(
+    () => repo.addClientLink(card.id, clientId),
+    [clientId],
+    card.validFrom,
+    card.validTo,
+    card.id,
+  );
+  return toCardDto(await cardOr404(cardId));
+}
+
+/**
+ * Take one customer off a card. Their jobs are priced from whatever card then
+ * applies to them — another card of theirs, or the Generic one — the next time
+ * they are priced; invoices already issued keep the card they were priced from.
+ */
+export async function removeClientFromCard(cardId: string, clientId: string): Promise<RateCardDto> {
+  await cardOr404(cardId);
+  const removed = await repo.removeClientLink(cardId, clientId);
+  if (removed === 0) throw AppError.notFound('That customer is not on this rate card');
+  return toCardDto(await cardOr404(cardId));
 }
 
 /* ------------------------------------------------------------------ rates */
@@ -208,17 +350,24 @@ export async function listRouteRates(cardId: string, q: ListRatesQuery) {
   return rows.map(toRateDto);
 }
 
+/** The card's zone list, or a 400: nothing can be priced into zones that do not exist yet. */
+function zoneListOf(card: repo.CardRow): string {
+  if (!card.zoneListId) throw AppError.badRequest(NO_ZONE_LIST);
+  return card.zoneListId;
+}
+
 export async function putRouteRate(cardId: string, input: PutRouteRateInput) {
   const card = await cardOr404(cardId);
+  const zoneListId = zoneListOf(card);
 
   const serviceLevel = await repo.findServiceLevelById(input.serviceLevelId);
   if (!serviceLevel) throw AppError.badRequest('That service level does not exist');
 
   // The zone must come from THIS card's list. A zone off another customer's map
   // would price a destination that this card's own screen cannot even display.
-  const found = await repo.countZonesInList(card.zoneListId, [input.toZoneId]);
+  const found = await repo.countZonesInList(zoneListId, [input.toZoneId]);
   if (found !== 1) {
-    throw AppError.badRequest(`That zone must belong to "${card.zoneList.name}"`);
+    throw AppError.badRequest(`That zone must belong to "${card.zoneList?.name ?? 'this card\'s zone list'}"`);
   }
 
   return toRateDto(
@@ -403,7 +552,7 @@ export async function putServices(
   cardId: string,
   input: PutCardServicesInput,
 ): Promise<CardLevelServiceDto[]> {
-  await cardOr404(cardId);
+  zoneListOf(await cardOr404(cardId));
   await serviceLevelOr400(input.serviceLevelId);
 
   const ids = input.services.map((s) => s.additionalServiceId);
@@ -457,7 +606,21 @@ export async function removeServiceLevel(cardId: string, serviceLevelId: string)
  * need exactly that distinction the day it can leave an order unpriced.
  */
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
-const dayOf = (d: Date) => d.toISOString().slice(0, 10);
+
+/**
+ * Why a card did not price a job, in the words quotes and invoices use. Only
+ * INVALID_POSTCODE is about the job itself; the other two are about the card,
+ * so a caller may try another card (the Generic one) on them.
+ */
+export type CardNoMatchReason = 'INVALID_POSTCODE' | 'POSTCODE_NOT_IN_ZONE' | 'NO_RATE_FOR_LEVEL';
+
+/** The four numbers that price distance and waiting on the matched rate. */
+export interface RateTerms {
+  freeKm: number;
+  ratePerKm: number;
+  freeWaitMinutes: number;
+  waitRatePerMinute: number;
+}
 
 export interface QuoteLine {
   key: string;
@@ -495,17 +658,27 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
    * when one is given, because seeing which zone a collection fell in is useful
    * on the receipt — but nothing is looked up with it, and a job collected
    * outside every zone prices perfectly well.
+   *
+   * A card with no zone list yet has no zones, so no postcode is in them: the
+   * same answer as a postcode outside the list, not a crash.
    */
-  const to = await zones.resolveZoneLoose(card.zoneListId, input.deliveryPostalCode);
-  const from = input.pickupPostalCode
-    ? await zones.resolveZoneLoose(card.zoneListId, input.pickupPostalCode)
-    : null;
+  const zoneListId = card.zoneListId;
+  const to: ZoneResolution | { ok: false; reason: 'NO_ZONE_LIST' } = zoneListId
+    ? await zones.resolveZoneLoose(zoneListId, input.deliveryPostalCode)
+    : { ok: false, reason: 'NO_ZONE_LIST' };
+  const from =
+    zoneListId && input.pickupPostalCode
+      ? await zones.resolveZoneLoose(zoneListId, input.pickupPostalCode)
+      : null;
 
   const head = {
     card: {
       id: card.id,
       name: card.name,
-      client: card.client,
+      /** A card may be shared, or (the Generic one) have no customers at all. */
+      clients: card.clients.map((link) => link.client),
+      isGeneric: card.isGeneric,
+      revision: card.revision,
       zoneList: card.zoneList,
       validFrom: card.validFrom,
       validTo: card.validTo,
@@ -518,16 +691,29 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
     warnings,
   };
 
+  const unpriced = (reason: CardNoMatchReason, problem: string) => ({
+    ...head,
+    ok: false as const,
+    reason,
+    problem,
+    rate: null,
+    terms: null,
+    lines: [] as QuoteLine[],
+    subTotal: 0,
+    total: 0,
+  });
+
   if (!to.ok) {
-    return {
-      ...head,
-      ok: false,
-      problem: stopProblem('Delivery', input.deliveryPostalCode, to.reason, card.zoneList.name),
-      rate: null,
-      lines: [],
-      subTotal: 0,
-      total: 0,
-    };
+    if (to.reason === 'NO_ZONE_LIST') {
+      return unpriced(
+        'POSTCODE_NOT_IN_ZONE',
+        `This card has no zone list yet, so delivery postcode "${input.deliveryPostalCode}" is not in any of its zones`,
+      );
+    }
+    return unpriced(
+      to.reason === 'INVALID_POSTAL_CODE' ? 'INVALID_POSTCODE' : 'POSTCODE_NOT_IN_ZONE',
+      stopProblem('Delivery', input.deliveryPostalCode, to.reason, card.zoneList?.name ?? ''),
+    );
   }
 
   /*
@@ -542,18 +728,19 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
   });
 
   if (!rate || !rate.active) {
-    return {
-      ...head,
-      ok: false,
-      problem: `This card has no rate to ${to.zoneName} on ${serviceLevel.name}`,
-      rate: null,
-      lines: [],
-      subTotal: 0,
-      total: 0,
-    };
+    return unpriced(
+      'NO_RATE_FOR_LEVEL',
+      `This card has no rate to ${to.zoneName} on ${serviceLevel.name}`,
+    );
   }
 
   const priced = toRateDto(rate);
+  const terms: RateTerms = {
+    freeKm: priced.freeKm,
+    ratePerKm: priced.ratePerKm,
+    freeWaitMinutes: priced.freeWaitMinutes,
+    waitRatePerMinute: priced.waitRatePerMinute,
+  };
   const lines: QuoteLine[] = [{ key: 'base', label: 'Base rate', detail: null, amount: priced.baseRate }];
 
   const billableKm = Math.max(0, input.distanceKm - priced.freeKm);
@@ -639,9 +826,12 @@ export async function quoteRateCard(cardId: string, input: QuoteInput) {
 
   return {
     ...head,
-    ok: true,
+    ok: true as const,
+    reason: null,
     problem: null,
     rate: priced,
+    /** The matched rate's distance and waiting terms, for an invoice line to keep. */
+    terms,
     /** The matched rate's free waiting, so an invoice line can show what was waived. */
     freeWaitMinutes: priced.freeWaitMinutes,
     lines,

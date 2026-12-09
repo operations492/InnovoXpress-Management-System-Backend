@@ -28,13 +28,37 @@ export interface PricedLine {
   reasonBy?: string | null;
 }
 
+/**
+ * The four numbers that turn kilometres and minutes into money: the free
+ * allowance and the rate beyond it, for distance and for waiting.
+ */
+export interface Terms {
+  freeKm: number;
+  ratePerKm: number;
+  freeWaitMinutes: number;
+  waitRatePerMinute: number;
+}
+
 export interface PricedJob {
   consignmentId: string;
   orderNo: string;
   ok: boolean;
   /** Why it could not be priced. Null when `ok`. */
   problem: string | null;
+  /**
+   * The card behind the card side: the customer's own, or the Generic card when
+   * theirs could not price the job. Set too when the customer's card was tried
+   * and could not price it (`ok: false`). Null when priced by hand.
+   */
   rateCardId: string | null;
+  rateCardName: string | null;
+  rateCardIsGeneric: boolean;
+  /** That card's `revision` at pricing time, so a line can tell the card changed since. */
+  rateCardRevision: number | null;
+  /** The card's terms for this job (its matched rate). Null when no card priced it. */
+  cardTerms: Terms | null;
+  /** The saved quote's terms, when the job is priced from a quote. Null otherwise. */
+  quotedTerms: Terms | null;
   levyPct: number;
   distanceKm: number | null;
   /**
@@ -284,6 +308,11 @@ export async function priceConsignment(
     ok: false,
     problem,
     rateCardId: null,
+    rateCardName: null,
+    rateCardIsGeneric: false,
+    rateCardRevision: null,
+    cardTerms: null,
+    quotedTerms: null,
     levyPct: 0,
     distanceKm: null,
     waitMinutes: null,
@@ -302,8 +331,9 @@ export async function priceConsignment(
 
   // Cards are valid for whole calendar days, so ask with the business DAY the
   // job was delivered on, not the moment: a job delivered at 8 PM on a card's
-  // last day is still that card's.
-  const cards = await repo.findActiveCardFor(job.clientId, businessToday(on));
+  // last day is still that card's. The Generic card is asked the same way.
+  const day = businessToday(on);
+  const cards = await repo.findActiveCardFor(job.clientId, day);
   // More than one is prevented by an exclusion constraint on active cards, so
   // taking the first is belt and braces rather than a real choice. None is not
   // a failure any more: the job is priced by hand instead (see below).
@@ -371,12 +401,6 @@ export async function priceConsignment(
   const waits = waitsOf((await repo.findWaitWindows([job.id])).get(job.id), job);
   const waitMinutes = combinedWait(waits);
 
-  /* --- accessorials ------------------------------------------------------ */
-  // What the operator ticked when the order was logged. Names were stored;
-  // the price comes from the card now, so a renegotiated rate applies to work
-  // already done but not yet billed.
-  const extras: string[] = [...job.services.map((s) => s.additionalServiceId)];
-
   /* --- after hours ----------------------------------------------------- */
   /*
    * Which times, and whether to charge at all:
@@ -395,26 +419,82 @@ export async function priceConsignment(
    *
    * OR, charged once: a run that starts late and finishes later is still one
    * trip, and billing both ends would charge twice for the same evening.
+   *
+   * Asked per card (`cardId` null = no card): the Generic card, when it prices
+   * a job, decides after hours by its own levels exactly as any card does.
    */
   const afterHours = await repo.findAfterHoursService();
-  let afterHoursApplies = false;
-  if (afterHours) {
+  const afterHoursUnder = async (cardId: string | null): Promise<boolean> => {
+    if (!afterHours) return false;
     let hours: HoursWindows | null = null;
-    if (!card) {
+    if (!cardId) {
       hours = levelAfterHours(afterHours, null);
     } else if (job.serviceLevelId) {
-      const own = await repo.findLevelAfterHours(card.id, job.serviceLevelId);
-      hours = own ? levelAfterHours(afterHours, own) : null;
+      const levelRow = await repo.findLevelAfterHours(cardId, job.serviceLevelId);
+      hours = levelRow ? levelAfterHours(afterHours, levelRow) : null;
     }
-    if (hours && (inAfterHours(job.pickupAfter, hours) || inAfterHours(job.deliverBefore, hours))) {
-      afterHoursApplies = true;
-      // Priced by the quote from the level's row, as every added service is.
-      if (!extras.includes(afterHours.id)) extras.push(afterHours.id);
-    }
-  }
+    return hours !== null && (inAfterHours(job.pickupAfter, hours) || inAfterHours(job.deliverBefore, hours));
+  };
   // Its row's key, on both paths below: the one service row a person may
   // correct even when the system, not the operator, put it there.
   const afterHoursKey = afterHours ? `service:${afterHours.id}` : null;
+
+  /* --- the quote -------------------------------------------------------- */
+  /*
+   * One card's answer for this job. The extras are what the operator ticked
+   * when the order was logged (names were stored; the price comes from the
+   * card now, so a renegotiated rate applies to work already done but not yet
+   * billed), plus the After Hour Charge when this card's level charges it —
+   * priced by the quote from the level's row, as every added service is.
+   *
+   * No freight item: a rate is card + service level + delivery zone, and the
+   * service level also picks each extra's card price.
+   */
+  const quoteFrom = async (c: repo.PricingCardRow, postcode: string, serviceLevelId: string) => {
+    const extras: string[] = [...job.services.map((s) => s.additionalServiceId)];
+    if (afterHours && (await afterHoursUnder(c.id)) && !extras.includes(afterHours.id)) {
+      extras.push(afterHours.id);
+    }
+    const quote = await quoteRateCard(c.id, {
+      deliveryPostalCode: postcode,
+      serviceLevelId,
+      distanceKm: distanceKm ?? 0,
+      waitMinutes: waitMinutes ?? 0,
+      additionalServiceIds: extras,
+      taxPct: ctx.taxPct,
+      on,
+    });
+    return { card: c, quote };
+  };
+
+  const dropPostcode = job.receiverPostcode;
+  const levelId = job.serviceLevelId;
+  // The customer's own card first. A card implies both (checked above).
+  const own = card && dropPostcode && levelId ? await quoteFrom(card, dropPostcode, levelId) : null;
+  let priced = own && own.quote.ok ? own : null;
+
+  /*
+   * The Generic card: the price book for everyone whose own card cannot price
+   * the job — no card in force, a card with no zone list, a drop outside its
+   * zones, or no rate for this service level. Matched exactly as any card is.
+   * Not tried for a postcode that is not a postcode at all, nor without a
+   * postcode and a service level. When it cannot price the job either (or is
+   * switched off, or missing), the job ends exactly where it would have
+   * without it: priced by hand, or not priced with its own card's reason.
+   */
+  let viaGeneric: string | null = null;
+  if (!priced && dropPostcode && levelId && (!own || fallsBackToGeneric(own.card, own.quote))) {
+    const generic = await repo.findGenericCard(day);
+    if (generic && generic.id !== card?.id) {
+      const tried = await quoteFrom(generic, dropPostcode, levelId);
+      if (tried.quote.ok) {
+        priced = tried;
+        viaGeneric = own
+          ? `${own.card.name} could not price this job: ${missOf(own.card, own.quote, dropPostcode)}`
+          : `${job.client.name} has no rate card in force on ${businessDate(on)}`;
+      }
+    }
+  }
 
   /* --- no rate card: priced by hand ------------------------------------- */
   /*
@@ -432,8 +512,11 @@ export async function priceConsignment(
    * is added automatically at the After Hour Charge's standard price ($0 with
    * a warning when it has none). The clock decides THAT it is charged; what it
    * costs may still be corrected, so it is editable like a ticked service.
+   *
+   * Reached only when the Generic card could not price the job either.
    */
-  if (!card) {
+  if (!own && !priced) {
+    const afterHoursApplies = await afterHoursUnder(null);
     const enterByHand = 'no rate card, enter by hand';
     const lines: PricedLine[] = [
       {
@@ -512,6 +595,11 @@ export async function priceConsignment(
       ok: true,
       problem: null,
       rateCardId: null,
+      rateCardName: null,
+      rateCardIsGeneric: false,
+      rateCardRevision: null,
+      cardTerms: null,
+      quotedTerms: null,
       levyPct: 0,
       distanceKm,
       waitMinutes,
@@ -539,34 +627,28 @@ export async function priceConsignment(
     };
   }
 
-  /* --- the quote -------------------------------------------------------- */
-  // Already refused above, before the distance call; repeated so the types
-  // narrow, since TypeScript cannot see through the `card &&` guards.
-  if (!job.receiverPostcode) return blank(NO_POSTCODE);
-  if (!job.serviceLevelId) return blank(NO_SERVICE_LEVEL);
-
-  // No freight item: a rate is card + service level + delivery zone, and the
-  // service level also picks each extra's card price.
-  const quote = await quoteRateCard(card.id, {
-    deliveryPostalCode: job.receiverPostcode,
-    serviceLevelId: job.serviceLevelId,
-    distanceKm: distanceKm ?? 0,
-    waitMinutes: waitMinutes ?? 0,
-    additionalServiceIds: extras,
-    taxPct: ctx.taxPct,
-    on,
-  });
-
-  if (!quote.ok) {
-    const out = blank(quote.problem ?? 'This job could not be priced.');
-    out.rateCardId = card.id;
+  /* --- the customer's card could not price it --------------------------- */
+  // Nor could the Generic card: the customer's own answer stands, as it did
+  // before there was a Generic card.
+  if (!priced && own) {
+    const out = blank(own.quote.problem ?? 'This job could not be priced.');
+    out.rateCardId = own.card.id;
+    out.rateCardName = own.card.name;
+    out.rateCardIsGeneric = own.card.isGeneric;
+    out.rateCardRevision = own.card.revision;
     // The distance was measured (and stored) above. Keep it: a saved quote
     // prices this job from the ACTUAL km, and dropping it here would bill the
     // quoted km instead, with a false "not measured" warning.
     out.distanceKm = distanceKm;
-    out.warnings = [...warnings, ...quote.warnings];
+    out.warnings = [...warnings, ...own.quote.warnings];
     return out;
   }
+  // With no card and no Generic price the job was priced by hand above;
+  // repeated so the type narrows.
+  if (!priced) return blank('This job could not be priced.');
+
+  const { card: pricedBy, quote } = priced;
+  const terms = termsOf(quote);
 
   /*
    * Which service lines a person may correct.
@@ -612,8 +694,13 @@ export async function priceConsignment(
     orderNo: job.orderNo,
     ok: true,
     problem: null,
-    rateCardId: card.id,
-    levyPct: Number(card.levyPct),
+    rateCardId: pricedBy.id,
+    rateCardName: pricedBy.name,
+    rateCardIsGeneric: pricedBy.isGeneric,
+    rateCardRevision: pricedBy.revision,
+    cardTerms: terms,
+    quotedTerms: null,
+    levyPct: Number(pricedBy.levyPct),
     distanceKm,
     waitMinutes,
     // Carried only by a successful quote. `ok` is a plain boolean in the
@@ -624,10 +711,119 @@ export async function priceConsignment(
     levyAmount,
     taxAmount,
     grandTotal: round2(baseAmount + serviceAmount + levyAmount + taxAmount),
-    ratingNotes: ratingNotes(quote, quoteLines, card.name),
+    ratingNotes: ratingNotes({
+      quote,
+      lines: quoteLines,
+      cardName: pricedBy.name,
+      customer: job.client.name,
+      viaGeneric,
+      distanceKm,
+      waits,
+      waitMinutes,
+      terms,
+    }),
     lines,
     warnings: [...warnings, ...quote.warnings],
   };
+}
+
+/* ------------------------------------------------- card quote, read */
+
+type CardQuote = Awaited<ReturnType<typeof quoteRateCard>>;
+
+/** The matched rate's four terms from a successful card quote; null when it did not match. */
+function termsOf(quote: CardQuote): Terms | null {
+  const t = quote.ok ? quote.terms : null;
+  if (!t) return null;
+  return {
+    freeKm: Number(t.freeKm),
+    ratePerKm: Number(t.ratePerKm),
+    freeWaitMinutes: Number(t.freeWaitMinutes),
+    waitRatePerMinute: Number(t.waitRatePerMinute),
+  };
+}
+
+/**
+ * Does this miss send the job to the Generic card?
+ *
+ * Yes when the card has no zone list, the drop is outside its zones
+ * (POSTCODE_NOT_IN_ZONE) or the zone has no rate for the job's service level
+ * (NO_RATE_FOR_LEVEL). No for a postcode that is not a postcode
+ * (INVALID_POSTCODE): every card would refuse it alike.
+ */
+function fallsBackToGeneric(card: repo.PricingCardRow, quote: CardQuote): boolean {
+  if (quote.ok) return false;
+  if (card.zoneListId === null) return true;
+  return quote.reason === 'POSTCODE_NOT_IN_ZONE' || quote.reason === 'NO_RATE_FOR_LEVEL';
+}
+
+/** Why the customer's card missed, in words, for the rating notes. */
+function missOf(card: repo.PricingCardRow, quote: CardQuote, postcode: string): string {
+  if (card.zoneListId === null) return 'it has no zone list';
+  if (quote.reason === 'NO_RATE_FOR_LEVEL') {
+    return `it has no ${quote.serviceLevel?.name ?? 'service level'} rate to ${quote.to?.zoneName ?? 'that zone'}`;
+  }
+  return `postcode ${postcode} is not in its zones`;
+}
+
+/* ------------------------------------------------------- rating notes */
+
+const money = (n: number) => `$${n.toFixed(2)}`;
+/** A rate: two decimals at least, up to the four a rate column holds ($1.875, $6.00). */
+const perUnit = (n: number) => `$${n.toFixed(4).replace(/0{1,2}$/, '')}`;
+
+/** "Distance: 12.40 km driven. First 4.00 km free -> 8.40 km x $6.00/km = $50.40" */
+function distanceStep(km: number | null, t: Terms, amount: number): string {
+  if (km == null) {
+    return amount === 0 ? 'Distance: not measured, so not charged.' : `Distance: not measured; ${money(amount)}.`;
+  }
+  const billable = round2(Math.max(0, km - t.freeKm));
+  const free = t.freeKm > 0 ? `First ${t.freeKm.toFixed(2)} km free` : 'No free km';
+  return `Distance: ${km.toFixed(2)} km driven. ${free} -> ${billable.toFixed(2)} km x ${perUnit(t.ratePerKm)}/km = ${money(amount)}`;
+}
+
+/**
+ * "Waiting: 25 min at pickup + 18 min at delivery = 43 min. First 7 min free
+ * -> 36 min x $10.00/min = $360.00"
+ */
+function waitingStep(
+  waits: { pickup: number | null; delivery: number | null },
+  total: number | null,
+  t: Terms,
+  amount: number,
+): string {
+  if (total == null) {
+    return amount === 0 ? 'Waiting: not measured, so not charged.' : `Waiting: not measured; ${money(amount)}.`;
+  }
+  let said: string;
+  if (waits.pickup != null && waits.delivery != null) {
+    said = `${waits.pickup} min at pickup + ${waits.delivery} min at delivery = ${total} min`;
+  } else if (waits.pickup != null) {
+    said = `${waits.pickup} min at pickup; delivery not measured`;
+  } else {
+    said = `${total} min at delivery; pickup not measured`;
+  }
+  const billable = Math.max(0, total - t.freeWaitMinutes);
+  const free = t.freeWaitMinutes > 0 ? `First ${t.freeWaitMinutes} min free` : 'No free minutes';
+  return `Waiting: ${said}. ${free} -> ${billable} min x ${perUnit(t.waitRatePerMinute)}/min = ${money(amount)}`;
+}
+
+/**
+ * One breakdown row in words: distance and waiting in plain steps when the
+ * terms that priced them are known, every other row (and those, without
+ * terms) as "Label = amount  (working)" when it costs anything.
+ */
+function noteFor(
+  l: { key: string; label: string; detail: string | null; amount: number },
+  terms: Terms | null,
+  distanceKm: number | null,
+  waits: { pickup: number | null; delivery: number | null },
+  waitMinutes: number | null,
+): string | null {
+  if (terms && l.key === 'distance') return distanceStep(distanceKm, terms, l.amount);
+  if (terms && l.key === 'waiting') return waitingStep(waits, waitMinutes, terms, l.amount);
+  if (l.amount === 0) return null;
+  return `${l.label} = ${l.amount.toFixed(2)}${l.detail ? `  (${l.detail})` : ''}`;
 }
 
 /**
@@ -636,20 +832,37 @@ export async function priceConsignment(
  * Written once at pricing time so a biller three months later can see how a
  * number was reached without re-running anything — and so they can see it even
  * after the rate card that produced it has been edited or deleted.
+ *
+ * Headed with the JOB's customer, never the card's: the Generic card has no
+ * customers, and a shared card has several.
  */
-function ratingNotes(
-  quote: Awaited<ReturnType<typeof quoteRateCard>>,
-  lines: QuoteLine[],
-  cardName: string,
-): string {
-  const head = `${quote.card.client.name} (${quote.serviceLevel?.name ?? 'no service level'})`;
+function ratingNotes(a: {
+  quote: CardQuote;
+  lines: QuoteLine[];
+  cardName: string;
+  customer: string;
+  /** Why the Generic card priced this job; null when the customer's own card did. */
+  viaGeneric: string | null;
+  distanceKm: number | null;
+  waits: { pickup: number | null; delivery: number | null };
+  waitMinutes: number | null;
+  terms: Terms | null;
+}): string {
+  const { quote } = a;
+  const head = `${a.customer} (${quote.serviceLevel?.name ?? 'no service level'})`;
   const route = `${quote.from?.zoneName ?? 'anywhere'} <> ${quote.to?.zoneName ?? 'unzoned'}`;
-  const body = lines
-    .filter((l) => l.amount !== 0)
-    .map((l) => `${l.label} = ${l.amount.toFixed(2)}${l.detail ? `  (${l.detail})` : ''}`);
-  return [head, route, `--- ${cardName} ---`, ...body, `Total = ${quote.total.toFixed(2)}`].join(
-    '\n',
-  );
+  const generic = a.viaGeneric ? [`Priced from the Generic rate card: ${a.viaGeneric}.`] : [];
+  const body = a.lines
+    .map((l) => noteFor(l, a.terms, a.distanceKm, a.waits, a.waitMinutes))
+    .filter((s): s is string => s !== null);
+  return [
+    head,
+    route,
+    `--- ${a.cardName} ---`,
+    ...generic,
+    ...body,
+    `Total = ${quote.total.toFixed(2)}`,
+  ].join('\n');
 }
 
 /**
@@ -863,6 +1076,14 @@ export function quotedJob(
       : l,
   );
 
+  const quotedTerms: Terms = {
+    freeKm: Number(q.freeKm),
+    ratePerKm: Number(q.ratePerKm),
+    freeWaitMinutes: Number(q.freeWaitMinutes),
+    waitRatePerMinute: Number(q.waitRatePerMinute),
+  };
+  const cardTerms = cardJob.cardTerms ?? null;
+
   const notes = [
     `Priced from quote ${q.ref} v${q.version} (by ${createdBy}).`,
     ...lines
@@ -881,6 +1102,11 @@ export function quotedJob(
     ok: true,
     problem: null,
     rateCardId: cardJob.rateCardId,
+    rateCardName: cardJob.rateCardName ?? null,
+    rateCardIsGeneric: cardJob.rateCardIsGeneric ?? false,
+    rateCardRevision: cardJob.rateCardRevision ?? null,
+    cardTerms,
+    quotedTerms,
     levyPct: r.levyPct,
     distanceKm: r.distanceKm,
     waitMinutes,
@@ -912,6 +1138,11 @@ function unpriceable(job: repo.InvoiceableRow, problem: string): PricedJob {
     ok: false,
     problem,
     rateCardId: null,
+    rateCardName: null,
+    rateCardIsGeneric: false,
+    rateCardRevision: null,
+    cardTerms: null,
+    quotedTerms: null,
     levyPct: 0,
     distanceKm: null,
     waitMinutes: null,

@@ -77,7 +77,7 @@ const previewCodes = (listId: string, zoneId: string, text: string) =>
 async function newCard(zoneListId: string, from: string, to: string): Promise<string> {
   const res = await api.post('/api/rate-cards').set(asAdmin()).send({
     name: unique('card'),
-    clientId: ref.clientId,
+    clientIds: [ref.clientId],
     zoneListId,
     validFrom: from,
     validTo: to,
@@ -271,14 +271,14 @@ describe('rate cards', () => {
 
     const res = await api.post('/api/rate-cards').set(asAdmin()).send({
       name: unique('overlap'),
-      clientId: ref.clientId,
+      clientIds: [ref.clientId],
       zoneListId: list,
       validFrom: '2031-06-01',
       validTo: '2032-06-01',
     });
 
     expect(res.status).toBe(409);
-    expect(res.body.error.message).toContain('already covers this customer');
+    expect(res.body.error.message).toContain('already has an active rate card for these dates');
   }, TIMEOUT);
 
   it('allows a card that starts the day after the last one ends', async () => {
@@ -291,7 +291,7 @@ describe('rate cards', () => {
     const list = await newList();
     const res = await api.post('/api/rate-cards').set(asAdmin()).send({
       name: unique('backwards'),
-      clientId: ref.clientId,
+      clientIds: [ref.clientId],
       zoneListId: list,
       validFrom: '2035-12-31',
       validTo: '2035-01-01',

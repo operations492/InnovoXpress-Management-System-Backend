@@ -155,7 +155,9 @@ async function clean() {
   console.log(`  removed ${jobs.count} consignment(s)`);
 
   if (client) {
-    await prisma.rateCard.deleteMany({ where: { clientId: client.id } });
+    await prisma.rateCard.deleteMany({
+      where: { clients: { some: { clientId: client.id } } },
+    });
     await prisma.client.delete({ where: { id: client.id } });
     console.log('  removed the rate card and the customer');
   }
@@ -261,7 +263,8 @@ async function main() {
   const card = await prisma.rateCard.create({
     data: {
       name: CARD_NAME,
-      clientId: client.id,
+      // Customers link through rate_card_clients; the trigger copies the dates.
+      clients: { create: [{ clientId: client.id }] },
       zoneListId: list.id,
       validFrom: new Date('2024-01-01'),
       validTo: new Date('2030-12-31'),

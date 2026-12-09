@@ -23,11 +23,21 @@ const minutes = z.coerce.number().int().min(0).max(100_000);
 /** numeric(5,2) — a percentage, 50 meaning 50%. Matched by a CHECK in the database. */
 const percent = z.coerce.number().min(0).max(100);
 
+/** A row id. */
+const id = z.string().min(1);
+
+/**
+ * A new card. Customers are optional — a card is a price book that any number
+ * of customers can share, and one may be drafted before anyone is put on it —
+ * and so is the zone list, which can be chosen later (rates and additional
+ * services cannot be written until it is). The Generic card is seeded by the
+ * database, never created here, so `isGeneric` is not a field.
+ */
 export const createRateCardSchema = z
   .object({
     name,
-    clientId: z.string().min(1),
-    zoneListId: z.string().min(1),
+    clientIds: z.array(id).max(200, 'Put at most 200 customers on a card at a time').optional(),
+    zoneListId: id.nullable().optional(),
     validFrom: z.coerce.date(),
     validTo: z.coerce.date(),
     memo: memo.optional(),
@@ -40,13 +50,15 @@ export const createRateCardSchema = z
   });
 
 /**
- * The zone list can still be changed while the card has no rates; the service
- * refuses once it does, because every stored route points into the old list.
+ * The zone list can still be changed — or cleared with null — while the card
+ * has no rates; the service refuses once it does, because every stored route
+ * points into the old list. Customers are added and removed one at a time on
+ * their own endpoints, and `isGeneric` can never be set by anyone.
  */
 export const updateRateCardSchema = z
   .object({
     name: name.optional(),
-    zoneListId: z.string().min(1).optional(),
+    zoneListId: id.nullable().optional(),
     validFrom: z.coerce.date().optional(),
     validTo: z.coerce.date().optional(),
     memo: memo.nullable().optional(),
@@ -147,6 +159,12 @@ export const serviceLevelParamSchema = z
 
 export const rateCardIdParamSchema = z.object({ id: z.string().min(1) }).strict();
 
+/** Put one customer on a card. */
+export const rateCardClientBodySchema = z.object({ clientId: id }).strict();
+
+/** Take one customer off a card. */
+export const rateCardClientParamSchema = z.object({ id: id, clientId: id }).strict();
+
 export const rateParamSchema = z
   .object({ id: z.string().min(1), rateId: z.string().min(1) })
   .strict();
@@ -167,6 +185,7 @@ export const listRatesQuerySchema = z
 
 export type CreateRateCardInput = z.infer<typeof createRateCardSchema>;
 export type UpdateRateCardInput = z.infer<typeof updateRateCardSchema>;
+export type RateCardClientBody = z.infer<typeof rateCardClientBodySchema>;
 export type PutRouteRateInput = z.infer<typeof putRouteRateSchema>;
 export type PutCardServicesInput = z.infer<typeof putCardServicesSchema>;
 export type ListCardServicesQuery = z.infer<typeof listCardServicesQuerySchema>;
