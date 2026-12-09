@@ -1032,6 +1032,100 @@ function manualRowsOf(line: { priceLines: repo.InvoiceLineRow['priceLines'] }) {
     }));
 }
 
+/** The working a hand edit writes on a row it typed; the PDF prints exactly these. */
+const HAND_MARKERS = new Set(['edited by hand', 'added by hand']);
+
+/**
+ * Whether a job still carries a hand change, judged only from what its line
+ * stores: the one rule a hand edit and a reprice share for `edited`.
+ *
+ * - A price line added by hand (`MANUAL`) remains.
+ * - A priced row still carries the marker a hand edit writes ("edited by hand"
+ *   over a priced row, "added by hand" for a carriage row the job did not
+ *   have) and is charged from neither side. Once typed over, the system's
+ *   price for the row is not kept anywhere, so only a reprice (or an admin's
+ *   card/quoted switch, which writes the side's working back) clears it.
+ * - A tax % typed for the line that is not the invoice's.
+ * - A levy % that is none of the priced levy %s the line stores. Only a
+ *   quoted job stores them (each side's); with none there is nothing to
+ *   compare with, and the caller has to say whether one was typed.
+ *
+ * Typed distance and waiting terms leave no trace here: they overwrite the
+ * very columns a reprice writes. The caller accounts for those too.
+ */
+function carriesHandChange(
+  rows: ReadonlyArray<{ kind: string; detail: string | null; source?: string | null }>,
+  rates: { taxPct: number | null; invoiceTaxPct: number; levyPct: number; pricedLevyPcts: Array<number | null> },
+): boolean {
+  if (rows.some((r) => r.kind === 'MANUAL')) return true;
+  const typed = rows.some(
+    (r) =>
+      r.kind !== 'LEVY' &&
+      r.kind !== 'TAX' &&
+      (r.source ?? null) === null &&
+      r.detail != null &&
+      HAND_MARKERS.has(r.detail),
+  );
+  if (typed) return true;
+  if (rates.taxPct !== null && round2(rates.taxPct) !== round2(rates.invoiceTaxPct)) return true;
+  const priced = rates.pricedLevyPcts.filter((p): p is number => p !== null);
+  return priced.length > 0 && !priced.some((p) => round2(p) === round2(rates.levyPct));
+}
+
+/** One price row as stored or about to be, for telling whether a save changed anything. */
+type RowLike = {
+  kind: string;
+  key: string;
+  label: string;
+  detail: string | null;
+  amount: Prisma.Decimal | number;
+  sortOrder: number;
+  editable: boolean;
+  cardAmount?: Prisma.Decimal | number | null;
+  quotedAmount?: Prisma.Decimal | number | null;
+  cardDetail?: string | null;
+  quotedDetail?: string | null;
+  source?: string | null;
+  reason?: string | null;
+  reasonBy?: string | null;
+};
+
+/**
+ * Whether two row sets carry the same priced and added rows. Levy and tax are
+ * left out: they are worked out again on every save (a first save may only
+ * reword them), and a change to their rates is caught on its own.
+ */
+function sameRows(a: readonly RowLike[], b: readonly RowLike[]): boolean {
+  const money = (d: Prisma.Decimal | number | null | undefined) => {
+    const n = optNum(d);
+    return n === null ? null : round2(n);
+  };
+  const print = (rows: readonly RowLike[]) =>
+    rows
+      .filter((r) => r.kind !== 'LEVY' && r.kind !== 'TAX')
+      .map((r) =>
+        JSON.stringify([
+          r.kind,
+          r.key,
+          r.label,
+          r.detail ?? null,
+          money(r.amount),
+          r.sortOrder,
+          r.editable ?? null,
+          money(r.cardAmount),
+          money(r.quotedAmount),
+          r.cardDetail ?? null,
+          r.quotedDetail ?? null,
+          r.source ?? null,
+          r.reason ?? null,
+          r.reasonBy ?? null,
+        ]),
+      )
+      .sort()
+      .join('\n');
+  return print(a) === print(b);
+}
+
 /**
  * Override one job's carriage amounts, its manual lines, or its levy and tax
  * RATES.
@@ -1317,6 +1411,49 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
     rebuilt.push(taxRowOf(taxPct, subTotal, taxAmount, oldTax ? num(oldTax.cardAmount) : null));
   }
 
+  /*
+   * `edited`: does the job still carry a hand change once this is saved? A
+   * save that changes nothing leaves the flag exactly as it was. Otherwise the
+   * saved line is judged by `carriesHandChange`, plus the two hand changes
+   * that leave no trace — typed distance/waiting terms, and a levy % typed on
+   * a job that stores no priced levy % — which keep the line edited until a
+   * reprice: typed in this save, or (an earlier `edited` that nothing stored
+   * explains) in an earlier one.
+   */
+  const invoiceTaxPct = Number(row.taxPct);
+  const storedTaxPct = optNum(line.taxPct);
+  const pricedLevyPcts = quoted
+    ? [optNum(line.cardLevyPct), optNum(line.quotedLevyPct) ?? storedLevyPct]
+    : [];
+  const storedTerms = rateTermsOf(line);
+  const termsTyped = sentSides.some((s) => {
+    const was = storedTerms[s];
+    const t = terms[s]!;
+    return !(
+      was !== null &&
+      was.freeKm === t.freeKm &&
+      was.ratePerKm === t.ratePerKm &&
+      was.freeWaitMinutes === t.freeWaitMinutes &&
+      was.waitRatePerMinute === t.waitRatePerMinute
+    );
+  });
+  const taxTyped = input.taxPct !== undefined && !unchanged(lineTaxPct(line, row.taxPct), input.taxPct);
+  const changed = termsTyped || levyTyped || taxTyped || !sameRows(line.priceLines, rebuilt);
+  const tracelessBefore =
+    line.edited &&
+    !carriesHandChange(line.priceLines, {
+      taxPct: storedTaxPct,
+      invoiceTaxPct,
+      levyPct: storedLevyPct,
+      pricedLevyPcts,
+    });
+  const edited = changed
+    ? carriesHandChange(rebuilt, { taxPct: input.taxPct ?? storedTaxPct, invoiceTaxPct, levyPct, pricedLevyPcts }) ||
+      termsTyped ||
+      (levyTyped && pricedLevyPcts.length === 0) ||
+      tracelessBefore
+    : line.edited;
+
   const saved = await repo.replaceLinePrices(
     lineId,
     line.updatedAt,
@@ -1332,7 +1469,7 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
       levyAmount,
       taxAmount,
       grandTotal,
-      edited: true,
+      edited,
     },
     rebuilt,
   );
@@ -1629,8 +1766,14 @@ async function repriceCore(
       // With its warnings, as when the line was added ("the picked quote was
       // not found, so the current one priced it" must not be thrown away).
       ratingNotes: notesOf(p),
-      // Still edited while lines added by hand survive; clean only when none do.
-      edited: manual.length > 0,
+      // Judged as a hand edit judges it: the rates are the system's again and no
+      // priced row is typed, so only kept lines added by hand leave it edited.
+      edited: carriesHandChange(rows, {
+        taxPct: null,
+        invoiceTaxPct: Number(row.taxPct),
+        levyPct: money.levyPct,
+        pricedLevyPcts: [money.levyPct],
+      }),
       // The system's tax % again, not one typed for the line.
       taxPct: null,
       priceSource: newSource,

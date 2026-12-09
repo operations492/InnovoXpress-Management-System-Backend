@@ -531,6 +531,78 @@ describe('price lines added by hand survive a reprice', () => {
     expect(addedRows()).toEqual([]);
     // Base 140, levy 10% = 14; 140 + 15 + 14 = 169; tax 16.90.
     expect(savedData()).toMatchObject({ baseAmount: 140, serviceAmount: 15, levyAmount: 14, taxAmount: 16.9, grandTotal: 185.9 });
+    // The base typed earlier is still a hand change, so the line stays edited.
+    expect(savedData()).toMatchObject({ edited: true });
+  });
+});
+
+describe('editLine — edited only while a hand change remains', () => {
+  const added = [
+    row({ kind: 'MANUAL', key: 'manual:0', label: 'Pallet wrap', detail: 'added by hand', amount: 25, sortOrder: 500 }),
+    row({ kind: 'MANUAL', key: 'manual:1', label: 'Extra stop', detail: 'added by hand', amount: 12.5, sortOrder: 501 }),
+  ];
+  /** A card job whose base is the card's own (100) unless `base` says otherwise. */
+  const lineWith = (over: { edited: boolean; base?: ReturnType<typeof row>; manual?: unknown[] }) =>
+    cardLine({
+      edited: over.edited,
+      levyPct: 10,
+      priceLines: [
+        over.base ?? row({ kind: 'BASE', key: 'base', label: 'Base rate', amount: 100, sortOrder: 0 }),
+        row({ kind: 'SERVICE', key: 'service:TG', label: 'Tailgate', amount: 15, sortOrder: 3 }),
+        ...(over.manual ?? added),
+        row({ kind: 'LEVY', key: 'levy', label: 'Levy 10%', amount: 10, sortOrder: 900, editable: false }),
+        row({ kind: 'TAX', key: 'tax', label: 'Tax', amount: 16.25, sortOrder: 950, editable: false }),
+      ],
+    });
+  const typedBase = (amount: number) =>
+    row({ kind: 'BASE', key: 'base', label: 'Base rate', detail: 'edited by hand', amount, sortOrder: 0 });
+
+  beforeEach(() => {
+    vi.mocked(repo.findInvoiceById).mockResolvedValue({ ...invoice(), taxPct: 10 } as never);
+  });
+
+  it('removing the only added lines clears it', async () => {
+    vi.mocked(repo.findLine).mockResolvedValue(lineWith({ edited: true }) as never);
+    await editLine('inv1', 'l1', { manualLines: [] } as never);
+
+    expect(savedRows().some((r) => r.key.startsWith('manual:'))).toBe(false);
+    expect(savedData()).toMatchObject({ serviceAmount: 15, edited: false });
+  });
+
+  it('removing the added lines keeps it while a typed base remains', async () => {
+    vi.mocked(repo.findLine).mockResolvedValue(lineWith({ edited: true, base: typedBase(140) }) as never);
+    await editLine('inv1', 'l1', { manualLines: [] } as never);
+
+    expect(savedData()).toMatchObject({ baseAmount: 140, edited: true });
+  });
+
+  it('a base typed back to the card price still reads as typed: the card price was not kept', async () => {
+    // A card job stores no system price for a row once it is typed over, so
+    // 100 cannot be told from any other typed amount; a Reprice clears it.
+    vi.mocked(repo.findLine).mockResolvedValue(lineWith({ edited: true, base: typedBase(140), manual: [] }) as never);
+    await editLine('inv1', 'l1', { baseAmount: 100 } as never);
+
+    expect(byKey('base')).toMatchObject({ amount: 100, detail: 'edited by hand' });
+    expect(savedData()).toMatchObject({ edited: true });
+  });
+
+  it('a save that changes nothing leaves the flag as it was, either way', async () => {
+    vi.mocked(repo.findLine).mockResolvedValue(lineWith({ edited: true }) as never);
+    await editLine('inv1', 'l1', {} as never);
+    expect(savedData()).toMatchObject({ edited: true });
+
+    vi.mocked(repo.replaceLinePrices).mockClear();
+    // Inconsistent on purpose (added lines, yet not edited): a no-op must not "fix" it.
+    vi.mocked(repo.findLine).mockResolvedValue(lineWith({ edited: false }) as never);
+    await editLine('inv1', 'l1', { manualLines: [{ label: 'Pallet wrap', amount: 25 }, { label: 'Extra stop', amount: 12.5 }] } as never);
+    expect(savedData()).toMatchObject({ edited: false });
+  });
+
+  it('a tax % typed back to the invoice rate clears it', async () => {
+    vi.mocked(repo.findLine).mockResolvedValue({ ...lineWith({ edited: true, manual: [] }), taxPct: 20 } as never);
+    await editLine('inv1', 'l1', { taxPct: 10 } as never);
+
+    expect(savedData()).toMatchObject({ taxPct: 10, edited: false });
   });
 });
 

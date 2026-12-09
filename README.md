@@ -938,8 +938,8 @@ keeps both sides (`cardAmount` / `quotedAmount` and their working) and which one
     too). **Only rates are typed, never a total**: levy, tax, sub total and grand total amounts stay
     computed. Like any hand edit these mark the line edited, and a Reprice, a version pick or "Use
     rate card price" puts the system rates back (the tax % back to the invoice's). All three **keep
-    added (`MANUAL`) price lines** as they are, totalled as an edit does (not levied, but taxed), and
-    the line stays `edited` while any survive.
+    added (`MANUAL`) price lines** as they are, totalled as an edit does (not levied, but taxed).
+    `edited` is stored only while a hand change remains (`carriesHandChange`); a no-op save keeps it.
 - **"N price changes"** (`priceChangeCount` on the list, a quote banner on the detail) counts quoted
   rows charged from the quote that carry a change reason; hand-edited rows (`source` null) are not
   counted.
