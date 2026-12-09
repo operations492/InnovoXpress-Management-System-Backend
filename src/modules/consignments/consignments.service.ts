@@ -819,8 +819,12 @@ export async function updateConsignment(
  *
  * Empty, with the reason, when neither card is in force: offering charges
  * nobody has agreed a price for is how a job gets billed at zero.
+ *
+ * A card prices each service per service level, so `services` holds only the
+ * rows for `serviceLevelId` — one price per service. With no level chosen yet
+ * no card price applies, and `services` is empty.
  */
-export async function listServicesForClient(clientId: string) {
+export async function listServicesForClient(clientId: string, serviceLevelId: string | null = null) {
   const client = await repo.findClientById(clientId);
   if (!client) throw AppError.notFound('Client not found');
 
@@ -845,13 +849,15 @@ export async function listServicesForClient(clientId: string) {
   return {
     rateCard: { id: card.id, name: card.name },
     problem: null,
-    services: card.services.map((s) => ({
-      id: s.additionalService.id,
-      name: s.additionalService.name,
-      // The card's own price when there is one, else the catalogue's.
-      rate: Number(s.rate ?? s.additionalService.defaultRate ?? 0),
-      override: s.rate !== null,
-    })),
+    services: card.services
+      .filter((s) => serviceLevelId !== null && s.serviceLevelId === serviceLevelId)
+      .map((s) => ({
+        id: s.additionalService.id,
+        name: s.additionalService.name,
+        // The card's own price when there is one, else the catalogue's.
+        rate: Number(s.rate ?? s.additionalService.defaultRate ?? 0),
+        override: s.rate !== null,
+      })),
     /*
      * Each level once, in catalogue order. A card holds one rate per level per
      * freight item per zone, so the same level appears many times in `rates`.

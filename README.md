@@ -1108,6 +1108,10 @@ network call, and a pre-flight read rejects a wrong status before the upload sta
   4. Generic fails too, is switched off or is missing → exactly the old behaviour, with the
      customer's own outcome.
   An invalid postcode and missing data (no postcode, no service level) never fall back.
+- **The consignment form's charge list.** `GET /api/consignments/services/:clientId` takes an optional
+  `?serviceLevelId=` (an empty value is a 400, any other query key too) and returns only that level's
+  card prices, one row per service, and none until a level is given; `rateCard` and `serviceLevels`
+  are unchanged.
 - **Card revision.** `rate_cards.revision` is bumped by triggers whenever a price could change: any
   write to `route_rates` or `rate_card_services`; a change to the card's `levyPct`, `zoneListId`,
   `validFrom`, `validTo`, `active` or `currency`; any write to `zones` or `zone_postal_rules` (every

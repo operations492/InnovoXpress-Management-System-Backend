@@ -13,7 +13,10 @@ import {
   updateConsignmentSchema,
 } from '../../schemas/consignment.schema.js';
 import podRoutes from '../pod/pod.routes.js';
-import { listConsignmentsQuerySchema } from '../../schemas/query.schema.js';
+import {
+  listConsignmentsQuerySchema,
+  servicesForClientQuerySchema,
+} from '../../schemas/query.schema.js';
 import {
   driverRouteQuerySchema,
   nearestDriversQuerySchema,
@@ -65,10 +68,14 @@ router.post(
  * It lives here rather than under /api/clients because the question is asked
  * while logging an order, and the answer depends on the rate card in force
  * today — nothing a client record knows on its own.
+ *
+ * `?serviceLevelId=` picks the level whose card prices are listed; without it
+ * the list is empty, because prices differ per level.
  */
 router.get(
   '/services/:clientId',
   requireMinRole('operator'),
+  validate(servicesForClientQuerySchema, 'query'),
   controller.servicesForClient,
 );
 

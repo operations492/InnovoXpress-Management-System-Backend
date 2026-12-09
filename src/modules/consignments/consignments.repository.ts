@@ -205,6 +205,8 @@ const cardServicesSelect = {
     orderBy: { additionalService: { sortOrder: 'asc' } },
     select: {
       rate: true,
+      // A card prices each service per level, so the service picks one level's rows.
+      serviceLevelId: true,
       additionalService: { select: { id: true, name: true, defaultRate: true } },
     },
   },
