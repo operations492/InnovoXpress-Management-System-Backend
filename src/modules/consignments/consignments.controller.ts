@@ -8,7 +8,7 @@ import { previewBillableDistance } from './consignments.distance.js';
 
 function actorOf(req: Request): service.Actor {
   if (!req.user) throw AppError.unauthorized();
-  return { id: req.user.id, email: req.user.email };
+  return { id: req.user.id, email: req.user.email, role: req.user.role };
 }
 
 /**

@@ -311,6 +311,17 @@ export function findDriverById(id: string) {
   });
 }
 
+/**
+ * The driver's latest fix, for the arrival geofence. Read here rather than via
+ * the locations module (no new cross-module import), the same way pod does.
+ */
+export function findDriverFix(driverId: string) {
+  return prisma.driverPosition.findUnique({
+    where: { driverId },
+    select: { lat: true, lng: true, accuracyM: true, recordedAt: true },
+  });
+}
+
 /* ------------------------------------------------------------------- writes */
 
 /**

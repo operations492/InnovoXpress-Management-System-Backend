@@ -3,13 +3,17 @@ import * as authService from './auth.service.js';
 import { AppError } from '../../utils/httpError.js';
 import type { PushTokenBody } from '../../schemas/push.schema.js';
 import { BUSINESS_TIME_ZONE } from '../../utils/businessTime.js';
+import { env } from '../../config/env.js';
 
 export async function me(req: Request, res: Response) {
   if (!req.user) throw AppError.unauthorized();
   const user = await authService.me(req.user.id);
   // Both apps read this once at sign-in and show and accept every time in it,
   // so a phone or PC set to another zone still shows Toronto time.
-  res.status(200).json({ user, timeZone: BUSINESS_TIME_ZONE });
+  // arrivalRadiusM: the driver app shows how close it must be to mark arrival.
+  res
+    .status(200)
+    .json({ user, timeZone: BUSINESS_TIME_ZONE, arrivalRadiusM: env.ARRIVAL_RADIUS_M });
 }
 
 export async function setPushToken(req: Request, res: Response) {

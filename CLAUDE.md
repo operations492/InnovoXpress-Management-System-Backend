@@ -112,6 +112,13 @@ travelling/arrived steps), or `POD` (uploading proof).
 
 - `PATCH /api/consignments/:id/status` accepts only the four manual targets. The Zod schema rejects
   `PICKED_UP` and `DELIVERED` outright, and the service checks the gate again.
+- **Arrival geofence.** A **driver** may set `AT_PICKUP` / `AT_DELIVERY` only when their
+  `driver_positions` fix is newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (300 m,
+  + up to 100 m of fix accuracy, never over 500 m) of the sender / receiver pin; otherwise **422**
+  `ARRIVAL_TOO_FAR` / `ARRIVAL_NO_FIX` / `ARRIVAL_NO_PIN` (checked after the 409 transition gate).
+  Operators and admins are never fenced — dispatch is the backup — and the tracking-event note
+  records either `Arrived 120 m from pickup (±15 m GPS)` or `Marked by dispatch — driver was … away`.
+  The pure rule is `arrivalVerdict` in `src/utils/geo.ts`.
 - `PICKED_UP` and `DELIVERED` happen only inside the proof-upload transaction, so the status and the
   stored proof can never disagree.
 - An order is **editable** only while `UNASSIGNED` or `ASSIGNED`. Once it has physically moved it is

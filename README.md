@@ -194,7 +194,7 @@ All paths below are prefixed `/api` unless stated. All require `authenticate` un
 | Method | Path | Who | Returns |
 |---|---|---|---|
 | GET | `/health` (no prefix, no auth) | anyone | `{ status: "ok" }` after `SELECT 1` |
-| GET | `/auth/me` | any signed-in user | `{ user, timeZone }` — profile + driver row (see §3), and the business's IANA zone, which both apps adopt at sign-in |
+| GET | `/auth/me` | any signed-in user | `{ user, timeZone, arrivalRadiusM }` — profile + driver row (see §3), the business's IANA zone, which both apps adopt at sign-in, and the arrival geofence radius in metres |
 
 ### 4.2 Reference — `GET /reference` (operator+)
 
@@ -363,6 +363,12 @@ over budget → `available: false`; any other error is a 500.
 **Status change** — `PATCH /:id/status` `{ status, note? (≤500) }`, `status` ∈ `EN_ROUTE_TO_PICKUP`,
 `AT_PICKUP`, `EN_ROUTE_TO_DELIVERY`, `AT_DELIVERY`. Compare-and-swap on the expected current status;
 if another caller moved it first → 409. Writes a tracking event.
+**Arrival geofence**: when a **driver** sets `AT_PICKUP` / `AT_DELIVERY`, their `driver_positions` fix
+must be newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (+ up to 100 m of fix accuracy,
+never over 500 m) of the sender / receiver pin, else **422** `ARRIVAL_TOO_FAR` (details `{ distanceM,
+allowedM }`), `ARRIVAL_NO_FIX` or `ARRIVAL_NO_PIN`, checked after the 409 transition gate. Operators
+and admins are never fenced. The event note gains `Arrived 120 m from pickup (±15 m GPS)` (driver) or
+`Marked by dispatch — driver was 2.3 km away (fix 4 min old)` (dispatch), joined to any typed note with ` · `.
 
 **Assign** — `POST /:id/assign` `{ driverId, note? }`. Driver must exist and be active (400) and **on
 shift (409: "must clock on before taking new work")**. Allowed from `UNASSIGNED` (fresh; stamps
@@ -1191,6 +1197,7 @@ phone set to another zone still shows Toronto time. Switching the business to Pa
 | `LOCATION_RETENTION_DAYS` | `7` | reported in the trail response; the cron job hard-codes 7 |
 | `POSITION_LIVE_SECONDS` | `120` | how recent a ping must be to count as live |
 | `HISTORY_MIN_MOVE_M` | `15` | metres a driver must move before a ping is kept as history |
+| `ARRIVAL_RADIUS_M` | `300` | arrival geofence radius for drivers (int, max 500); returned by `/auth/me` |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |
 | `GOOGLE_ROUTES_TRAFFIC` | `TRAFFIC_AWARE` | `TRAFFIC_UNAWARE` is cheapest, `TRAFFIC_AWARE_OPTIMAL` costs materially more for a marginal gain |
