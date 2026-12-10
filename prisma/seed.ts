@@ -585,6 +585,11 @@ async function main() {
   await prisma.user.deleteMany();
   await prisma.driver.deleteMany();
   await prisma.client.deleteMany();
+  // Card prices name a service level (Restrict), and the Generic card cannot be
+  // deleted (prisma/sql/sharedRateCards.sql), so clear the prices instead; the
+  // card and its zones survive a reseed.
+  await prisma.rateCardService.deleteMany();
+  await prisma.routeRate.deleteMany();
   await prisma.serviceLevel.deleteMany();
   await wipeAuthUsers();
   console.log('✓ wiped');

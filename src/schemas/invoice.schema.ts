@@ -141,6 +141,21 @@ export const updateInvoiceSchema = z
 export const addLinesSchema = z.object({ consignmentIds: ids }).strict();
 
 /**
+ * One side's distance and waiting terms for one job: the free kilometres, the
+ * rate per km, the free waiting minutes and the rate per minute. All four are
+ * required. A side is replaced whole, so its distance and waiting rows are
+ * always worked out from one consistent set.
+ */
+const termsInput = z
+  .object({
+    freeKm: z.number().finite().min(0).max(10_000),
+    ratePerKm: z.number().finite().min(0).max(1000),
+    freeWaitMinutes: z.number().int().min(0).max(1440),
+    waitRatePerMinute: z.number().finite().min(0).max(100),
+  })
+  .strict();
+
+/**
  * Editing one job's money.
  *
  * The base-side amounts can be set, and so can the levy and tax PERCENTAGES —
@@ -186,6 +201,18 @@ export const editLineSchema = z
           .strict(),
       )
       .max(20)
+      .optional(),
+    /**
+     * The distance and waiting terms for this job, per side: `card` (the rate
+     * card's side, which is the job's own price when it is not quoted) and
+     * `quote` (a quoted job only; 400 otherwise). The side's Distance and
+     * Waiting rows are worked out again from them, and they win over a
+     * `distanceAmount` / `waitingAmount` sent in the same body. A Reprice puts
+     * the card's and quote's own terms back.
+     */
+    rateTerms: z
+      .object({ card: termsInput.optional(), quote: termsInput.optional() })
+      .strict()
       .optional(),
   })
   .strict();
@@ -252,6 +279,7 @@ export type UpdateInvoiceInput = z.infer<typeof updateInvoiceSchema>;
 export type BillToOverrideInput = z.infer<typeof billToOverrideSchema>;
 export type AddLinesInput = z.infer<typeof addLinesSchema>;
 export type EditLineInput = z.infer<typeof editLineSchema>;
+export type RateTermsInput = z.infer<typeof termsInput>;
 export type ListInvoicesQuery = z.infer<typeof listInvoicesQuerySchema>;
 export type UpdateFinanceSettingsInput = z.infer<typeof updateFinanceSettingsSchema>;
 export type SendInvoiceInput = z.infer<typeof sendInvoiceSchema>;

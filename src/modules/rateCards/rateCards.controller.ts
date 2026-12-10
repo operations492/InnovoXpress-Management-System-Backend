@@ -29,6 +29,19 @@ export const quote = asyncHandler(async (req, res) => {
   res.status(200).json(await service.quoteRateCard(req.params.id as string, req.body));
 });
 
+/* -------------------------------------------------------------- customers */
+
+export const addClient = asyncHandler(async (req, res) => {
+  const { clientId } = req.body as { clientId: string };
+  res.status(201).json(await service.addClientToCard(req.params.id as string, clientId));
+});
+
+export const removeClient = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(await service.removeClientFromCard(req.params.id as string, req.params.clientId as string));
+});
+
 /* ------------------------------------------------------------------ rates */
 
 export const listRates = asyncHandler(async (req, res) => {

@@ -10,6 +10,8 @@ import {
   putCardServicesSchema,
   putRouteRateSchema,
   quoteSchema,
+  rateCardClientBodySchema,
+  rateCardClientParamSchema,
   rateCardIdParamSchema,
   rateParamSchema,
   serviceLevelParamSchema,
@@ -38,6 +40,27 @@ router.patch(
   controller.update,
 );
 router.delete('/:id', requireMinRole('admin'), validate(rateCardIdParamSchema, 'params'), controller.remove);
+
+/*
+ * Customers on a card. A card is shared: customers are linked to it rather than
+ * owning it. Linking is refused when the customer already has another active
+ * card for overlapping dates, and the Generic card takes no customers at all —
+ * it is the fallback for everyone without a match. Both answer with the card,
+ * so the editor can redraw its customer list from the response.
+ */
+router.post(
+  '/:id/clients',
+  requireMinRole('admin'),
+  validate(rateCardIdParamSchema, 'params'),
+  validate(rateCardClientBodySchema),
+  controller.addClient,
+);
+router.delete(
+  '/:id/clients/:clientId',
+  requireMinRole('admin'),
+  validate(rateCardClientParamSchema, 'params'),
+  controller.removeClient,
+);
 
 /*
  * What a job would cost on this card. A POST because the question has a body,

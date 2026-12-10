@@ -113,8 +113,10 @@ model Client {
   consignments  Consignment[]
   orderCounters OrderCounter[]
 
-  rateCards RateCard[]
-  invoices  Invoice[]
+  /// The rate cards that price this customer - through the link table, since
+  /// one card may be shared by many customers. See RateCardClient.
+  rateCardLinks RateCardClient[]
+  invoices      Invoice[]
 
   @@map("clients")
 }
@@ -1152,18 +1154,24 @@ model ZoneMapShape {
   @@map("zone_map_shapes")
 }
 
-/// A customer's price book over one zone list, for one window of dates.
+/// A price book over one zone list, for one window of dates.
 ///
-/// One customer per card. Two cards for the same customer may not overlap in
-/// time, so "what did this customer pay that day" has exactly one answer.
+/// Shared: one card may price many customers (RateCardClient). A customer may
+/// still have only one ACTIVE card on any day, so "what did this customer pay
+/// that day" has exactly one answer - an exclusion constraint on the link table
+/// (prisma/sql/sharedRateCards.sql). Exactly one card is the Generic card: it
+/// has no customers and prices any job its customer's own card cannot.
 model RateCard {
-  id       String @id @default(cuid())
-  name     String
-  clientId String
-  client   Client @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  id   String @id @default(cuid())
+  name String
 
-  zoneListId String
-  zoneList   ZoneList @relation(fields: [zoneListId], references: [id], onDelete: Restrict)
+  /// The customers this card prices. Empty for the Generic card, always.
+  clients RateCardClient[]
+
+  /// Null until a list is chosen. A card with no zone list matches no postcode,
+  /// and rates or services cannot be added to it until it has one.
+  zoneListId String?
+  zoneList   ZoneList? @relation(fields: [zoneListId], references: [id], onDelete: Restrict)
 
   validFrom DateTime @db.Date
   validTo   DateTime @db.Date
@@ -1178,6 +1186,14 @@ model RateCard {
   // After-hours times are not set per card: each service level's After Hour
   // Charge row carries its own (RateCardService, prisma/sql/ratingV3.sql).
 
+  /// The one fallback card. Seeded by SQL, at most one (partial unique index),
+  /// never deletable and never flipped either way (DB triggers).
+  isGeneric Boolean @default(false)
+  /// Bumped by DB triggers whenever this card's prices could have changed: its
+  /// rates, services, levy, zone list, dates, active flag or currency, or the
+  /// zones and postcodes of its zone list. Never written by application code.
+  revision  Int     @default(1)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -1186,8 +1202,30 @@ model RateCard {
   /// SetNull, not Cascade: deleting a card must never delete invoice history.
   invoiceLines InvoiceLine[]
 
-  @@index([clientId, active])
   @@map("rate_cards")
+}
+
+/// One customer priced by one rate card.
+///
+/// validFrom / validTo / active are copies of the card's own, kept in step by DB
+/// triggers (prisma/sql/sharedRateCards.sql) so "one active card per customer
+/// per day" can be an exclusion constraint on this table. Application code never
+/// sets them: create a link with just { rateCardId, clientId }.
+model RateCardClient {
+  rateCardId String
+  rateCard   RateCard @relation(fields: [rateCardId], references: [id], onDelete: Cascade)
+  clientId   String
+  client     Client   @relation(fields: [clientId], references: [id], onDelete: Restrict)
+
+  validFrom DateTime? @db.Date
+  validTo   DateTime? @db.Date
+  active    Boolean   @default(true)
+
+  createdAt DateTime @default(now())
+
+  @@id([rateCardId, clientId])
+  @@index([clientId])
+  @@map("rate_card_clients")
 }
 
 /// The five numbers for one exact combination: card + service level + freight
@@ -1394,6 +1432,9 @@ model InvoiceLine {
   /// is ever read back through it to re-derive a price.
   rateCardId String?
   rateCard   RateCard? @relation(fields: [rateCardId], references: [id], onDelete: SetNull)
+  /// rate_cards.revision when this line was priced. Once the card's revision
+  /// moves on, the line reads as "card changed since". Null on older lines.
+  cardRevision Int?
 
   /// Snapshot, so the printed "Levy 27.5%" label is reproducible years later.
   levyPct Decimal @default(0) @db.Decimal(5, 2)
@@ -1436,6 +1477,16 @@ model InvoiceLine {
   quotedGrandTotal      Decimal? @db.Decimal(12, 2)
   cardFreeWaitMinutes   Int?
   quotedFreeWaitMinutes Int?
+
+  /// Each side's distance and waiting terms, as priced or as typed on the
+  /// invoice. Card side: every line a card priced; quoted side: quoted jobs
+  /// only. The free waiting minutes are the columns above. Reprice rewrites them.
+  cardFreeKm              Decimal? @db.Decimal(10, 2)
+  cardRatePerKm           Decimal? @db.Decimal(12, 4)
+  cardWaitRatePerMinute   Decimal? @db.Decimal(12, 4)
+  quotedFreeKm            Decimal? @db.Decimal(10, 2)
+  quotedRatePerKm         Decimal? @db.Decimal(12, 4)
+  quotedWaitRatePerMinute Decimal? @db.Decimal(12, 4)
 
   /// An admin's choice of what prices this line, kept so Reprice and the PDF
   /// keep using it. pickedQuoteId is the quote version chosen; null means the

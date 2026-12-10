@@ -15,8 +15,10 @@
 
 /* ------------------------------------------------------------ extension */
 
--- The overlap rule below compares a text column with `=` inside a GiST index,
--- which needs btree_gist. Supabase keeps extensions in their own schema.
+-- sharedRateCards.sql needs btree_gist: its rate_card_clients_no_overlap
+-- exclusion constraint compares "clientId" with `=` inside a GiST index. It is
+-- created here because this file runs first. Supabase keeps extensions in
+-- their own schema.
 CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA extensions;
 
 /* ----------------------------------------------------------- rate cards */
@@ -33,17 +35,7 @@ DO $$ BEGIN
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
 
--- Two ACTIVE cards for one customer may not cover the same day. The service
--- checks first so the operator is told which card is in the way; this is the
--- guarantee behind that message.
-DO $$ BEGIN
-  ALTER TABLE public.rate_cards
-    ADD CONSTRAINT rate_cards_no_overlap EXCLUDE USING gist (
-      "clientId" WITH =,
-      daterange("validFrom", "validTo", '[]') WITH &&
-    ) WHERE (active);
-EXCEPTION WHEN duplicate_object OR duplicate_table THEN NULL;
-END $$;
+-- The one-active-card-per-customer-per-day rule moved to sharedRateCards.sql (rate_card_clients_no_overlap).
 
 DO $$ BEGIN
   ALTER TABLE public.route_rates

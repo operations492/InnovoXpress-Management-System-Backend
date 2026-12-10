@@ -38,3 +38,15 @@ export const listConsignmentsQuerySchema = z
   .strict();
 
 export type ListConsignmentsQuery = z.infer<typeof listConsignmentsQuerySchema>;
+
+/**
+ * GET /api/consignments/services/:clientId?serviceLevelId=… — the level whose
+ * card prices the consignment form shows. Optional: without it the list is
+ * empty. ServiceLevel ids are cuids, so a bounded non-empty string; an empty
+ * `serviceLevelId=` is a 400 rather than silently meaning "no level".
+ */
+export const servicesForClientQuerySchema = z
+  .object({ serviceLevelId: z.string().min(1).max(64).optional() })
+  .strict();
+
+export type ServicesForClientQuery = z.infer<typeof servicesForClientQuerySchema>;

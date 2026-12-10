@@ -5,7 +5,6 @@ import { dayOf, endOfBusinessDay, startOfBusinessDay } from '../../utils/busines
 export const cardSelect = {
   id: true,
   name: true,
-  clientId: true,
   zoneListId: true,
   validFrom: true,
   validTo: true,
@@ -13,9 +12,15 @@ export const cardSelect = {
   active: true,
   memo: true,
   levyPct: true,
+  isGeneric: true,
+  revision: true,
   createdAt: true,
   updatedAt: true,
-  client: { select: { id: true, name: true, code: true } },
+  /** The customers sharing this card, by name. The Generic card has none. */
+  clients: {
+    select: { client: { select: { id: true, name: true, code: true } } },
+    orderBy: [{ client: { name: 'asc' } }],
+  },
   zoneList: { select: { id: true, name: true } },
   _count: { select: { rates: true } },
 } satisfies Prisma.RateCardSelect;
@@ -41,10 +46,11 @@ export type RateRow = Prisma.RouteRateGetPayload<{ select: typeof rateSelect }>;
 
 /* ------------------------------------------------------------------ cards */
 
+/** Every card, or only the cards one customer is on (through the link table). */
 export function listCards(clientId: string | undefined, includeInactive: boolean): Promise<CardRow[]> {
   return prisma.rateCard.findMany({
     where: {
-      ...(clientId ? { clientId } : {}),
+      ...(clientId ? { clients: { some: { clientId } } } : {}),
       ...(includeInactive ? {} : { active: true }),
     },
     select: cardSelect,
@@ -57,32 +63,75 @@ export function findCardById(id: string): Promise<CardRow | null> {
 }
 
 /**
- * Another active card for the same customer whose dates touch these.
+ * Another active card this customer is on whose dates touch these, other than
+ * `exceptCardId`.
  *
- * Inclusive on both ends, matching the exclusion constraint in the database:
- * a card ending on the 31st and one starting on the 31st overlap on that day,
- * and "which price applied" must never have two answers.
+ * Inclusive on both ends, matching the exclusion constraint on
+ * rate_card_clients: a card ending on the 31st and one starting on the 31st
+ * overlap on that day, and "which price applied" must never have two answers.
  */
 export function findOverlappingCard(
   clientId: string,
   validFrom: Date,
   validTo: Date,
-  exceptId?: string,
+  exceptCardId?: string,
 ) {
   return prisma.rateCard.findFirst({
     where: {
-      clientId,
+      clients: { some: { clientId } },
       active: true,
       validFrom: { lte: validTo },
       validTo: { gte: validFrom },
-      ...(exceptId ? { id: { not: exceptId } } : {}),
+      ...(exceptCardId ? { id: { not: exceptCardId } } : {}),
     },
     select: { id: true, name: true, validFrom: true, validTo: true },
+    orderBy: [{ validFrom: 'asc' }, { name: 'asc' }],
   });
 }
 
-export function createCard(data: Prisma.RateCardUncheckedCreateInput): Promise<CardRow> {
-  return prisma.rateCard.create({ data, select: cardSelect });
+/**
+ * The first of these customers who is already on another active card whose
+ * dates touch these — the customer and that card — or null when none is. One
+ * query for a whole card's worth of customers rather than one per customer.
+ */
+export function findOverlappingLink(
+  clientIds: string[],
+  validFrom: Date,
+  validTo: Date,
+  exceptCardId?: string,
+) {
+  return prisma.rateCardClient.findFirst({
+    where: {
+      clientId: { in: clientIds },
+      ...(exceptCardId ? { rateCardId: { not: exceptCardId } } : {}),
+      rateCard: { active: true, validFrom: { lte: validTo }, validTo: { gte: validFrom } },
+    },
+    select: {
+      client: { select: { id: true, name: true } },
+      rateCard: { select: { id: true, name: true, validFrom: true, validTo: true } },
+    },
+    orderBy: [{ client: { name: 'asc' } }],
+  });
+}
+
+/**
+ * Create a card and put these customers on it, in one statement. A link row is
+ * written with its two ids only: the database copies the card's dates and
+ * active flag onto it.
+ */
+export function createCard(
+  data: Omit<Prisma.RateCardUncheckedCreateInput, 'clients'>,
+  clientIds: string[] = [],
+): Promise<CardRow> {
+  return prisma.rateCard.create({
+    data: {
+      ...data,
+      ...(clientIds.length > 0
+        ? { clients: { create: clientIds.map((clientId) => ({ clientId })) } }
+        : {}),
+    },
+    select: cardSelect,
+  });
 }
 
 export function updateCard(id: string, data: Prisma.RateCardUpdateInput): Promise<CardRow> {
@@ -93,17 +142,61 @@ export function deleteCard(id: string) {
   return prisma.rateCard.delete({ where: { id }, select: { id: true } });
 }
 
+/** Put one customer on a card. The database copies the card's dates onto the link. */
+export function addClientLink(rateCardId: string, clientId: string) {
+  return prisma.rateCardClient.create({
+    data: { rateCardId, clientId },
+    select: { rateCardId: true, clientId: true },
+  });
+}
+
+/** Take one customer off a card. Returns how many links went: 0 or 1. */
+export async function removeClientLink(rateCardId: string, clientId: string): Promise<number> {
+  const { count } = await prisma.rateCardClient.deleteMany({ where: { rateCardId, clientId } });
+  return count;
+}
+
+/** SQLSTATE exclusion_violation, which is what rate_card_clients_no_overlap raises. */
+const EXCLUSION_VIOLATION = '23P01';
+
+/**
+ * True when a write failed on the one-active-card-per-customer-per-day rule.
+ *
+ * Through @prisma/adapter-pg the SQLSTATE turns up in more than one place —
+ * a DriverAdapterError's `cause.originalCode`, or a P2010 whose `meta` carries
+ * the adapter error — so the error is walked rather than matched on one shape.
+ */
+export function isOverlapViolation(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  const walk = (v: unknown, depth: number): boolean => {
+    if (!v || typeof v !== 'object' || depth > 6 || seen.has(v)) return false;
+    seen.add(v);
+    const o = v as Record<string, unknown>;
+    if (o.originalCode === EXCLUSION_VIOLATION || o.code === EXCLUSION_VIOLATION) return true;
+    if (typeof o.message === 'string' && o.message.includes('rate_card_clients_no_overlap')) {
+      return true;
+    }
+    return (
+      walk(o.cause, depth + 1) ||
+      walk(o.meta, depth + 1) ||
+      walk(o.driverAdapterError, depth + 1)
+    );
+  };
+  return walk(err, 0);
+}
+
 /**
  * What still depends on a card, for the delete guard:
  *  - `invoiceLines`: jobs already priced from it (their invoice keeps the money,
  *    but would lose which card it came from);
- *  - `unbilledJobs`: this customer's delivered, not-yet-invoiced jobs whose
- *    delivery falls inside the card's dates — the ones it would price next.
+ *  - `unbilledJobs`: delivered, not-yet-invoiced jobs of any customer on the
+ *    card whose delivery falls inside the card's dates — the ones it would
+ *    price next. A card with no customers has none.
  * `validTo` is a date, so the window runs to the end of that day.
  */
 export async function countCardUsage(card: {
   id: string;
-  clientId: string;
+  clientIds: string[];
   validFrom: Date;
   validTo: Date;
 }) {
@@ -113,14 +206,16 @@ export async function countCardUsage(card: {
   const end = endOfBusinessDay(dayOf(card.validTo));
   const [invoiceLines, unbilledJobs] = await Promise.all([
     prisma.invoiceLine.count({ where: { rateCardId: card.id } }),
-    prisma.consignment.count({
-      where: {
-        clientId: card.clientId,
-        status: 'DELIVERED',
-        invoiceLine: null,
-        deliveredAt: { gte: start, lte: end },
-      },
-    }),
+    card.clientIds.length === 0
+      ? Promise.resolve(0)
+      : prisma.consignment.count({
+          where: {
+            clientId: { in: card.clientIds },
+            status: 'DELIVERED',
+            invoiceLine: null,
+            deliveredAt: { gte: start, lte: end },
+          },
+        }),
   ]);
   return { invoiceLines, unbilledJobs };
 }
@@ -350,6 +445,13 @@ export function findAdditionalServicesByIds(ids: string[]) {
 
 export function findClientById(id: string) {
   return prisma.client.findUnique({ where: { id }, select: { id: true, name: true, active: true } });
+}
+
+export function findClientsByIds(ids: string[]) {
+  return prisma.client.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, name: true, active: true },
+  });
 }
 
 export function findZoneListById(id: string) {

@@ -6,6 +6,8 @@ vi.mock('../src/modules/quotes/quotes.repository.js', () => ({
   findServiceLevel: vi.fn(),
   findCardInForce: vi.fn(),
   findLatestCard: vi.fn(),
+  // Returns undefined after resetAllMocks: no Generic card, so every reason below is the customer's own.
+  findGenericCardInForce: vi.fn(),
   findRouteRate: vi.fn(),
   findAfterHoursService: vi.fn(),
   findLevelAfterHours: vi.fn(),

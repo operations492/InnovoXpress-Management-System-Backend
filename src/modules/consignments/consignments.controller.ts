@@ -2,7 +2,10 @@ import type { Request } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
 import { AppError } from '../../utils/httpError.js';
-import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
+import type {
+  ListConsignmentsQuery,
+  ServicesForClientQuery,
+} from '../../schemas/query.schema.js';
 import * as service from './consignments.service.js';
 import { previewBillableDistance } from './consignments.distance.js';
 
@@ -80,7 +83,12 @@ export const unassign = asyncHandler(async (req, res) => {
 });
 
 export const servicesForClient = asyncHandler(async (req, res) => {
-  res.status(200).json(await service.listServicesForClient(req.params.clientId as string));
+  const { serviceLevelId } = getValidatedQuery<ServicesForClientQuery>(req);
+  res
+    .status(200)
+    .json(
+      await service.listServicesForClient(req.params.clientId as string, serviceLevelId ?? null),
+    );
 });
 
 // The order form's read-only distance, before the order exists. Stores nothing.

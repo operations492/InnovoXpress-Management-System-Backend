@@ -54,7 +54,8 @@ Everything below is real and shipped. Nothing here is a plan.
 | Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
 | Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it); operators may search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
-| Quotes | Estimates from the customer's rate card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports |
+| Rate cards | Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
+| Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -226,6 +227,23 @@ logged.
   order is logged, and nulled + re-measured only when a pin moves. Invoice pricing reads it; only an
   order with none (engine down at logging time) is looked up live, and then stored. Column added by
   `prisma/sql/billableDistance.sql`.
+- **A rate card is shared, not owned.** `rate_cards` has no `clientId`; `rate_card_clients` links a
+  card to any number of customers (code inserts `{ rateCardId, clientId }`; a trigger copies the card's
+  dates and active flag onto the link). The rule is **one active card per customer per date** — an
+  EXCLUDE constraint backstops a friendly 409 from the service. `POST`/`DELETE /api/rate-cards/:id/clients`.
+  A card may have no customers and no zone list (it then matches nothing).
+- **The Generic card** (`isGeneric`, exactly one, seeded by SQL; can't be deleted or given customers,
+  can be edited or deactivated). Card resolution is the same in quotes, invoices and the consignment
+  form: the customer's active linked card in force (newest `validFrom` first); if there is none, or it
+  has no zone list, or the drop postcode is in none of its zones, or it has no rate for the level →
+  Generic, matched the same way, priced as an ordinary card. Generic failing too → exactly the old
+  outcome. `INVALID_POSTCODE` and missing data never fall back. Rating notes name the job's customer,
+  never the card's.
+- **Card revision.** Triggers bump `rate_cards.revision` on any change that could move a price (rates,
+  services, levy/zone list/dates/active/currency, the zone list's zones and postal rules). Invoice lines
+  store `cardRevision` and per-side terms (`card*` / `quoted*` free km, $/km, $/min) on insert and every
+  reprice; the DTO adds `rateCard`, `cardChanged` and `rateTerms`, and the line edit takes
+  `rateTerms` to recompute the Distance and Waiting rows. README §6 Rating / Invoicing.
 - **A route rate is service level + delivery zone only.** `route_rates` is unique on `(rateCardId,
   serviceLevelId, toZoneId)`; the pickup zone does not price. Freight items stay on orders, paperwork
   and the rate-card editor for reference but never change a price or take part in the lookup.
@@ -237,16 +255,17 @@ logged.
   `weekendFrom/To`, `weekendAllDay`). A range may cross midnight; its start minute is after hours, its
   end minute is not (22:00–08:00 charges 22:00, not 08:00). Standard times are on the After Hour Charge
   service; a level's After Hour Charge row on a card may carry its own (`ratingV3.sql`), replacing them
-  as a whole. **No card-wide times.** With a rate card, after hours is charged **only** on levels that
-  added the After Hour Charge; with no rate card, an automatic line at the standard times and price.
+  as a whole. **No card-wide times.** With a rate card (or Generic standing in), after hours is charged
+  **only** on levels that added the After Hour Charge; with no card, an automatic line at the standard
+  times and price.
   Charged once if `pickupAfter` **or** `deliverBefore` falls after hours.
 - **Waiting is pickup + delivery combined**, free minutes taken off once per job (60 + 40 = 100, 50
   free → 50 charged). A stop's wait runs from the newest "arrived" event to that stop's proof
   (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf` in `pricing.service.ts`.
   `invoice_lines.waitMinutes` is the combined figure, `freeWaitMinutes` the allowance. There is no
   wait basis any more.
-- **Quotes are estimates and never touch the card.** A quote prices a job from the customer's rate card
-  (card match → `MATCHED`, or `NO_MATCH` with `NO_CARD` / `CARD_NOT_IN_FORCE` / `INVALID_POSTCODE` /
+- **Quotes are estimates and never touch the card.** A quote prices a job from the customer's rate card,
+  else the Generic card (card match → `MATCHED`, or `NO_MATCH` with `NO_CARD` / `CARD_NOT_IN_FORCE` / `INVALID_POSTCODE` /
   `POSTCODE_NOT_IN_ZONE` / `NO_RATE_FOR_LEVEL`, then typed values). **Waiting is never in its total** —
   only its terms. Every value that differs from the card needs a reason (≥ 3 chars); the rate card and
   catalogue are never modified. Saves recalculate and 409 on a stale `calcHash`; each save is a new
@@ -299,14 +318,25 @@ logged.
   deletes every auth user, then rebuilds: 3 clients (each with a default pickup address), 13 service levels, 8 drivers with logins (6 on
   shift, 2 off with a closed shift from yesterday), 1 admin from `SEED_ADMIN_*`, 9 GTA consignments in
   `UNASSIGNED`/`ASSIGNED` only (seeding later states would create delivered orders with no proof).
+  The Generic rate card cannot be deleted, so the seed clears every card's prices instead and the
+  Generic card and its zone list survive. Anything that **TRUNCATEs** `rate_cards` does remove it (row
+  triggers do not fire on TRUNCATE) — re-run `npm run db:constraints` to seed it again.
+- **The one-card-per-customer EXCLUDE fails as SQLSTATE `23P01`**, which arrives through
+  `@prisma/adapter-pg` as a `DriverAdapterError` (`cause.originalCode`) or a P2010 with
+  `meta.driverAdapterError` — not as P2002. The service pre-checks so admins normally see the friendly
+  409; the error handler is the backstop.
 - **Two additive seeds** for load and demo testing, each removable with `--clean` and safe to re-run:
   `prisma/seedGta.ts` (200 unassigned deliveries around Mississauga, `GTA-` prefix) and
   `prisma/seedBuildings.ts` (72 orders at 58 real GTA buildings geocoded to the building, `BLD-` prefix,
   with pickups, assignments and service levels). `npm run seed` deletes both.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
-  ratingV2.sql → ratingV3.sql → quotes.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are
-  gone). `removeWalkIn.sql` drops `consignments."customerName"` and is **opt-in**: only
+  ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`
+  (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
+  card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
+  constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the
+  Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code
+  selects `rate_cards."clientId"`, which no longer exists. `removeWalkIn.sql` drops `consignments."customerName"` and is **opt-in**: only
   `npm run db:removeWalkIn` runs it, after the code that stops using it is deployed (the legacy `WLK`
   customer and its orders were deleted; README §4.12).
   **Invoice pricing now queries `quotes`, so `quotes.sql` must be applied before deploying this

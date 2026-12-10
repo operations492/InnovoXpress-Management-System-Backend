@@ -28,9 +28,13 @@ const SQL_FILES = [
   'fsaBoundaries.sql', 'billableDistance.sql', 'driverAppPassword.sql', 'clientCcEmails.sql', 'invoiceBillTo.sql', 'ratingV2.sql', 'ratingV3.sql', 'quotes.sql',
   // After quotes.sql: invoice_lines."pickedQuoteId" references public.quotes.
   'invoiceLineChoices.sql',
-  // Last: drops consignments."customerName". Opt-in (see OPT_IN below), so no
+  // Drops consignments."customerName". Opt-in (see OPT_IN below), so no
   // routine run of this applier can drop a column a still-deployed old build reads.
   'removeWalkIn.sql',
+  // Shared rate cards: moves rate_cards."clientId" into rate_card_clients, adds
+  // the Generic card and the revision triggers. Needs btree_gist from
+  // financeGuards.sql and the invoice_lines table from invoices.sql.
+  'sharedRateCards.sql',
 ];
 
 /**

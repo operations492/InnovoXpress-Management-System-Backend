@@ -16,6 +16,7 @@ import type {
 } from '../../schemas/consignment.schema.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
 import { sendPush } from '../../utils/push.js';
+import { businessToday } from '../../utils/businessTime.js';
 import * as repo from './consignments.repository.js';
 import { refreshBillableDistance } from './consignments.distance.js';
 
@@ -911,14 +912,33 @@ export async function updateConsignment(
  * The accessorials this customer can be charged — their rate card's manual
  * ones, with what each would cost today.
  *
- * Empty, with the reason, when they have no active card: offering charges
+ * The card is resolved the way quotes and invoices resolve it: the customer's
+ * own card in force today, else the Generic card in force — and then
+ * `rateCard` names Generic, on purpose, because that is the card that will
+ * price the job. A customer card with no zone list prices nothing, so it also
+ * falls through to Generic; if Generic is unavailable too, the customer's own
+ * card is returned exactly as before.
+ *
+ * Empty, with the reason, when neither card is in force: offering charges
  * nobody has agreed a price for is how a job gets billed at zero.
+ *
+ * A card prices each service per service level, so `services` holds only the
+ * rows for `serviceLevelId` — one price per service. With no level chosen yet
+ * no card price applies, and `services` is empty.
  */
-export async function listServicesForClient(clientId: string) {
+export async function listServicesForClient(clientId: string, serviceLevelId: string | null = null) {
   const client = await repo.findClientById(clientId);
   if (!client) throw AppError.notFound('Client not found');
 
-  const card = await repo.findServicesForClient(clientId, new Date());
+  // A business day, not a raw moment: card dates are calendar days and the
+  // server's own zone is UTC.
+  const today = businessToday();
+  const own = await repo.findServicesForClient(clientId, today);
+  let card = own;
+  if (!own || own.zoneListId === null) {
+    const generic = await repo.findGenericCardServices(today);
+    if (generic && generic.zoneListId !== null) card = generic;
+  }
   if (!card) {
     return {
       rateCard: null,
@@ -931,13 +951,15 @@ export async function listServicesForClient(clientId: string) {
   return {
     rateCard: { id: card.id, name: card.name },
     problem: null,
-    services: card.services.map((s) => ({
-      id: s.additionalService.id,
-      name: s.additionalService.name,
-      // The card's own price when there is one, else the catalogue's.
-      rate: Number(s.rate ?? s.additionalService.defaultRate ?? 0),
-      override: s.rate !== null,
-    })),
+    services: card.services
+      .filter((s) => serviceLevelId !== null && s.serviceLevelId === serviceLevelId)
+      .map((s) => ({
+        id: s.additionalService.id,
+        name: s.additionalService.name,
+        // The card's own price when there is one, else the catalogue's.
+        rate: Number(s.rate ?? s.additionalService.defaultRate ?? 0),
+        override: s.rate !== null,
+      })),
     /*
      * Each level once, in catalogue order. A card holds one rate per level per
      * freight item per zone, so the same level appears many times in `rates`.
