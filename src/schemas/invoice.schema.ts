@@ -168,6 +168,11 @@ const termsInput = z
 export const editLineSchema = z
   .object({
     baseAmount: money.optional(),
+    /**
+     * Distance and Waiting are worked out from their terms (`rateTerms`), never
+     * typed: an amount equal to the stored one is accepted and ignored, any
+     * other is a 400.
+     */
     distanceAmount: money.optional(),
     waitingAmount: money.optional(),
     /** The levy rate for this job, in percent. Its amount is still computed. */
@@ -206,9 +211,8 @@ export const editLineSchema = z
      * The distance and waiting terms for this job, per side: `card` (the rate
      * card's side, which is the job's own price when it is not quoted) and
      * `quote` (a quoted job only; 400 otherwise). The side's Distance and
-     * Waiting rows are worked out again from them, and they win over a
-     * `distanceAmount` / `waitingAmount` sent in the same body. A Reprice puts
-     * the card's and quote's own terms back.
+     * Waiting rows are worked out again from them; this is the only way to
+     * change those amounts. A Reprice puts the card's and quote's own terms back.
      */
     rateTerms: z
       .object({ card: termsInput.optional(), quote: termsInput.optional() })

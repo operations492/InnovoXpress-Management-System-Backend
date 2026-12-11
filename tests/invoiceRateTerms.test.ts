@@ -230,14 +230,26 @@ describe('editLine — card terms on a job priced from the rate card', () => {
   it('stores the terms but leaves the amounts alone when there is no distance or wait to work from', async () => {
     vi.mocked(repo.findLine).mockResolvedValue(cardLine({ distanceKm: null, waitMinutes: null }) as never);
     await editLine('inv1', 'l1', {
-      distanceAmount: 70,
+      // The stored distance echoed back unchanged is accepted and ignored.
+      distanceAmount: 50.4,
       rateTerms: { card: { freeKm: 2, ratePerKm: 5, freeWaitMinutes: 10, waitRatePerMinute: 2 } },
     } as never);
 
-    // No figure to work from, so the amount sent for distance applies as typed.
-    expect(byKey('distance')).toMatchObject({ amount: 70, detail: 'edited by hand' });
+    // No figure to work from, so both rows keep their stored amount and working.
+    expect(byKey('distance')).toMatchObject({ amount: 50.4, detail: '12.4 km, 4 free x 6' });
     expect(byKey('waiting')).toMatchObject({ amount: 360, detail: '43 min, 7 free x 10' });
     expect(savedData()).toMatchObject({ cardFreeKm: 2, cardRatePerKm: 5, cardWaitRatePerMinute: 2 });
+  });
+
+  it('refuses a typed distance amount even when there is no distance to work from', async () => {
+    vi.mocked(repo.findLine).mockResolvedValue(cardLine({ distanceKm: null, waitMinutes: null }) as never);
+    await expect(
+      editLine('inv1', 'l1', {
+        distanceAmount: 70,
+        rateTerms: { card: { freeKm: 2, ratePerKm: 5, freeWaitMinutes: 10, waitRatePerMinute: 2 } },
+      } as never),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(repo.replaceLinePrices).not.toHaveBeenCalled();
   });
 });
 

@@ -1206,6 +1206,8 @@ function sameRows(a: readonly RowLike[], b: readonly RowLike[]): boolean {
  *
  * A side's distance and waiting terms may be typed too (`rateTerms`): they are
  * stored, and that side's Distance and Waiting rows are worked out from them.
+ * The Distance and Waiting AMOUNTS are never typed: one that differs from the
+ * stored amount is a 400.
  */
 export async function editLine(id: string, lineId: string, input: EditLineInput) {
   const row = await invoiceOr404(id);
@@ -1264,23 +1266,44 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
    */
   const unchanged = (stored: number, sent: number) => round2(stored) === round2(sent);
 
-  const set = (kind: 'BASE' | 'DISTANCE' | 'WAITING', amount: number | undefined) => {
-    if (amount === undefined) return;
-    const found = kept.find((p) => p.kind === kind);
+  /*
+   * Distance and Waiting are worked out from their terms and never typed, the
+   * same as the levy and tax amounts. An amount sent for one is accepted only
+   * when it is the stored amount (an older console resends the whole group
+   * unchanged) and is then ignored; any other is refused before anything is
+   * written. A row with no stored amount counts as 0.
+   */
+  for (const [kind, sent] of [
+    ['DISTANCE', input.distanceAmount],
+    ['WAITING', input.waitingAmount],
+  ] as const) {
+    if (sent === undefined) continue;
+    const stored = kept.find((p) => p.kind === kind)?.amount ?? 0;
+    if (!unchanged(stored, sent)) {
+      throw AppError.badRequest(
+        'Distance and Waiting are worked out from their terms — change Free km / Price per km or Free waiting / Waiting price per min instead.',
+      );
+    }
+  }
+
+  if (input.baseAmount !== undefined) {
+    const amount = input.baseAmount;
+    const found = kept.find((p) => p.kind === 'BASE');
     if (found) {
-      if (unchanged(found.amount, amount)) return;
-      found.amount = amount;
-      // The old detail described arithmetic that no longer produced this
-      // number, so it would read as a lie. Say who changed it instead.
-      found.detail = 'edited by hand';
-      // Typed by hand: neither side is charged any more, so it is no longer a
-      // quoted price change.
-      found.source = null;
+      if (!unchanged(found.amount, amount)) {
+        found.amount = amount;
+        // The old detail described arithmetic that no longer produced this
+        // number, so it would read as a lie. Say who changed it instead.
+        found.detail = 'edited by hand';
+        // Typed by hand: neither side is charged any more, so it is no longer
+        // a quoted price change.
+        found.source = null;
+      }
     } else {
       kept.push({
-        kind,
-        key: kind.toLowerCase(),
-        label: kind === 'BASE' ? 'Base rate' : kind === 'DISTANCE' ? 'Distance' : 'Waiting',
+        kind: 'BASE',
+        key: 'base',
+        label: 'Base rate',
         detail: 'added by hand',
         amount,
         sortOrder: kept.length,
@@ -1288,36 +1311,17 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
         ...noQuote,
       });
     }
-  };
+  }
 
   /*
-   * Terms typed for a side work its Distance and Waiting rows out again, so
-   * they win over an amount sent for the same row in this body (the console
-   * resends the whole group) — but only where that side sets the row's charged
-   * amount. A row with no figure to work from — no distance or no wait
-   * recorded — keeps its amount, and an amount sent for it applies; so does
-   * one for a quoted row charged from the side whose terms were not sent,
-   * rather than being dropped without a word.
+   * Terms typed for a side work its Distance and Waiting rows out again —
+   * where that side sets the row's charged amount. A row with no figure to
+   * work from (no distance or no wait recorded) keeps its stored amount.
    */
   const distanceKm = optNum(line.distanceKm);
   const waitMinutes = line.waitMinutes ?? null;
   const fromQuote = line.priceSource === 'QUOTE';
   const sentSides = (['card', 'quote'] as const).filter((s) => terms[s] !== undefined);
-  const termsCharge = (kind: 'DISTANCE' | 'WAITING', figure: number | null) => {
-    if (figure === null) return false;
-    const found = kept.find((p) => p.kind === kind);
-    return sentSides.some((s) =>
-      found && fromQuote
-        ? found.source === (s === 'card' ? 'CARD' : 'QUOTE')
-        : fromQuote
-          ? s === 'quote'
-          : s === 'card',
-    );
-  };
-
-  set('BASE', input.baseAmount);
-  if (!termsCharge('DISTANCE', distanceKm)) set('DISTANCE', input.distanceAmount);
-  if (!termsCharge('WAITING', waitMinutes)) set('WAITING', input.waitingAmount);
 
   /*
    * A job priced from its quote keeps both sides on each row, and charges each

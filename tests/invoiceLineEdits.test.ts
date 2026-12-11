@@ -121,20 +121,20 @@ afterEach(() => {
 describe('editLine — a group resaved with one value changed', () => {
   it('keeps the quote reason and working on every value that did not change', async () => {
     // The console sends the whole Base group and every service, though only
-    // waiting changed and a manual line was added.
+    // the Tailgate charge changed and a manual line was added.
     await editLine('inv1', 'l1', {
       baseAmount: 95,
       distanceAmount: 60,
-      waitingAmount: 12,
-      serviceAmounts: [{ key: 'service:TG', amount: 10 }],
+      waitingAmount: 9,
+      serviceAmounts: [{ key: 'service:TG', amount: 12 }],
       manualLines: [{ label: 'Extra stop', amount: 5 }],
     } as never);
 
     expect(byKey('base')).toMatchObject({ amount: 95, source: 'QUOTE', reason: 'Fragile load', detail: null });
     expect(byKey('distance')).toMatchObject({ amount: 60, source: 'QUOTE', detail: '30 km, 0 free x 2' });
-    expect(byKey('service:TG')).toMatchObject({ amount: 10, source: 'QUOTE', reason: 'Loyalty discount' });
+    expect(byKey('waiting')).toMatchObject({ amount: 9, source: 'QUOTE', detail: '62 min, 50 free x 0.75' });
     // The one value that did change is typed by hand.
-    expect(byKey('waiting')).toMatchObject({ amount: 12, source: null, detail: 'edited by hand' });
+    expect(byKey('service:TG')).toMatchObject({ amount: 12, source: null, detail: 'edited by hand' });
     expect(byKey('manual:0')).toMatchObject({ amount: 5 });
   });
 
@@ -145,13 +145,71 @@ describe('editLine — a group resaved with one value changed', () => {
   });
 });
 
+describe('editLine — Distance and Waiting are worked out from their terms, never typed', () => {
+  const REFUSED =
+    'Distance and Waiting are worked out from their terms — change Free km / Price per km or Free waiting / Waiting price per min instead.';
+
+  it('refuses a typed Distance amount that differs from the stored one, writing nothing', async () => {
+    await expect(
+      editLine('inv1', 'l1', { baseAmount: 99, distanceAmount: 75 } as never),
+    ).rejects.toMatchObject({ status: 400, message: REFUSED });
+    expect(repo.replaceLinePrices).not.toHaveBeenCalled();
+    expect(repo.refreshTotals).not.toHaveBeenCalled();
+  });
+
+  it('refuses a typed Waiting amount that differs from the stored one, writing nothing', async () => {
+    await expect(editLine('inv1', 'l1', { waitingAmount: 12 } as never)).rejects.toMatchObject({
+      status: 400,
+      message: REFUSED,
+    });
+    expect(repo.replaceLinePrices).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Distance amount for a job with no Distance row unless it is 0', async () => {
+    const line = quotedLine();
+    line.priceLines = line.priceLines.filter((p) => (p as { key?: unknown }).key !== 'distance');
+    vi.mocked(repo.findLine).mockResolvedValue(line as never);
+    await expect(editLine('inv1', 'l1', { distanceAmount: 5 } as never)).rejects.toMatchObject({ status: 400 });
+    expect(repo.replaceLinePrices).not.toHaveBeenCalled();
+
+    await editLine('inv1', 'l1', { distanceAmount: 0, baseAmount: 99 } as never);
+    // Accepted and ignored: no Distance row is invented.
+    expect(savedRows().some((r) => r.key === 'distance')).toBe(false);
+  });
+
+  it('accepts and ignores a Distance and Waiting amount equal to the stored one', async () => {
+    await editLine('inv1', 'l1', { distanceAmount: 60.0, waitingAmount: 9 } as never);
+    expect(byKey('distance')).toMatchObject({ amount: 60, source: 'QUOTE', detail: '30 km, 0 free x 2' });
+    expect(byKey('waiting')).toMatchObject({ amount: 9, source: 'QUOTE', detail: '62 min, 50 free x 0.75' });
+  });
+
+  it('still works Distance and Waiting out again from rateTerms', async () => {
+    vi.mocked(repo.findLine).mockResolvedValue({ ...quotedLine(), distanceKm: 30, waitMinutes: 62 } as never);
+    await editLine('inv1', 'l1', {
+      // An older console echoing the stored amounts alongside new terms.
+      distanceAmount: 60,
+      waitingAmount: 9,
+      rateTerms: { quote: { freeKm: 5, ratePerKm: 3, freeWaitMinutes: 20, waitRatePerMinute: 1 } },
+    } as never);
+    // (30 - 5) x 3 = 75; (62 - 20) x 1 = 42 — both rows are charged from the quote.
+    expect(byKey('distance')).toMatchObject({ amount: 75, detail: '30 km, 5 free x 3', source: 'QUOTE' });
+    expect(byKey('waiting')).toMatchObject({ amount: 42, detail: '62 min, 20 free x 1', source: 'QUOTE' });
+  });
+
+  it('still lets the Base amount be typed', async () => {
+    await editLine('inv1', 'l1', { baseAmount: 120 } as never);
+    expect(byKey('base')).toMatchObject({ amount: 120, source: null, detail: 'edited by hand' });
+    expect(byKey('distance')).toMatchObject({ amount: 60, source: 'QUOTE' });
+  });
+});
+
 describe('a line changed by someone else after it was read', () => {
   beforeEach(() => {
     vi.mocked(repo.replaceLinePrices).mockResolvedValue(false);
   });
 
   it('refuses a hand edit with 409 and touches no totals', async () => {
-    await expect(editLine('inv1', 'l1', { waitingAmount: 12 } as never)).rejects.toMatchObject({
+    await expect(editLine('inv1', 'l1', { baseAmount: 120 } as never)).rejects.toMatchObject({
       status: 409,
     });
     expect(vi.mocked(repo.replaceLinePrices).mock.calls[0]![1]).toBe(READ_AT);

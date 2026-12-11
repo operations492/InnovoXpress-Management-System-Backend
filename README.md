@@ -1225,8 +1225,9 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
   `quotedAmount`, and its amount when the row is charged from that side; on an unquoted job the card
   side is the row's own amount. The row keeps its `source`, the detail keeps the PDF's format, the
   free minutes follow so `chargedWaitMinutes` agrees, and a row with unknown km or minutes keeps its
-  amount. Terms beat a `distanceAmount` / `waitingAmount` in the same body; a quote side on an
-  unquoted job is a 400. Totals, levy and tax recompute as for any edit; the line is marked edited.
+  amount. Terms are the only way to change Distance and Waiting: a `distanceAmount` /
+  `waitingAmount` equal to the stored amount is accepted and ignored, any other is a 400. A quote
+  side on an unquoted job is a 400. Totals, levy and tax recompute as for any edit; the line is marked edited.
 - `GET /api/invoices/:id/lines/:lineId/service-options` (operator+) →
   `{ rateCard: { id, name, isGeneric } | null, services: [{ id, name, rate, source: 'CARD' | 'GENERIC' | 'STANDARD', onJob }] }`:
   the active manual additional services (never After Hour) for the job's service level on its
