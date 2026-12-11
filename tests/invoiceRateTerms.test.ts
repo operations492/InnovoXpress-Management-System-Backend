@@ -19,6 +19,9 @@ vi.mock('../src/modules/invoices/invoices.repository.js', () => ({
   findQuoteForPick: vi.fn(),
   findActiveCardFor: vi.fn(),
   findGenericCard: vi.fn(),
+  findClientById: vi.fn(),
+  getSettings: vi.fn(),
+  findInvoiceableConsignments: vi.fn(),
 }));
 vi.mock('../src/modules/invoices/pricing.service.js', () => ({
   priceMany: vi.fn(),
@@ -35,6 +38,7 @@ import {
   editLine,
   getInvoice,
   listLineServiceOptions,
+  previewInvoice,
   repriceLine,
   setLineQuote,
 } from '../src/modules/invoices/invoices.service.js';
@@ -683,6 +687,194 @@ describe('the line as the detail screen reads it', () => {
         quote: { freeKm: 0, ratePerKm: 2, freeWaitMinutes: 40, waitRatePerMinute: 0.5 },
       },
     });
+  });
+});
+
+describe('rateCardPriced / rateCardProblem — did the card a line names actually price it?', () => {
+  const RATE_MISS = 'This card has no rate to Peel on Car - Generic';
+  const ZONE_MISS = 'Delivery postcode "L0S 1J0" is not in the "GTA" zone list';
+
+  /** The columns the detail DTO reads beyond the edit fixtures. */
+  const columns = {
+    baseAmount: 0,
+    serviceAmount: 0,
+    levyAmount: 0,
+    taxAmount: 0,
+    grandTotal: 0,
+    ratingNotes: '',
+    quoteNote: null,
+    cardLevyPct: null,
+    quotedLevyPct: null,
+    cardGrandTotal: null,
+    quotedGrandTotal: null,
+    consignment: {
+      id: 'c1',
+      orderNo: 'APX-20261201-0001',
+      clientReference: null,
+      status: 'DELIVERED',
+      deliveredAt: new Date('2026-12-01T18:00:00Z'),
+      pickedUpAt: null,
+      createdAt: new Date('2026-12-01T09:00:00Z'),
+      senderName: 'S',
+      senderLine1: '1 King St',
+      senderCity: 'Toronto',
+      senderProvince: 'ON',
+      senderPostcode: 'M5H 1A1',
+      receiverName: 'R',
+      receiverLine1: '2 Queen St',
+      receiverCity: 'Toronto',
+      receiverProvince: 'ON',
+      receiverPostcode: 'M5H 2N2',
+      serviceLevel: { id: 'sl1', name: 'Car - Generic' },
+      items: [],
+    },
+  };
+  const stored = (over: Record<string, unknown>) => ({ ...cardLine(), ...columns, ...over });
+  const storedQuoted = (over: Record<string, unknown>) => ({ ...quotedLine(), ...columns, ...over });
+  /** A quoted job whose customer card priced nothing and the Generic card could not either. */
+  const cardMissNotes = (problem: string) =>
+    ['Priced from quote Q-000123 v2 (by Sam).', 'Base rate = 95.00  (quoted)', `No rate card price for this job: ${problem}.`, 'Total = 95.00'].join('\n');
+
+  it('a stored line says whether its card priced the job, and why not', async () => {
+    vi.mocked(repo.findInvoiceById).mockResolvedValue(
+      invoice([
+        // (a) The customer's card priced it.
+        stored({ id: 'l1' }),
+        // (c) The Generic card priced it.
+        stored({ id: 'l2', rateCardId: 'gen', rateCard: { id: 'gen', name: 'Generic', isGeneric: true, revision: 3 } }),
+        // A quoted job whose card priced it too: the card's total is kept.
+        storedQuoted({ id: 'l3', cardGrandTotal: 296 }),
+        // (b) A quoted job: the customer card priced nothing, nor could Generic.
+        storedQuoted({
+          id: 'l4',
+          cardFreeKm: null,
+          cardRatePerKm: null,
+          cardWaitRatePerMinute: null,
+          cardFreeWaitMinutes: null,
+          ratingNotes: cardMissNotes(RATE_MISS),
+        }),
+        // Card terms typed by hand do not make the card a pricer; no reason noted → plain fallback.
+        storedQuoted({ id: 'l5', ratingNotes: 'Priced from quote Q-000123 v2 (by Sam).' }),
+        // A reason that already reads on its own is kept as it is.
+        storedQuoted({ id: 'l6', ratingNotes: cardMissNotes(ZONE_MISS) }),
+        // Priced from the card because the saved quote was for another service level.
+        stored({ id: 'l7', quoteId: 'q9', quoteNote: 'Quote Q-000009 v1 is for … — priced from rate card.' }),
+        // No card at all: priced by hand.
+        stored({ id: 'l8', rateCardId: null, rateCard: null }),
+      ]) as never,
+    );
+
+    const dto = await getInvoice('inv1');
+    const [l1, l2, l3, l4, l5, l6, l7, l8] = dto.lines!;
+
+    expect(l1).toMatchObject({
+      rateCard: { id: 'rc1', name: 'Apple 2026', isGeneric: false },
+      rateCardPriced: true,
+      rateCardProblem: null,
+    });
+    expect(l2).toMatchObject({
+      rateCard: { id: 'gen', name: 'Generic', isGeneric: true },
+      rateCardPriced: true,
+      rateCardProblem: null,
+    });
+    expect(l3).toMatchObject({ rateCardPriced: true, rateCardProblem: null });
+    // Still names the customer's card, so cardChanged keeps working.
+    expect(l4).toMatchObject({
+      rateCardId: 'rc1',
+      rateCard: { id: 'rc1', name: 'Apple 2026', isGeneric: false },
+      cardChanged: false,
+      rateCardPriced: false,
+      rateCardProblem: 'Apple 2026 has no rate to Peel on Car - Generic',
+    });
+    expect(l5).toMatchObject({ rateCardPriced: false, rateCardProblem: 'Apple 2026 has no price for this job' });
+    expect(l6).toMatchObject({ rateCardPriced: false, rateCardProblem: ZONE_MISS });
+    expect(l7).toMatchObject({ rateCardPriced: true, rateCardProblem: null });
+    expect(l8).toMatchObject({ rateCard: null, rateCardPriced: false, rateCardProblem: null });
+  });
+
+  it('a priced job in the preview says the same, without the raw cardProblem', async () => {
+    const TERMS = { freeKm: 4, ratePerKm: 6, freeWaitMinutes: 7, waitRatePerMinute: 10 };
+    const priced = (id: string, over: Record<string, unknown>) => ({
+      consignmentId: id,
+      orderNo: `APX-${id}`,
+      ok: true,
+      problem: null,
+      rateCardId: 'rc1',
+      rateCardName: 'Apple 2026',
+      rateCardIsGeneric: false,
+      rateCardRevision: 3,
+      cardTerms: TERMS,
+      quotedTerms: null,
+      levyPct: 0,
+      distanceKm: 12.4,
+      waitMinutes: 43,
+      freeWaitMinutes: 7,
+      baseAmount: 100,
+      serviceAmount: 0,
+      levyAmount: 0,
+      taxAmount: 0,
+      grandTotal: 100,
+      ratingNotes: '',
+      lines: [],
+      warnings: [],
+      ...over,
+    });
+    const unpriced = { ok: false, cardTerms: null, freeWaitMinutes: null, baseAmount: 0, grandTotal: 0 };
+    const jobs = ['c1', 'c2', 'c3', 'c4', 'c5'].map((id) => ({
+      id,
+      clientReference: null,
+      deliveredAt: new Date('2026-12-01T18:00:00Z'),
+      senderName: 'S',
+      receiverName: 'R',
+      receiverCity: 'Toronto',
+      items: [],
+    }));
+    vi.mocked(repo.findClientById).mockResolvedValue({
+      id: 'cl1',
+      name: 'Apple Express',
+      code: 'APX',
+      taxExempt: false,
+    } as never);
+    vi.mocked(repo.getSettings).mockResolvedValue({ taxPct: 0 } as never);
+    vi.mocked(repo.findInvoiceableConsignments).mockResolvedValue(jobs as never);
+    vi.mocked(priceMany).mockResolvedValue([
+      // (a) The customer's card priced it.
+      priced('c1', {}),
+      // (c) The Generic card priced it.
+      priced('c2', { rateCardId: 'gen', rateCardName: 'Generic', rateCardIsGeneric: true }),
+      // (b) The customer card priced nothing, nor could Generic: priceConsignment's answer.
+      priced('c3', { ...unpriced, problem: `${RATE_MISS}.`, cardProblem: `${RATE_MISS}.` }),
+      // A quoted job whose card priced nothing: ok (the quote priced it), the reason in cardProblem.
+      priced('c4', { cardTerms: null, priceSource: 'QUOTE', quoteId: 'q1', cardProblem: ZONE_MISS }),
+      // No card at all.
+      priced('c5', { rateCardId: null, rateCardName: null, rateCardRevision: null, cardTerms: null }),
+    ] as never);
+
+    const out = await previewInvoice({
+      clientId: 'cl1',
+      from: new Date('2026-12-01T00:00:00Z'),
+      to: new Date('2026-12-07T00:00:00Z'),
+    } as never);
+    const [j1, j2, j3, j4, j5] = out.jobs;
+
+    expect(j1).toMatchObject({
+      rateCard: { id: 'rc1', name: 'Apple 2026', isGeneric: false },
+      rateCardPriced: true,
+      rateCardProblem: null,
+    });
+    expect(j2).toMatchObject({
+      rateCard: { id: 'gen', name: 'Generic', isGeneric: true },
+      rateCardPriced: true,
+      rateCardProblem: null,
+    });
+    expect(j3).toMatchObject({
+      rateCard: { id: 'rc1', name: 'Apple 2026', isGeneric: false },
+      rateCardPriced: false,
+      rateCardProblem: 'Apple 2026 has no rate to Peel on Car - Generic',
+    });
+    expect(j4).toMatchObject({ rateCardPriced: false, rateCardProblem: ZONE_MISS });
+    expect(j5).toMatchObject({ rateCard: null, rateCardPriced: false, rateCardProblem: null });
+    for (const j of out.jobs) expect(j).not.toHaveProperty('cardProblem');
   });
 });
 
