@@ -777,6 +777,32 @@ extension is where the mime type comes from, so there is no name and no mime col
 driver's own job list, so the console can badge a row and the phone can show a button without a second
 request.
 
+### 4.14a Signature templates — `/clients/:clientId/signature-templates` (operator+)
+
+Where on a client's own release letter / bill of lading the signature, printed name and date go, so a
+signed copy can be stamped in place. One template per **(client, kind)** (`client_signature_templates`).
+Module `src/modules/signatureTemplates/`, mounted before `/api/clients` with `mergeParams`; schemas in
+`src/schemas/signatureTemplate.schema.ts`. `:kind` is the same slug as order documents
+(`release-letter` / `bill-of-lading`, `KIND_SLUGS`). Every route is `authenticate` + `requireMinRole('operator')`,
+the same bar as uploading an order document; an unknown client is 404.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/:clientId/signature-templates` | — | `{ templates: TemplateDto[] }` |
+| PUT | `/:clientId/signature-templates/:kind` | JSON `{ fields: SignatureField[], sampleFromDocumentId? }` | `TemplateDto`; upserts. `sampleFromDocumentId` copies that order document's file as the sample — it must belong to an order of this client and be of this kind, else **422** `SAMPLE_DOCUMENT_MISMATCH` |
+| PUT | `/:clientId/signature-templates/:kind/sample` | multipart, field `file` | `TemplateDto`; upserts (fields untouched, `[]` if new). PDF/PNG/JPEG by magic bytes, up to `ORDER_DOCS_MAX_BYTES` |
+| DELETE | `/:clientId/signature-templates/:kind` | — | 204; the sample object is removed best-effort |
+
+`TemplateDto` is `{ kind, fields, sampleUrl, sampleMime, updatedAt }`; `sampleUrl` is a signed link like
+an order document's, `null` with no sample. A `SignatureField` is `{ leg: 'PICKUP'|'DELIVERY', field:
+'SIGNATURE'|'NAME'|'DATE', page, x, y, w, h }` — page 0-based (0..199), coordinates fractions of the page
+from the **top-left**; x, y in [0,1], w, h in [0.005,1], and the box must stay on the page (x+w, y+h ≤
+1.001). At most 24 per template; the body is `.strict()`. Samples live in the `order-docs` bucket at
+`templates/{clientId}/{kindSlug}-sample.{ext}`; a replacement with a different extension deletes the old
+object after the row is updated. `signatureTemplates.service` also exports `fieldsFor(clientId, kind)`
+and `templateSummary(clientId, kind)`, which re-validate the stored JSON and answer `null` when there is
+no template or it is unreadable.
+
 ---
 
 ### 4.15 Printed documents — `label.pdf`, `docket.pdf`, `pod-report.pdf`

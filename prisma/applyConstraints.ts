@@ -35,6 +35,10 @@ const SQL_FILES = [
   // the Generic card and the revision triggers. Needs btree_gist from
   // financeGuards.sql and the invoice_lines table from invoices.sql.
   'sharedRateCards.sql',
+  // Per-customer e-signature positions + order_document_signatures."signerName".
+  // Needs clients and order_document_signatures (db:push) and the
+  // OrderDocumentKind enum.
+  'clientSignatureTemplates.sql',
 ];
 
 /**

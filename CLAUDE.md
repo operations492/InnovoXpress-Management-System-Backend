@@ -201,7 +201,9 @@ Cross-module imports that exist and are tolerated: `locations.service → driver
 order's billable distance is measured once, when it is logged),
 `documents.service → pod.storage` (the POD report embeds proof files; a second Supabase download
 helper aimed at the same bucket would be worse), `consignments.repository` has its own
-`findDriverById`. Do not add more.
+`findDriverById`, `signatureTemplates.service → orderDocs.storage` (template samples live in the order-docs
+bucket), `orderDocs.service → signatureTemplates.service` (`fieldsFor` / `templateSummary`: where a
+customer's signature boxes go on a signed copy). Do not add more.
 
 **Request pipeline** (`src/app.ts`): CORS allowlist from `CORS_ORIGINS` (open in test) → JSON body limit
 1 MB → `GET /health` (runs `SELECT 1`) → the nine routers → `notFound` → `errorHandler`. Every error leaves

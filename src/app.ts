@@ -9,6 +9,7 @@ import { errorHandler } from './middleware/errorHandler.js';
 import authRoutes from './modules/auth/auth.routes.js';
 import referenceRoutes from './modules/reference/reference.routes.js';
 import clientRoutes from './modules/clients/clients.routes.js';
+import signatureTemplateRoutes from './modules/signatureTemplates/signatureTemplates.routes.js';
 import serviceLevelRoutes from './modules/serviceLevels/serviceLevels.routes.js';
 import additionalServiceRoutes from './modules/additionalServices/additionalServices.routes.js';
 import freightItemRoutes from './modules/freightItems/freightItems.routes.js';
@@ -47,6 +48,7 @@ app.get(
 
 app.use('/api/auth', authRoutes);
 app.use('/api/reference', referenceRoutes);
+app.use('/api/clients/:clientId/signature-templates', signatureTemplateRoutes); // before /api/clients
 app.use('/api/clients', clientRoutes);
 app.use('/api/service-levels', serviceLevelRoutes);
 app.use('/api/additional-services', additionalServiceRoutes);

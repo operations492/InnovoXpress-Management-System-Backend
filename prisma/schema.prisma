@@ -118,6 +118,10 @@ model Client {
   rateCardLinks RateCardClient[]
   invoices      Invoice[]
 
+  /// Where this customer's own release letter / BOL wants its signature, name
+  /// and date stamped. One per document kind. See ClientSignatureTemplate.
+  signatureTemplates ClientSignatureTemplate[]
+
   @@map("clients")
 }
 
@@ -1049,9 +1053,41 @@ model OrderDocumentSignature {
   capturedByDriver   Driver?  @relation(fields: [capturedByDriverId], references: [id], onDelete: SetNull)
   capturedByUserId   String?
 
+  /// The printed name of the person who signed this document at the stop.
+  /// Null on signatures captured before the name was asked for.
+  signerName String?
+
   @@unique([documentId, leg])
   @@index([documentId])
   @@map("order_document_signatures")
+}
+
+/// Per-customer positions for the e-signature on a consignment document.
+///
+/// A customer's release letter or BOL has its own signature, name and date
+/// boxes; this records where they sit so the signed copy is stamped in place.
+/// One row per customer per document kind. Added by
+/// prisma/sql/clientSignatureTemplates.sql, not by db:push.
+model ClientSignatureTemplate {
+  id       String            @id @default(cuid())
+  clientId String
+  client   Client            @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  kind     OrderDocumentKind
+
+  /// SignatureField[]: { leg: 'PICKUP'|'DELIVERY', field: 'SIGNATURE'|'NAME'|'DATE', page: int (0-based), x, y, w, h: fractions 0..1 of the page, measured from the TOP-LEFT }
+  fields Json @default("[]")
+
+  /// Sample copy of the client's document, kept so the positions can be edited later. Lives in the order-docs bucket.
+  samplePath String?
+  sampleMime String?
+
+  updatedByUserId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([clientId, kind])
+  @@map("client_signature_templates")
 }
 
 /// Where a postal code came from. The distinction exists so redrawing a shape can
