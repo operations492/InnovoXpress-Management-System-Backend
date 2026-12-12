@@ -38,13 +38,12 @@ export async function withSweepLock<T>(fn: (db: Db) => Promise<T>): Promise<T | 
 // Snapshot (read-only)
 // ---------------------------------------------------------------------------
 
-/** Orders a rule could care about: not delivered, pickup opening within the lead, not ancient. */
-export function loadOrderCandidates(db: Db, soon: Date, lookback: Date) {
+/** Orders a rule could care about: not delivered, pickup opening within the lead (however old). */
+export function loadOrderCandidates(db: Db, soon: Date) {
   return db.consignment.findMany({
     where: {
       status: { not: 'DELIVERED' },
       pickupAfter: { lte: soon },
-      OR: [{ pickupBefore: { gte: lookback } }, { deliverBefore: { gte: lookback } }],
     },
     select: {
       id: true,

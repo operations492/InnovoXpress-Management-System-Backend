@@ -33,14 +33,9 @@ export const THRESHOLDS = {
   silentWarnMin: 10,
   /** …and Critical after this many. */
   silentCriticalMin: 20,
-  /**
-   * A deadline (or a silence) that began longer ago than this is history, not
-   * something to act on now. Without it the first sweep would raise a Critical
-   * for every stale order in the database; those still show under the board's
-   * "Overdue" date filter.
-   */
-  lookbackHours: 24,
 } as const;
+// No age cut-off, on purpose: a job stuck for days is exactly what an operator
+// must see. An abandoned order is silenced by dismissing it with a reason.
 
 const MIN_MS = 60_000;
 
@@ -103,7 +98,6 @@ const iso = (d: Date) => d.toISOString();
 /** Every alert that should be open at `now`, given the snapshot. */
 export function wantedAlerts(snap: Snapshot, now: Date): WantedAlert[] {
   const t = now.getTime();
-  const lookback = t - THRESHOLDS.lookbackHours * 60 * MIN_MS;
   const out: WantedAlert[] = [];
 
   for (const o of snap.orders) {
@@ -115,7 +109,7 @@ export function wantedAlerts(snap: Snapshot, now: Date): WantedAlert[] {
     if (o.status === 'UNASSIGNED' || !o.driverId) {
       // 1 · Needs a driver. Stays the one alert for an unassigned order even once
       // its windows close, so an order never carries two Criticals for one cause.
-      if (pa - t <= THRESHOLDS.needsDriverLeadMin * MIN_MS && db >= lookback) {
+      if (pa - t <= THRESHOLDS.needsDriverLeadMin * MIN_MS) {
         out.push({
           rule: 'NEEDS_DRIVER',
           severity: t >= pa ? 'CRITICAL' : 'WARNING',
@@ -142,7 +136,7 @@ export function wantedAlerts(snap: Snapshot, now: Date): WantedAlert[] {
     }
 
     // 3a · Late for pickup.
-    if (BEFORE_PICKUP.has(o.status) && t > pb && pb >= lookback) {
+    if (BEFORE_PICKUP.has(o.status) && t > pb) {
       out.push({
         rule: 'LATE_PICKUP',
         severity: 'CRITICAL',
@@ -154,7 +148,7 @@ export function wantedAlerts(snap: Snapshot, now: Date): WantedAlert[] {
     }
 
     // 3b · Late delivery.
-    if (t > db && db >= lookback) {
+    if (t > db) {
       out.push({
         rule: 'LATE_DELIVERY',
         severity: 'CRITICAL',
@@ -173,7 +167,7 @@ export function wantedAlerts(snap: Snapshot, now: Date): WantedAlert[] {
     if (!since) continue; // nothing to measure from; cannot happen for a started job
     const s = since.getTime();
     const silentMin = (t - s) / MIN_MS;
-    if (silentMin < THRESHOLDS.silentWarnMin || s < lookback) continue;
+    if (silentMin < THRESHOLDS.silentWarnMin) continue;
     out.push({
       rule: 'DRIVER_SILENT',
       severity: silentMin >= THRESHOLDS.silentCriticalMin ? 'CRITICAL' : 'WARNING',

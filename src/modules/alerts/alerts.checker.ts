@@ -38,9 +38,8 @@ async function sweep(now: Date): Promise<{ ran: boolean }> {
     const result = await repo.withSweepLock(async (db) => {
       const t = now.getTime();
       const soon = new Date(t + THRESHOLDS.needsDriverLeadMin * 60_000);
-      const lookback = new Date(t - THRESHOLDS.lookbackHours * 3_600_000);
 
-      const orders = await repo.loadOrderCandidates(db, soon, lookback);
+      const orders = await repo.loadOrderCandidates(db, soon);
       const started = await repo.loadStartedJobs(db);
 
       const byDriver = new Map<string, string[]>();

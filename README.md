@@ -1560,7 +1560,8 @@ additive and idempotent). Operators and admins only — every route is behind
 
 Silence = now − latest of `driver_positions.updatedAt` (server receive time) and the driver's latest
 `tracking_events.recordedAt` on their started orders. One `DRIVER_SILENT` per driver, pointing at their
-most urgent order. Any deadline (or silence) that began more than 24 h ago is ignored.
+most urgent order. There is no age cut-off: an order stuck for days alerts like any other, and an
+abandoned order (there is no CANCELLED status) is silenced by dismissing it with a reason.
 
 `dedupKey` names the situation — e.g. `LATE_PICKUP:{consignmentId}:{driverId}:{pickupBefore}` — so a
 reassignment or a time edit is a new alert and the same problem seen every sweep is the same one.

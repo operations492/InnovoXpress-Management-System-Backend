@@ -326,8 +326,9 @@ logged.
 - **Alerts are conditions, not messages.** One open alert per situation (partial unique index on
   `alerts."dedupKey"` where not resolved); the key includes the deadline and driver, so editing an
   order's times or reassigning it is a new situation. Silence is measured on **server receive time**
-  (`driver_positions.updatedAt`), never the phone's `recordedAt`. Deadlines older than 24 h are
-  ignored so a deploy does not raise Criticals for stale data. `ops:alerts` carries `{id, op}` only.
+  (`driver_positions.updatedAt`), never the phone's `recordedAt`. There is **no age cut-off**: an
+  order stuck for days alerts (an abandoned one is silenced by dismissing it with a reason, since
+  there is no CANCELLED status). `ops:alerts` carries `{id, op}` only.
   The alert tables have no FKs to consignments/drivers on purpose: seed and test cleanup clear those.
 
 ---

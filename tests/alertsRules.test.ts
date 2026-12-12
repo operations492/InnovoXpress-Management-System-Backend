@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import {
   wantedAlerts,
   lateMinutesFor,
-  THRESHOLDS,
   type OrderSnap,
   type DriverSnap,
 } from '../src/modules/alerts/alerts.rules.js';
@@ -47,9 +46,10 @@ describe('Needs a driver', () => {
     ]);
   });
 
-  it('ignores orders whose delivery deadline is older than the lookback', () => {
-    const old = at(-(THRESHOLDS.lookbackHours * 60 + 1));
-    expect(rules([order({ pickupAfter: at(-2000), pickupBefore: at(-1990), deliverBefore: old })])).toEqual([]);
+  it('still alerts for an order stuck for days (no age cut-off)', () => {
+    expect(rules([order({ pickupAfter: at(-5000), pickupBefore: at(-4990), deliverBefore: at(-4000) })])).toEqual([
+      'NEEDS_DRIVER:CRITICAL',
+    ]);
   });
 
   it('keys the situation on the order and its pickup time', () => {
@@ -107,6 +107,12 @@ describe('Driver location not received', () => {
     expect(rules([], [driver({ lastPositionAt: at(-9), lastTapAt: at(-30) })])).toEqual([]);
     expect(rules([], [driver({ lastPositionAt: at(-12), lastTapAt: at(-30) })])).toEqual(['DRIVER_SILENT:WARNING']);
     expect(rules([], [driver({ lastPositionAt: at(-25), lastTapAt: at(-5) })])).toEqual([]);
+  });
+
+  it('alerts for a driver silent for days while holding a started job', () => {
+    expect(rules([], [driver({ lastPositionAt: at(-3 * 24 * 60), lastTapAt: null })])).toEqual([
+      'DRIVER_SILENT:CRITICAL',
+    ]);
   });
 
   it('turns Critical at 20 minutes', () => {
