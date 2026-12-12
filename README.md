@@ -448,6 +448,7 @@ Rules, in the order they are checked:
 | POST | `/me/shift` | driver | clock on / off |
 | GET | `/?q=&includeInactive=&onShift=` | operator+ | roster with live load |
 | GET | `/locations/latest?withinMinutes=&onShiftOnly=` | operator+ | live positions |
+| GET | `/:id/last-position` | operator+ | one driver's last known position, **any age**, straight from `driver_positions` (no routing call); `{ data: null }` if they never reported, 404 for an unknown driver. The console's live-location window falls back to it when the driver has dropped off the live list |
 
 **My consignments**: `driverId` comes from the token (`req.user.driverId`), never from the URL. Excludes
 `DELIVERED` unless `includeDelivered=true` ("what is left to do, not a growing history"). Each row:

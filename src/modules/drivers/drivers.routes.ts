@@ -65,6 +65,15 @@ router.get(
   locations.latest,
 );
 
+// Where one driver was last seen, however long ago. The live list above drops
+// a driver after POSITION_LIVE_SECONDS; this is for finding one who went quiet.
+router.get(
+  '/:id/last-position',
+  requireMinRole('operator'),
+  validate(driverIdParamSchema, 'params'),
+  locations.lastPosition,
+);
+
 // The Drivers tab owns the roster. Reads are operator+, writes are admin.
 router.get('/:id', requireMinRole('operator'), validate(driverIdParamSchema, 'params'), controller.get);
 

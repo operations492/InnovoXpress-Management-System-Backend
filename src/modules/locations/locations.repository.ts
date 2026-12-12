@@ -82,3 +82,34 @@ export function upsertPosition(row: {
     WHERE driver_positions."recordedAt" <= EXCLUDED."recordedAt"
   `;
 }
+
+/** A driver and their stored position; the position half is null if they never reported. */
+export interface LastPositionRow {
+  driverId: string;
+  name: string;
+  lat: number | null;
+  lng: number | null;
+  accuracyM: number | null;
+  speedMps: number | null;
+  headingDeg: number | null;
+  recordedAt: Date | null;
+}
+
+/**
+ * Where one driver was last heard from, however long ago.
+ *
+ * Unlike findLivePositions there is no recency, shift or active filter: this
+ * answers "where did we last see them?", which matters most exactly when they
+ * have gone quiet. No row means the driver does not exist.
+ */
+export async function findLastPosition(driverId: string): Promise<LastPositionRow | null> {
+  const rows = await prisma.$queryRaw<LastPositionRow[]>`
+    SELECT
+      d.id AS "driverId", d.name, p.lat, p.lng, p."accuracyM", p."speedMps",
+      p."headingDeg", p."recordedAt"
+    FROM drivers d
+    LEFT JOIN driver_positions p ON p."driverId" = d.id
+    WHERE d.id = ${driverId}
+  `;
+  return rows[0] ?? null;
+}

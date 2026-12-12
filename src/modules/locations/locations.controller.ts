@@ -23,3 +23,8 @@ export const latest = asyncHandler(async (req, res) => {
   const query = getValidatedQuery<LatestLocationsQuery>(req);
   res.status(200).json(await service.latestLocations(query));
 });
+
+/** One driver's last known position, any age (console live-location window). */
+export const lastPosition = asyncHandler(async (req, res) => {
+  res.status(200).json(await service.lastPosition(req.params.id as string));
+});

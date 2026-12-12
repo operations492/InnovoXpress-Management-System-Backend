@@ -1,5 +1,6 @@
 import { env } from '../../config/env.js';
 import type { RecordLocationsInput, LatestLocationsQuery } from '../../schemas/driver.schema.js';
+import { AppError } from '../../utils/httpError.js';
 import * as repo from './locations.repository.js';
 
 /**
@@ -80,5 +81,31 @@ export async function latestLocations(q?: LatestLocationsQuery) {
   return {
     data: await repo.findLivePositions(cutoff, onShiftOnly),
     meta: { withinSeconds: Math.round(windowMs / 1000), onShiftOnly },
+  };
+}
+
+/**
+ * One driver's last known position, whatever its age — the console's
+ * live-location window falls back to this when the driver has dropped off the
+ * live list, so a driver who went quiet is still shown where they were last seen.
+ * Read straight from `driver_positions`: no routing engine, nothing metered.
+ *
+ * `data: null` when the driver has never reported; 404 for an unknown driver.
+ */
+export async function lastPosition(driverId: string) {
+  const row = await repo.findLastPosition(driverId);
+  if (!row) throw AppError.notFound('Driver not found');
+  if (row.lat === null || row.lng === null || row.recordedAt === null) return { data: null };
+  return {
+    data: {
+      driverId: row.driverId,
+      name: row.name,
+      lat: row.lat,
+      lng: row.lng,
+      accuracyM: row.accuracyM,
+      speedMps: row.speedMps,
+      headingDeg: row.headingDeg,
+      recordedAt: row.recordedAt,
+    },
   };
 }
