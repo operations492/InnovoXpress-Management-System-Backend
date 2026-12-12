@@ -53,9 +53,9 @@ Everything below is real and shipped. Nothing here is a plan.
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
 | Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
-| Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it); operators may search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
-| Rate cards | Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
-| Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports |
+| Clients | Admin-only list (reads included) with a stored address, under Finance → Clients in the console (the console no longer prefills an order’s sender from it); operators may only search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
+| Rate cards | Admin-only, like zone lists and invoices (§5). Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
+| Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports (admin-only; quoting itself is operator+) |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -137,6 +137,20 @@ Confusing these is the usual source of security bugs here.
    pass through; a driver must be the assigned driver. Returns **403 for both "not yours" and "does not
    exist"**, so a driver cannot probe which order ids are real. Chat has the same idea in
    `requireConversationMember`: membership, not role, and 403 for both cases, with no admin bypass.
+
+**Finance is admin-only, enforced by the server.** Every route under `/api/rate-cards`,
+`/api/zone-lists`, `/api/invoices` (incl. `/settings`) and `/api/quote-reports` sits behind one
+file-wide `router.use(authenticate, requireMinRole('admin'))` per router; an operator gets 403.
+`GET /api/clients` and `GET /api/clients/:id` are admin too (client writes always were), with only
+`GET /api/clients/search` and `POST /api/clients/quick` left operator for the Quick quote and the
+consignment form. `/api/users` was already admin. Operators keep `/api/quotes` and
+`/api/consignments/:id/quotes` (overrides with reasons, every change in quote versions and the immutable
+`price_log`), all of `/api/consignments/*` incl. `/services/:clientId` and `/distance`, `/api/reference`,
+GET reads of `/api/service-levels`, `/api/freight-items` and `/api/additional-services`, and drivers,
+chat, map and routes. Server-side quoting calls the rate-card / zone / pricing services in-process, so
+locking those HTTP routes does not affect it. The console hides Finance (now incl. Clients, at
+`/finance/clients`; `/clients` redirects) and Users from non-admins, and `AdminOnlyRoute` shows a "Not
+available" card to anyone who types one of those URLs — presentation only.
 
 ### The `role` claim is not our role
 Supabase's top-level `role` claim is always `anon` / `authenticated` / `service_role`. It is the

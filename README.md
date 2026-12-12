@@ -152,6 +152,21 @@ from `users.role` by `users.service.syncClaims`, and the middleware reads it fro
 → 403 `Requires <role> role or higher`. `requireDriver` additionally requires a linked `driverId` → else
 403 `This endpoint is for the driver app`.
 
+**Finance is admin-only, enforced here.** Every route under `/api/rate-cards`, `/api/zone-lists`,
+`/api/invoices` (including `/settings`) and `/api/quote-reports` sits behind one file-wide
+`router.use(authenticate, requireMinRole('admin'))`, so an operator gets 403. `GET /api/clients` and
+`GET /api/clients/:id` are admin too (client writes always were); `GET /api/clients/search` and
+`POST /api/clients/quick` stay operator+ because the Quick quote window and the consignment form use
+them. `/api/users` was already admin-only. Operators keep `/api/quotes` and
+`/api/consignments/:id/quotes` (Quick quote, the Quoted price tab, overrides with reasons — each change
+lands in quote versions and the immutable `price_log`), all of `/api/consignments` including
+`/services/:clientId` and `/distance`, `/api/reference`, the GET reads of `/api/service-levels`,
+`/api/freight-items` and `/api/additional-services`, and drivers, chat, map and routes. Server-side
+quoting calls the rate-card, zone and pricing services in-process, so locking their HTTP routes does not
+touch it. The console hides Finance (Clients included) and Users from non-admins, and its
+`AdminOnlyRoute` shows a "Not available" card to anyone else who types one of those URLs — presentation
+only; this gate is the enforcement.
+
 ### Layer 3 — is this record yours? (`src/middleware/ownership.ts`)
 
 `allowOperatorOrAssignedDriver`: operators and admins pass; a driver passes only when
@@ -655,16 +670,17 @@ structurally identical to the Message DTO**. Delivery is best-effort; the client
 
 ### 4.12 Clients — `/clients`
 
-The companies whose parcels move. Admin-managed. The code prefixes every order number the client is
-ever given, and the default pickup address is what the console copies into a consignment's **sender**
-snapshot when an operator picks the client.
+The companies whose parcels move. Admin-managed, and **listing or reading them is admin-only too** —
+the console shows them under Finance → Clients (`/finance/clients`; the old `/clients` redirects).
+Operators reach customers only through `/search` and `/quick`. The code prefixes every order number
+the client is ever given. The stored address is no longer copied into a consignment's sender.
 
 | Method | Path | Who | Body / query | Notes |
 |---|---|---|---|---|
-| GET | `/` | operator+ | `?includeInactive=true` to include retired | ordered by name |
+| GET | `/` | admin | `?includeInactive=true` to include retired | ordered by name |
 | GET | `/search` | operator+ | `?q=` (2–80) | the quote window's and consignment form's customer picker: active customers; phone hits first (any formatting, ≥ 4 digits), then name / contact / code prefix / email; at most 20 |
 | POST | `/quick` | operator+ | `{ name, phone (≥ 7 digits), email?, company? }` | 201; operator quick-create, see below |
-| GET | `/:id` | operator+ | | 404 if unknown |
+| GET | `/:id` | admin | | 404 if unknown |
 | POST | `/` | admin | `{ name (1–120), code (2–6 alphanumeric), address? }` | 201; name and code unique case-insensitively → 409; the code is upper-cased |
 | PATCH | `/:id` | admin | `{ name?, code?, active?, address? }` (at least one) | **409 on a code change once the client has orders** |
 | DELETE | `/:id` | admin | | 204; **409 if any order references it** ("deactivate it instead") |
@@ -837,12 +853,13 @@ wrong and this is deliberately not bug-compatible with it.
 `scripts/pdfSpike.ts` is the spike this grew out of and is now redundant; it is kept only because it
 renders straight to a file without a server.
 
-### 4.16 Quotes — `/quotes`, `/consignments/:id/quotes`, `/quote-reports` (operator+)
+### 4.16 Quotes — `/quotes`, `/consignments/:id/quotes` (operator+), `/quote-reports` (admin)
 
 A **quote** is an **estimate** of what a job will cost, worked out from the customer's rate card. It
 fixes the carriage values, the levy and each additional service's price. **Waiting is never in a
 quote's total** — a quote carries only its waiting *terms* (free minutes, price per minute), shown as
-information and used later by the invoice. Every route is operator+, and **drivers never see a price**:
+information and used later by the invoice. Quoting is operator+; the reports and every `/invoices`
+route below are admin-only (§3, Finance). **Drivers never see a price**:
 nothing here is added to the consignment DTO, the driver app or a realtime payload.
 
 Where it is used: the **Quick quote** window beside *New consignment* (a phone enquiry, no order
@@ -857,12 +874,12 @@ quoted job from it; and Finance → Quotes.
 | GET | `/quotes/:quoteId` | operator+ | | `{ quote, versions, priceLog }` |
 | GET | `/consignments/:id/quotes` | operator+ | | `{ current, versions, locked, orderMissing, changedSinceQuote, sourceQuickQuote, priceLog, … }` |
 | POST | `/consignments/:id/quotes` | operator+ | `{ afterHours, typedKm?, overrides?, serviceOverrides?, reasons, calcHash, fromQuickQuote?, sourceQuoteId? }` | priced from the **saved** order; the next version; **409 once locked** |
-| GET | `/quote-reports/saved` | operator+ | `?from&to&q&kind=ALL\|QUICK\|ORDER&match&allVersions&page` | 50 a page, newest first |
-| GET | `/quote-reports/changes` | operator+ | `?from&to&groupBy=operator\|client\|level\|field` | price changes against the card, MATCHED quotes only |
-| GET | `/quote-reports/gaps` | operator+ | `?from&to` | rate card gaps: NO_MATCH quotes grouped by what would fix them |
-| GET | `/quote-reports/vs-invoice` | operator+ | `?from&to&clientId` | what each quoted job was quoted against what its invoice line charged |
+| GET | `/quote-reports/saved` | admin | `?from&to&q&kind=ALL\|QUICK\|ORDER&match&allVersions&page` | 50 a page, newest first |
+| GET | `/quote-reports/changes` | admin | `?from&to&groupBy=operator\|client\|level\|field` | price changes against the card, MATCHED quotes only |
+| GET | `/quote-reports/gaps` | admin | `?from&to` | rate card gaps: NO_MATCH quotes grouped by what would fix them |
+| GET | `/quote-reports/vs-invoice` | admin | `?from&to&clientId` | what each quoted job was quoted against what its invoice line charged |
 | POST | `/invoices/:id/lines/:lineId/price-source` | **admin** | `{ key: 'base'\|'distance'\|'waiting'\|'service:<id>'\|'levy', source: 'CARD'\|'QUOTE' }` | charge one row of a quoted job from the card or the quote |
-| GET | `/invoices/:id/lines/:lineId/price-log` | operator+ | | the job's price history |
+| GET | `/invoices/:id/lines/:lineId/price-log` | admin | | the job's price history |
 | POST | `/invoices/:id/lines/:lineId/quote` | **admin** | `{ quoteId: string \| null }` | which saved version of the job's quote prices this line; `null` = rate card only. Returns the invoice detail |
 | POST | `/invoices/:id/use-card-price` | **admin** | (none) | reprices every job on the invoice from the rate card only; `{ invoice, priced, skipped: [{ lineId, orderNo, reason }] }` |
 
@@ -916,8 +933,9 @@ does when a quote cannot be applied. A job with no quote is priced exactly as be
 keeps both sides (`cardAmount` / `quotedAmount` and their working) and which one is charged
 (`source`); the line has `priceSource = 'QUOTE'`.
 
-- **"Use card price" / "Use quoted price" is admin-only.** Operators see the Rate card | Quoted |
-  Charged columns and the reasons, read-only. Levy and tax follow the switch; the free waiting minutes
+- **"Use card price" / "Use quoted price" is admin-only** — as is every invoice route now (operators
+  cannot open invoices at all). The invoice screen shows the Rate card | Quoted | Charged columns and
+  the reasons beside the switch. Levy and tax follow the switch; the free waiting minutes
   follow the waiting row's side. 409 when the job is not priced from a quote or the chosen side has no
   amount. Reprice keeps the admin's switches (any that no longer apply are logged) and still discards
   hand edits. Writes are optimistic on the line's `updatedAt`: a line changed since it was read is a 409.
@@ -932,7 +950,7 @@ keeps both sides (`cardAmount` / `quotedAmount` and their working) and which one
   - **"Use rate card price" — admin, whole invoice.** `POST /invoices/:id/use-card-price` reprices
     every job from the rate card only and sets `cardOnly` on each line it priced. A job the card
     cannot price is skipped, left unchanged and listed in `skipped` with its reason.
-  - **Editable rates — operator+, through the existing line edit (`PATCH`).** The edit now also takes
+  - **Editable rates — admin, through the existing line edit (`PATCH`).** The edit now also takes
     `levyPct` and `taxPct` (0–100, at most 2 decimals) and the After Hour Charge row — including the
     one the system adds automatically (it is now `editable`; older stored lines report it editable
     too). **Only rates are typed, never a total**: levy, tax, sub total and grand total amounts stay
@@ -953,7 +971,7 @@ reason, in the same transaction as the change. **It is immutable**: a trigger re
 `DELETE` and `TRUNCATE`, it has no foreign keys so it outlives what it mentions, and `npm run seed`
 leaves it alone.
 
-**Reports** (`/quote-reports`, Finance → Quotes) are read-only, every figure includes tax, and only
+**Reports** (`/quote-reports`, Finance → Quotes, admin-only) are read-only, every figure includes tax, and only
 current versions count (the saved list can show old ones). The default range is the last 30 business
 days.
 
@@ -1182,7 +1200,7 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
 - **One transaction each.** `createInvoiceWithLines` writes header, lines and totals together (a clash
   no longer leaves an empty invoice). `addLinesLocked` locks the invoice row and re-checks it is still
   OPEN after pricing. `refreshTotals` locks the row too, so concurrent edits cannot write stale sums.
-- **A job claimed by two operators at once** is a 409 that says so, not "Duplicate value".
+- **A job claimed by two admins at once** is a 409 that says so, not "Duplicate value".
 - **The distance is stored on the order** (`consignments.billableDistanceM`): measured once when the
   order is logged and again only when a pin moves, so pricing a job normally costs no Google call at
   all. An order without one (engine down at logging) is looked up at pricing and stored then.
@@ -1228,7 +1246,7 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
   amount. Terms are the only way to change Distance and Waiting: a `distanceAmount` /
   `waitingAmount` equal to the stored amount is accepted and ignored, any other is a 400. A quote
   side on an unquoted job is a 400. Totals, levy and tax recompute as for any edit; the line is marked edited.
-- `GET /api/invoices/:id/lines/:lineId/service-options` (operator+) →
+- `GET /api/invoices/:id/lines/:lineId/service-options` (admin) →
   `{ rateCard: { id, name, isGeneric } | null, services: [{ id, name, rate, source: 'CARD' | 'GENERIC' | 'STANDARD', onJob }] }`:
   the active manual additional services (never After Hour) for the job's service level on its
   delivery business day, each at the customer's card price, else Generic's, else its `defaultRate`;
@@ -1504,6 +1522,7 @@ credentials for the user's and break every later Storage upload.
 | Save a quote with a changed value and no reason (< 3 characters) | 400 |
 | Save an order quote once the order is `EN_ROUTE_TO_PICKUP` or later | 409 |
 | Operator token on `POST /invoices/:id/lines/:lineId/price-source` | 403 |
+| Operator token on any `/rate-cards`, `/zone-lists`, `/invoices` or `/quote-reports` route, or on `GET /clients` / `GET /clients/:id` | 403 |
 | Add a customer to a card while they have another active card overlapping its dates (or move/reactivate a card into that clash) | 409 |
 | Add a customer to the Generic card | 400 |
 | Delete the Generic card | 409 |

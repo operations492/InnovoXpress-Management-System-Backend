@@ -21,25 +21,25 @@ import * as controller from './rateCards.controller.js';
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, requireMinRole('admin'));
 
 /*
- * Rates are margin. Operators may read them — a dispatcher quoting a job needs
- * to — but a driver must never see what their customer is charged, which is why
- * the floor here is `operator` and not the ownership check used on orders.
+ * Rates are margin, so this whole router is admin-only — reads included. An
+ * operator quoting a job goes through `/api/quotes`, which reads the cards
+ * in-process through the service rather than over these routes, and a driver
+ * must never see what their customer is charged.
  */
-router.get('/', requireMinRole('operator'), validate(listRateCardsQuerySchema, 'query'), controller.list);
-router.get('/:id', requireMinRole('operator'), validate(rateCardIdParamSchema, 'params'), controller.get);
+router.get('/', validate(listRateCardsQuerySchema, 'query'), controller.list);
+router.get('/:id', validate(rateCardIdParamSchema, 'params'), controller.get);
 
-router.post('/', requireMinRole('admin'), validate(createRateCardSchema), controller.create);
+router.post('/', validate(createRateCardSchema), controller.create);
 router.patch(
   '/:id',
-  requireMinRole('admin'),
   validate(rateCardIdParamSchema, 'params'),
   validate(updateRateCardSchema),
   controller.update,
 );
-router.delete('/:id', requireMinRole('admin'), validate(rateCardIdParamSchema, 'params'), controller.remove);
+router.delete('/:id', validate(rateCardIdParamSchema, 'params'), controller.remove);
 
 /*
  * Customers on a card. A card is shared: customers are linked to it rather than
@@ -50,26 +50,23 @@ router.delete('/:id', requireMinRole('admin'), validate(rateCardIdParamSchema, '
  */
 router.post(
   '/:id/clients',
-  requireMinRole('admin'),
   validate(rateCardIdParamSchema, 'params'),
   validate(rateCardClientBodySchema),
   controller.addClient,
 );
 router.delete(
   '/:id/clients/:clientId',
-  requireMinRole('admin'),
   validate(rateCardClientParamSchema, 'params'),
   controller.removeClient,
 );
 
 /*
  * What a job would cost on this card. A POST because the question has a body,
- * not because anything is created — it reads, stores nothing, and is open to
- * operators for the same reason the rates themselves are.
+ * not because anything is created — it reads and stores nothing. Admin-only
+ * like the rest of the router; operators quote through `/api/quotes`.
  */
 router.post(
   '/:id/quote',
-  requireMinRole('operator'),
   validate(rateCardIdParamSchema, 'params'),
   validate(quoteSchema),
   controller.quote,
@@ -81,21 +78,18 @@ router.post(
  */
 router.get(
   '/:id/rates',
-  requireMinRole('operator'),
   validate(rateCardIdParamSchema, 'params'),
   validate(listRatesQuerySchema, 'query'),
   controller.listRates,
 );
 router.put(
   '/:id/rates',
-  requireMinRole('admin'),
   validate(rateCardIdParamSchema, 'params'),
   validate(putRouteRateSchema),
   controller.putRate,
 );
 router.delete(
   '/:id/rates/:rateId',
-  requireMinRole('admin'),
   validate(rateParamSchema, 'params'),
   controller.removeRate,
 );
@@ -106,7 +100,6 @@ router.delete(
  */
 router.delete(
   '/:id/service-levels/:serviceLevelId',
-  requireMinRole('admin'),
   validate(serviceLevelParamSchema, 'params'),
   controller.removeServiceLevel,
 );
@@ -120,14 +113,12 @@ router.delete(
  */
 router.get(
   '/:id/services',
-  requireMinRole('operator'),
   validate(rateCardIdParamSchema, 'params'),
   validate(listCardServicesQuerySchema, 'query'),
   controller.listServices,
 );
 router.put(
   '/:id/services',
-  requireMinRole('admin'),
   validate(rateCardIdParamSchema, 'params'),
   validate(putCardServicesSchema),
   controller.putServices,
