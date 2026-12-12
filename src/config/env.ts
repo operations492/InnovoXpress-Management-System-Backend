@@ -76,9 +76,6 @@ const envSchema = z.object({
   // so the password-free "pick your name from a list" sign-in — and the hole it
   // left open — no longer exists.
 
-  /** How many days of GPS trail to keep. Enforced by a pg_cron job. */
-  LOCATION_RETENTION_DAYS: z.coerce.number().int().positive().default(7),
-
   /*
    * Google Routes — road distances, drive times and optimised stop order.
    *
@@ -132,15 +129,6 @@ const envSchema = z.object({
    * driver in an underpass or a warehouse dead-spot does not blink off and on.
    */
   POSITION_LIVE_SECONDS: z.coerce.number().int().positive().default(120),
-
-  /**
-   * How far a driver must move before a fix is worth KEEPING as history.
-   *
-   * Only filters `driver_locations`; the live position is always overwritten. Small
-   * enough to keep a trail honest, large enough that a phone sitting on a dashboard
-   * does not write its own GPS jitter into the record forever.
-   */
-  HISTORY_MIN_MOVE_M: z.coerce.number().positive().default(15),
 
   /*
    * Outgoing mail, for sending invoices. All optional so the API still starts

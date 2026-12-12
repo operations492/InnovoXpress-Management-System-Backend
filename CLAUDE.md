@@ -46,7 +46,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | POD coordinates | Every proof keeps the driver's live position and its device fix time, snapshotted at capture — the phone sends nothing new |
 | Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
 | Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
-| GPS | Batched pings; live position table + significant-movement history; 7-day retention |
+| GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
 | Planned routes | One active plan per driver; sequence stored, line regenerated; reorder with optimistic locking; optimise preview |
@@ -298,10 +298,14 @@ logged.
 - **Addresses are snapshots** on the consignment, not references, so editing a client's address never
   rewrites dispatched history. Coordinates are captured by the console's TomTom picker and are nullable.
   **No address text is validated** beyond length: the coordinate is what the system routes on.
-- **Live position vs history.** `driver_positions` holds one row per driver, overwritten forever, and is
-  what "where is the driver now" reads. `driver_locations` is append-only and keeps a ping only when the
-  driver moved at least `HISTORY_MIN_MOVE_M` (15 m) from the last kept point. Answering both questions
-  from one table made liveness depend on movement: a parked courier vanished from the map.
+- **Live position, no history.** `driver_positions` holds one row per driver, overwritten forever, and is
+  what "where is the driver now" reads. `POST /api/drivers/me/locations` upserts it once per batch and
+  still answers `{ accepted, position }` with `accepted` always 0, so installed apps keep working. The
+  GPS trail (`driver_locations`, `GET /:id/trail`, `LOCATION_RETENTION_DAYS`, `HISTORY_MIN_MOVE_M`,
+  the prune job) was removed as unused: where a driver went can no longer be replayed. (Answering
+  "where now" from that history once made liveness depend on movement — a parked courier vanished.)
+  `reset_driver_shifts()` takes its last fix from `driver_positions`, and the POD coordinate snapshot
+  is copied from the same live row, so neither lost anything.
 - **A planned route is a plan.** It records an intended visiting order and gates nothing. The
   **sequence is stored; the line never is** — geometry comes from the engine on every read, now behind a TTL cache because the engine is metered. **The computer
   suggests, the operator decides**: optimise is a preview until the operator saves the order.
@@ -345,7 +349,9 @@ logged.
   Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code
   selects `rate_cards."clientId"`, which no longer exists. `removeWalkIn.sql` drops `consignments."customerName"` and is **opt-in**: only
   `npm run db:removeWalkIn` runs it, after the code that stops using it is deployed (the legacy `WLK`
-  customer and its orders were deleted; README §4.12).
+  customer and its orders were deleted; README §4.12). `dropDriverLocations.sql` drops the removed
+  GPS trail table `driver_locations` and is **opt-in** the same way: only `npm run db:dropTrail`
+  runs it, after the backend that no longer writes the trail is deployed.
   **Invoice pricing now queries `quotes`, so `quotes.sql` must be applied before deploying this
   backend** — without it every invoice price fails, quoted or not. `ratingV2.sql` swaps
   stored working hours into after-hours ranges and is guarded to do it once. `constraints.sql` revokes across the whole schema, and
@@ -398,6 +404,9 @@ logged.
 - `/api/drivers/roster`, `/api/drivers/session`, `ALLOW_DRIVER_SELF_SELECT` (the password-free driver
   sign-in). `super_admin` role.
 - `prisma/seedNust.ts` and the `NST-` prefix (replaced by `seedGta.ts`).
+- The GPS trail: `GET /api/drivers/:id/trail`, writes to `driver_locations` (the table itself goes with
+  the opt-in `npm run db:dropTrail`), `LOCATION_RETENTION_DAYS`, `HISTORY_MIN_MOVE_M`, and the
+  `prune-driver-locations` pg_cron job with `prune_driver_locations()`.
 - Photon geocoding (the console uses TomTom Search). `senderArea` / `receiverArea` (now `senderProvince`
   / `receiverProvince`).
 - `weightKg`, `packageType`, the `PackageType` enum, `packageTypes` in `/api/reference`.

@@ -573,7 +573,6 @@ async function createLogin(opts: {
 async function main() {
   // 0. wipe — order matters: children before parents, files before rows.
   await wipeStorage();
-  await prisma.driverLocation.deleteMany();
   await prisma.proofOfDelivery.deleteMany();
   await prisma.trackingEvent.deleteMany();
   await prisma.item.deleteMany();

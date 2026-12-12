@@ -31,6 +31,9 @@ const SQL_FILES = [
   // Drops consignments."customerName". Opt-in (see OPT_IN below), so no
   // routine run of this applier can drop a column a still-deployed old build reads.
   'removeWalkIn.sql',
+  // Drops the GPS trail (driver_locations + its prune job). Opt-in (see OPT_IN
+  // below): run only once the backend that no longer writes the trail is live.
+  'dropDriverLocations.sql',
   // Shared rate cards: moves rate_cards."clientId" into rate_card_clients, adds
   // the Generic card and the revision triggers. Needs btree_gist from
   // financeGuards.sql and the invoice_lines table from invoices.sql.
@@ -46,6 +49,7 @@ const SQL_FILES = [
  */
 const OPT_IN: Record<string, string> = {
   'removeWalkIn.sql': '--remove-walk-in',
+  'dropDriverLocations.sql': '--drop-trail',
 };
 
 /**

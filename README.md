@@ -448,7 +448,6 @@ Rules, in the order they are checked:
 | POST | `/me/shift` | driver | clock on / off |
 | GET | `/?q=&includeInactive=&onShift=` | operator+ | roster with live load |
 | GET | `/locations/latest?withinMinutes=&onShiftOnly=` | operator+ | live positions |
-| GET | `/:id/trail?from=&to=&limit=` | operator+ | GPS history |
 
 **My consignments**: `driverId` comes from the token (`req.user.driverId`), never from the URL. Excludes
 `DELIVERED` unless `includeDelivered=true` ("what is left to do, not a growing history"). Each row:
@@ -467,26 +466,25 @@ DELIVERED → NONE
 
 **Locations**: `{ pings: [{ lat, lng, accuracyM?, speedMps?, headingDeg?, consignmentId?, recordedAt? }] }`,
 1–200 per request (the phone buffers offline and flushes). Returns
-`{ accepted, position: { lat, lng, recordedAt } }`. Rules (`locations.service`):
+`{ accepted, position: { lat, lng, recordedAt } }` — `accepted` is always `0` now that no history is
+kept, and stays in the shape so installed driver apps keep working. Rules (`locations.service`):
 
 - A ping in the future is rejected; missing timestamps are spaced 1 ms apart so "latest" is never
   ambiguous.
-- The **live row** (`driver_positions`) is always upserted with the newest ping, but only if its
-  `recordedAt` is not older than what is stored, so a late buffered batch cannot rewind the pin.
-- **History** (`driver_locations`) keeps a ping only when it is at least `HISTORY_MIN_MOVE_M` (15 m,
-  haversine) from the last kept point, starting from the stored live position and walking cumulatively
-  through the batch. A parked driver adds one row, not one per batch.
-- An unknown `consignmentId` is nulled, not rejected (a reseed must not break position reporting).
+- The **live row** (`driver_positions`) is upserted with the newest ping — one database write per
+  batch — but only if its `recordedAt` is not older than what is stored, so a late buffered batch
+  cannot rewind the pin.
+- **No history is kept.** The GPS trail (`driver_locations`, `GET /:id/trail`) was removed as unused;
+  where a driver went cannot be replayed. The POD coordinate snapshot (`podLat`/`podLng`/
+  `podAccuracyM`/`podFixAt`, copied from the live row at capture) is unaffected.
+- An unknown `consignmentId` is stored as sent, not rejected — `driver_positions` has no FK on it,
+  so a reseed must not break position reporting.
 
-**Latest**: reads `driver_positions`, not history. A driver is **live** when `onShift` **and**
+**Latest**: reads `driver_positions`. A driver is **live** when `onShift` **and**
 `recordedAt` is within the window — default `POSITION_LIVE_SECONDS` (120), overridable with
 `withinMinutes` (1–1440; no default on purpose so it cannot silently widen the window). `onShiftOnly`
 defaults to `true`. Returns `{ data: [{ driverId, name, lat, lng, accuracyM?, speedMps?, headingDeg?,
 recordedAt }], meta: { withinSeconds, onShiftOnly } }`.
-
-**Trail**: oldest-first history for drawing a polyline; `limit` 1–5000 (default 1000). Returns
-`{ driver, retentionDays, count, data: [{ lat, lng, accuracyM?, speedMps?, recordedAt, consignmentId? }] }`.
-404 for an unknown driver.
 
 ### 4.8 Dispatch map — `/map` (operator+)
 
@@ -992,7 +990,6 @@ days.
 | `proofs_of_delivery` | photo + signature per leg | `(consignmentId, leg)` unique; file paths, mimes, byte counts; `signedByName`; `capturedByDriverId` (SetNull), `capturedByUserId`, `idempotencyKey`, `replacedAt` |
 | `tracking_events` | audit trail | `fromStatus?` → `toStatus`, `driverId` (SetNull), `actorUserId`, `actorEmail` (plain columns so history survives account deletion), `note`, `recordedAt` |
 | `order_counters` | order-number sequence | PK `(clientId, dateKey)`, `lastSeq`; one atomic upsert per create |
-| `driver_locations` | GPS history, append-only | significant movement only; `consignmentId` FK SetNull; indexes `(driverId, recordedAt)`, `recordedAt`; pruned after 7 days |
 | `driver_positions` | live position, one row per driver | PK `driverId`, overwritten forever; `consignmentId` has **no FK** on purpose (a stale job id is better than losing the position); `recordedAt` is device time |
 | `chat_conversations` | DM or space | `type`; `directKey` unique for DIRECT (sorted member ids), NULL for spaces; `lastMessageAt` |
 | `chat_members` | membership + read state | PK `(conversationId, userId)`; `role` OWNER \| MEMBER; `lastReadAt` |
@@ -1068,8 +1065,8 @@ client keeps a slow poll underneath.
 
 | Job | Schedule | Does |
 |---|---|---|
-| `prune_driver_locations` | `17 3 * * *` (03:17 daily) | `DELETE FROM driver_locations WHERE recordedAt < now() − 7 days` |
-| ~~`reset_driver_shifts`~~ | **not scheduled** (removed on purpose) | the function remains for manual use: every on-shift driver gets `onShift = false`, `shiftEndedAt = max(recordedAt)` of their pings since `shiftStartedAt`, else `now()` |
+| ~~`prune_driver_locations`~~ | **removed** with the GPS trail | the job and its function are gone; `constraints.sql` no longer references `driver_locations` |
+| ~~`reset_driver_shifts`~~ | **not scheduled** (removed on purpose) | the function remains for manual use: every on-shift driver gets `onShift = false`, `shiftEndedAt` = the live row's `recordedAt` in `driver_positions` if it falls inside this shift, else `now()` |
 
 ---
 
@@ -1277,8 +1274,8 @@ zone (Render runs in UTC, which made a 5 PM Toronto pickup read as 10 PM):
 
 `/api/auth/me` returns the zone and both apps format and accept every time in it, so a laptop or
 phone set to another zone still shows Toronto time. Switching the business to Pakistan is
-`BUSINESS_TIME_ZONE=Asia/Karachi` and a restart. pg_cron still runs in UTC; its only job
-(location pruning) does not care.
+`BUSINESS_TIME_ZONE=Asia/Karachi` and a restart. pg_cron runs in UTC, but it no
+longer schedules anything (location pruning went with the GPS trail).
 
 ## 7. Configuration
 
@@ -1297,9 +1294,7 @@ phone set to another zone still shows Toronto time. Switching the business to Pa
 | `POD_MAX_PHOTO_BYTES` | `10485760` (10 MB) | |
 | `POD_MAX_SIGNATURE_BYTES` | `2097152` (2 MB) | |
 | `POD_SIGNED_URL_TTL` | `300` s | proof links |
-| `LOCATION_RETENTION_DAYS` | `7` | reported in the trail response; the cron job hard-codes 7 |
 | `POSITION_LIVE_SECONDS` | `120` | how recent a ping must be to count as live |
-| `HISTORY_MIN_MOVE_M` | `15` | metres a driver must move before a ping is kept as history |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |
 | `GOOGLE_ROUTES_TRAFFIC` | `TRAFFIC_AWARE` | `TRAFFIC_UNAWARE` is cheapest, `TRAFFIC_AWARE_OPTIMAL` costs materially more for a marginal gain |
@@ -1326,8 +1321,9 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
+| `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
 | `test` / `test:watch` | Vitest, serial (`fileParallelism: false`), 30 s timeouts |
 | `prisma:migrate`, `prisma:deploy` | present but unused — the project does not keep migrations |
@@ -1378,7 +1374,7 @@ src/
   schemas/quote.schema.ts, quoteReports.schema.ts
 prisma/
   schema.prisma             16 models, 10 enums, documented inline
-  sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, two pg_cron jobs
+  sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, manual reset_driver_shifts(); no pg_cron jobs
   sql/chat.sql              chat RLS policy, broadcast triggers, chat table lockdown
   sql/map.sql               is_ops_user(), dispatch:tasks policy, invalidation triggers
   sql/positions.sql         dispatch:drivers policy, position broadcast trigger
@@ -1396,6 +1392,8 @@ prisma/
                             invoice_lines card revision + per-side terms; last in the order
   sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
                             (`npm run db:removeWalkIn`), after the code that stops using it is deployed
+  sql/dropDriverLocations.sql  drops driver_locations (the removed GPS trail); opt-in
+                            (`npm run db:dropTrail`), after the code that stops writing it is deployed
   applyConstraints.ts       applies the SQL files in order; opt-in files need their flag
   seed.ts                   destructive rebuild
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
@@ -1467,7 +1465,7 @@ delivered orders with no proof.
 | `clients` | 8 | permissions, code and postcode normalisation, address as a value object, code frozen by orders, delete vs deactivate, prefill on `/reference` |
 | `pod` | 18 | real Storage, signed URLs, magic bytes, idempotent replay, admin replace |
 | `drivers` | 22 | roster, my consignments + nextAction, shift rules, ownership 403s |
-| `locations` | 22 | ping batching, live vs history, windows, trail |
+| `locations` | 12 | ping batching, the live row, windows |
 | `map` · `mapRealtime` | 18 · 12 | pins, counts, filters; who may join `dispatch:*` topics |
 | `nearestDrivers` · `driverRoute` | 15 · 14 | written to pass **with or without a routing key**; degraded behaviour asserted |
 | `routes` | 32 | create, one-active, reorder as permutation, version conflicts, optimise as preview |

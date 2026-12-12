@@ -19,8 +19,9 @@ const pingSchema = z
 
 /**
  * A batch, not a single point. A courier's phone loses signal constantly, so the
- * app buffers pings offline and flushes them when it reconnects — one request
- * per point would drop most of the trail.
+ * app buffers pings offline and flushes them when it reconnects in one request
+ * rather than one per point. Every ping is still validated, but only the newest
+ * becomes the driver's live position — no movement history is stored.
  */
 export const recordLocationsSchema = z
   .object({ pings: z.array(pingSchema).min(1).max(200) })
@@ -70,16 +71,7 @@ export const latestLocationsQuerySchema = z
   })
   .strict();
 
-export const trailQuerySchema = z
-  .object({
-    from: z.coerce.date().optional(),
-    to: z.coerce.date().optional(),
-    limit: z.coerce.number().int().min(1).max(5000).default(1000),
-  })
-  .strict();
-
 export type RecordLocationsInput = z.infer<typeof recordLocationsSchema>;
-export type TrailQuery = z.infer<typeof trailQuerySchema>;
 export type LatestLocationsQuery = z.infer<typeof latestLocationsQuerySchema>;
 
 /* -------------------------------------------------------------- roster writes

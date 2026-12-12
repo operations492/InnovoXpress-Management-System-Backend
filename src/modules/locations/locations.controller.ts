@@ -2,8 +2,10 @@ import type { Request } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
 import { AppError } from '../../utils/httpError.js';
-import type { LatestLocationsQuery, TrailQuery } from '../../schemas/driver.schema.js';
+import type { LatestLocationsQuery } from '../../schemas/driver.schema.js';
 import * as service from './locations.service.js';
+
+/** GPS tracking handlers: positions are kept as one live row per driver, and no movement history is stored. */
 
 function driverIdOf(req: Request): string {
   const id = req.user?.driverId;
@@ -20,10 +22,4 @@ export const record = asyncHandler(async (req, res) => {
 export const latest = asyncHandler(async (req, res) => {
   const query = getValidatedQuery<LatestLocationsQuery>(req);
   res.status(200).json(await service.latestLocations(query));
-});
-
-export const trail = asyncHandler(async (req, res) => {
-  const id = (req.params as unknown as { id: string }).id;
-  const query = getValidatedQuery<TrailQuery>(req);
-  res.status(200).json(await service.driverTrail(id, query));
 });
