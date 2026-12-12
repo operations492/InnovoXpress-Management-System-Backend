@@ -56,6 +56,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Clients | Admin-only list (reads included) with a stored address, under Finance → Clients in the console (the console no longer prefills an order’s sender from it); operators may only search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
 | Rate cards | Admin-only, like zone lists and invoices (§5). Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
 | Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports (admin-only; quoting itself is operator+) |
+| Operator alerts (Phase 1) | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -188,7 +189,7 @@ routes → controller → service → repository → Prisma
 - Routes wire middleware; controllers only read the request and send the response; services hold every
   rule; repositories hold every query.
 
-**Modules** (`src/modules/`): `auth · chat · clients · consignments · drivers · locations · map · pod · quotes
+**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignments · drivers · locations · map · pod · quotes
 · reference · documents · routes · routing · serviceLevels · users`.
 
 - **`routing`** owns the Google Routes client (`routing.google.ts`) and nothing else talks to the provider except
@@ -202,6 +203,10 @@ routes → controller → service → repository → Prisma
   quote and an invoice line priced from one, so `invoices` / `pricing.service` import it, and
   `quotes.calculate` imports the card path (`zones.service`, `rateCards.service`, `routing.google`,
   `pricing.service`) rather than copying it.
+- **`alerts`** reads consignments, `driver_positions` and `tracking_events` through its own repository
+  (read-only) and writes only its three tables. `alerts.rules.ts` and `alerts.evaluate.ts` are pure;
+  `alerts.checker.ts` is the 30 s sweep, **started from `server.ts` only** so importing the app in a
+  test never starts a timer. No existing service calls into it.
 
 Cross-module imports that exist and are tolerated: `locations.service → drivers.repository`,
 `routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
@@ -318,6 +323,13 @@ logged.
 - **Proof upload is storage first, then one transaction** (compare-and-swap the status, insert the proof
   row, write the tracking event). Never reorder: row-first would allow `DELIVERED` with no proof file.
 
+- **Alerts are conditions, not messages.** One open alert per situation (partial unique index on
+  `alerts."dedupKey"` where not resolved); the key includes the deadline and driver, so editing an
+  order's times or reassigning it is a new situation. Silence is measured on **server receive time**
+  (`driver_positions.updatedAt`), never the phone's `recordedAt`. Deadlines older than 24 h are
+  ignored so a deploy does not raise Criticals for stale data. `ops:alerts` carries `{id, op}` only.
+  The alert tables have no FKs to consignments/drivers on purpose: seed and test cleanup clear those.
+
 ---
 
 ## 8. Things that will bite you
@@ -342,7 +354,7 @@ logged.
   with pickups, assignments and service levels). `npm run seed` deletes both.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
-  ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`
+  ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql`
   (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
   constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the

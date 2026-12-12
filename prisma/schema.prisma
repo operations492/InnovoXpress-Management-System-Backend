@@ -1745,3 +1745,76 @@ model PriceLog {
   @@index([at])
   @@map("price_log")
 }
+
+// ---------------------------------------------------------------------------
+// Operator alerts (Phase 1). The tables, CHECKs, the partial unique index on
+// dedupKey and the Realtime trigger are created by prisma/sql/alerts.sql; these
+// models mirror them so `prisma db push` never wants to drop the tables.
+// Deliberately no relations to Consignment or Driver: seed and test cleanup
+// clear those tables, and a foreign key from here would block that.
+// ---------------------------------------------------------------------------
+
+/// One alert = one situation (rule + order/driver + deadline). Opened and
+/// resolved by the checker; claimed, snoozed or dismissed by operators.
+model Alert {
+  id             String       @id @default(cuid())
+  /// NEEDS_DRIVER | NOT_STARTED | LATE_PICKUP | LATE_DELIVERY | DRIVER_SILENT
+  rule           String
+  /// WARNING | CRITICAL
+  severity       String
+  /// OPEN | CLAIMED | SNOOZED | RESOLVED
+  status         String       @default("OPEN")
+  consignmentId  String?
+  driverId       String?
+  dedupKey       String
+  facts          Json
+  openedAt       DateTime     @default(now())
+  /// Bumped when the alert should pop again (opened, escalated, snooze ended).
+  notifiedAt     DateTime     @default(now())
+  claimedById    String?
+  claimedAt      DateTime?
+  snoozedUntil   DateTime?
+  resolvedAt     DateTime?
+  /// AUTO | SUPERSEDED | DISMISSED
+  resolution     String?
+  resolvedById   String?
+  resolutionNote String?
+  lateMinutes    Int?
+  updatedAt      DateTime     @updatedAt
+  events         AlertEvent[]
+
+  @@index([status])
+  @@index([dedupKey])
+  @@index([consignmentId])
+  @@index([driverId])
+  @@index([resolvedAt])
+  @@map("alerts")
+}
+
+/// What happened to an alert, for the order's Task History.
+model AlertEvent {
+  id            String   @id @default(cuid())
+  alertId       String
+  alert         Alert    @relation(fields: [alertId], references: [id], onDelete: Cascade)
+  consignmentId String?
+  /// OPENED | ESCALATED | CLAIMED | SNOOZED | REOPENED | DISMISSED | RESOLVED
+  kind          String
+  actorUserId   String?
+  actorName     String?
+  note          String?
+  at            DateTime @default(now())
+
+  @@index([alertId])
+  @@index([consignmentId, at])
+  @@map("alert_events")
+}
+
+/// The checker's heartbeat (one row, id = 1).
+model AlertEngineState {
+  id        Int       @id @default(1)
+  lastRunAt DateTime?
+  lastError String?
+  updatedAt DateTime  @updatedAt
+
+  @@map("alert_engine_state")
+}

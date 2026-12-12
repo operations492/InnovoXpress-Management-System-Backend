@@ -38,6 +38,8 @@ const SQL_FILES = [
   // the Generic card and the revision triggers. Needs btree_gist from
   // financeGuards.sql and the invoice_lines table from invoices.sql.
   'sharedRateCards.sql',
+  // Operator alerts (Phase 1). Needs is_ops_user() from map.sql; additive only.
+  'alerts.sql',
 ];
 
 /**

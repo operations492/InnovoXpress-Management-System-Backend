@@ -129,6 +129,8 @@ const envSchema = z.object({
    * driver in an underpass or a warehouse dead-spot does not blink off and on.
    */
   POSITION_LIVE_SECONDS: z.coerce.number().int().positive().default(120),
+  /** Operator alerts checker (30 s sweep in the API process). 'false' turns it off. */
+  ALERTS_ENABLED: z.enum(['true', 'false']).default('true'),
 
   /*
    * Outgoing mail, for sending invoices. All optional so the API still starts

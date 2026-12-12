@@ -1539,3 +1539,69 @@ geocoding (the console captures coordinates from TomTom or a dragged pin). No pu
 chat message edit or delete endpoints (the `deletedAt` column is ready for it). No storage reaper for
 orphaned objects beyond the best-effort cleanup on failed uploads. One process only for the chat rate
 limiter.
+
+---
+
+## Operator alerts (Phase 1)
+
+Module `src/modules/alerts/`, SQL `prisma/sql/alerts.sql` (applied last by `npm run db:constraints`;
+additive and idempotent). Operators and admins only — every route is behind
+`authenticate, requireMinRole('operator')`.
+
+### Rules (`alerts.rules.ts`, pure; thresholds in `THRESHOLDS`)
+
+| Rule | Opens when | Severity | Closes by itself when |
+|---|---|---|---|
+| `NEEDS_DRIVER` | `UNASSIGNED` and `pickupAfter` ≤ now + 60 min | Warning; Critical once now ≥ `pickupAfter` | A driver is assigned |
+| `NOT_STARTED` | `ASSIGNED`, now ≥ `pickupAfter` + 10 min and ≤ `pickupBefore` | Warning | Started, reassigned, or superseded by `LATE_PICKUP` |
+| `LATE_PICKUP` | Driver attached, status ASSIGNED / EN_ROUTE_TO_PICKUP / AT_PICKUP, now > `pickupBefore` | Critical | Picked up (records `lateMinutes`) |
+| `LATE_DELIVERY` | Driver attached, not delivered, now > `deliverBefore` | Critical | Delivered (records `lateMinutes`) |
+| `DRIVER_SILENT` | Driver holds a started job and silence ≥ 10 min | Warning; Critical at 20 | A position or tap arrives |
+
+Silence = now − latest of `driver_positions.updatedAt` (server receive time) and the driver's latest
+`tracking_events.recordedAt` on their started orders. One `DRIVER_SILENT` per driver, pointing at their
+most urgent order. Any deadline (or silence) that began more than 24 h ago is ignored.
+
+`dedupKey` names the situation — e.g. `LATE_PICKUP:{consignmentId}:{driverId}:{pickupBefore}` — so a
+reassignment or a time edit is a new alert and the same problem seen every sweep is the same one.
+
+### Checker (`alerts.checker.ts`)
+
+Every 30 s (first run 5 s after start), in one transaction holding
+`pg_try_advisory_xact_lock(hashtext('alerts:checker'))` — a second server skips. It snapshots, asks the
+rules, diffs against open alerts (`alerts.evaluate.ts`, pure) and writes only the difference: create,
+escalate (re-announces; wakes a snooze), wake an expired snooze, refresh facts, resolve (`AUTO` or
+`SUPERSEDED`). A situation **dismissed** with a reason stays quiet unless its severity rises. The
+heartbeat row `alert_engine_state` records `lastRunAt` / `lastError`; failures are logged at most every
+10 min and never crash the server (including before `alerts.sql` is applied). Started from
+`server.ts` only; `ALERTS_ENABLED=false` turns it off.
+
+### Endpoints
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| GET | `/api/alerts` | — | `{ data: { open[], resolvedToday[] }, meta: { serverNow, lastRunAt, checkerStale, intervalSeconds } }`. "Today" in the business time zone. Each alert carries the live order (`orderNo`, status, client, windows), the driver (`name`, login `userId` for Chat), `claimedBy`, `facts` |
+| POST | `/api/alerts/:id/claim` | — | "I'm on it". First claimant wins; others get 409 "Sara is already on it." |
+| POST | `/api/alerts/:id/snooze` | `{ minutes: 15 \| 30 \| 60 }` | Releases any claim; pops again when it ends if still true |
+| POST | `/api/alerts/:id/dismiss` | `{ reason: 3..500 chars }` | Resolves as `DISMISSED` with the reason |
+| POST | `/api/alerts/check` | — | Runs a sweep now (joins one in flight). The console calls it after an assign made from an alert |
+| GET | `/api/alerts/consignment/:id/events` | — | Alert history for an order's Task History |
+
+### Tables
+
+`alerts` (status `OPEN | CLAIMED | SNOOZED | RESOLVED`, `notifiedAt` bumped whenever it should pop
+again), `alert_events` (`OPENED | ESCALATED | CLAIMED | SNOOZED | REOPENED | DISMISSED | RESOLVED`, actor
+and note), `alert_engine_state` (one row). RLS on, no policies, no grants — like every table. **No
+foreign keys to consignments or drivers**, on purpose: seed and test cleanup clear those tables, and an
+orphaned alert simply stops being wanted and resolves. Mirrored in `schema.prisma`; the CHECKs and the
+partial unique index (`dedupKey` where not resolved) live only in the SQL.
+
+### Realtime
+
+Trigger `alerts_broadcast` sends `{ id, op }` on private topic **`ops:alerts`**, event
+`alerts.changed`, read policy `is_ops_user()`. An invalidation only; the console keeps a 60 s poll.
+
+### Deploy
+
+Run `npm run db:constraints` before (or with) deploying this backend. If it has not been applied, the
+checker records an error and idles, `GET /api/alerts` fails, and the console simply shows no alerts.
