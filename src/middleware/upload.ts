@@ -80,10 +80,13 @@ export const uploadDriverDoc = multer({
  * PNG or JPEG only — NOT WebP, unlike POD. These are embedded into the signed
  * PDF copy and `pdf-lib` embeds neither WebP nor anything else, so accepting one
  * would mean storing a signature that could never appear on its own document.
+ *
+ * One text field is allowed, `signerName` (the printed name), kept small; the
+ * route's Zod schema rejects any other key.
  */
 export const uploadDocSignature = multer({
   storage: multer.memoryStorage(),
-  limits: { files: 1, fields: 0, fileSize: env.POD_MAX_SIGNATURE_BYTES },
+  limits: { files: 1, fields: 1, fieldSize: 1024, fileSize: env.POD_MAX_SIGNATURE_BYTES },
   fileFilter: (_req, file, cb) => {
     if (/^image\/(jpeg|png)$/.test(file.mimetype)) return cb(null, true);
     cb(null, false);

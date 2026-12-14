@@ -26,6 +26,7 @@ import {
   docFlagsSchema,
   docKindParamSchema,
   docListQuerySchema,
+  docSignBodySchema,
   docSignParamSchema,
 } from '../../schemas/orderDoc.schema.js';
 import * as controller from './consignments.controller.js';
@@ -277,6 +278,7 @@ router.post(
   validate(docSignParamSchema, 'params'),
   allowOperatorOrAssignedDriver,
   uploadDocSignature,
+  validate(docSignBodySchema),
   orderDocs.sign,
 );
 

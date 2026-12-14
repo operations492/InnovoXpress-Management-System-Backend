@@ -4,7 +4,9 @@ import { sniffImage, sniffPdf } from '../../utils/imageSniff.js';
 import type { DocFlagsInput } from '../../schemas/orderDoc.schema.js';
 import * as repo from './orderDocs.repository.js';
 import * as storage from './orderDocs.storage.js';
-import { stampSigned } from './orderDocs.stamp.js';
+import { formatSignDate, stampPlaced, stampSigned } from './orderDocs.stamp.js';
+import { zonedParts } from '../../utils/businessTime.js';
+import { fieldsFor, templateSummary } from '../signatureTemplates/signatureTemplates.service.js';
 
 /**
  * An order's paperwork: a release letter, a bill of lading, or both, each
@@ -58,8 +60,12 @@ async function docOr404(consignmentId: string, kind: OrderDocumentKind) {
   return { order, doc };
 }
 
-async function toDto(doc: repo.DocumentWithSignatures) {
+type TemplateSummary = Awaited<ReturnType<typeof templateSummary>>;
+
+async function toDto(doc: repo.DocumentWithSignatures, signatureTemplate: TemplateSummary) {
   return {
+    /** Lets dispatch save this exact file as the client's signature-spots sample. */
+    id: doc.id,
     kind: doc.kind,
     label: KIND_LABELS[doc.kind],
     mime: doc.mime,
@@ -70,10 +76,13 @@ async function toDto(doc: repo.DocumentWithSignatures) {
     signAtPickup: doc.signAtPickup,
     signAtDelivery: doc.signAtDelivery,
     createdAt: doc.createdAt,
+    /** The customer's placement template for this kind, or null: signatures go on an appended page. */
+    signatureTemplate,
     signatures: await Promise.all(
       doc.signatures.map(async (s) => ({
         leg: s.leg,
         capturedAt: s.capturedAt,
+        signerName: s.signerName,
         signatureUrl: await storage.signedUrl(s.signaturePath),
         /** Null when the original could not be parsed — the signature still counts. */
         signedUrl: await storage.signedUrl(s.signedPath),
@@ -102,10 +111,18 @@ export async function list(consignmentId: string, leg?: PodLeg) {
   const all = await repo.listForConsignment(consignmentId);
   const visible = leg ? all.filter((d) => appliesTo(d, leg)) : all;
 
+  // One template lookup per kind present (at most two), not one per document.
+  const kinds = [...new Set(visible.map((d) => d.kind))];
+  const summaries = new Map(
+    await Promise.all(
+      kinds.map(async (k) => [k, await templateSummary(order.clientId, k)] as const),
+    ),
+  );
+
   return {
     consignmentId,
     leg: leg ?? null,
-    documents: await Promise.all(visible.map(toDto)),
+    documents: await Promise.all(visible.map((d) => toDto(d, summaries.get(d.kind) ?? null))),
   };
 }
 
@@ -236,10 +253,11 @@ export async function sign(
   leg: PodLeg,
   file: Express.Multer.File | undefined,
   actor: { userId: string | null; driverId: string | null },
+  signerName: string | null = null,
 ) {
   if (!file) throw AppError.badRequest('Attach the signature as the "signature" field');
 
-  const { doc } = await docOr404(consignmentId, kind);
+  const { order, doc } = await docOr404(consignmentId, kind);
 
   const wanted = leg === PodLeg.PICKUP ? doc.signAtPickup : doc.signAtDelivery;
   if (!wanted) {
@@ -269,41 +287,102 @@ export async function sign(
     { signaturePath, signatureMime: sniffed.mime, signatureBytes: file.size },
     actor.driverId,
     actor.userId,
+    signerName,
   );
 
-  const original = await storage.downloadObject(doc.path);
-  if (original) {
-    const stamped = await stampSigned({
-      original,
-      originalMime: doc.mime,
-      signature: file.buffer,
-      signatureMime: sniffed.mime,
-      heading: `${KIND_LABELS[kind].replace(/^./, (c) => c.toUpperCase())} — signed at ${
-        leg === PodLeg.PICKUP ? 'collection' : 'delivery'
-      }`,
-      rows: [
-        ['Signed at', row.capturedAt.toISOString().replace('T', ' ').slice(0, 19)],
-        ['Stop', leg === PodLeg.PICKUP ? 'Collection' : 'Delivery'],
-        ['Document', KIND_LABELS[kind]],
-      ],
-    });
+  const stamped = await buildSignedCopy(order.clientId, doc, leg, row.capturedAt, {
+    signature: file.buffer,
+    signatureMime: sniffed.mime,
+    signerName,
+  });
 
-    if (stamped) {
-      const signedPath = storage.objectPath(
-        consignmentId,
-        `${SLUGS[kind]}-${leg.toLowerCase()}-signed`,
-        'pdf',
-      );
-      await storage.uploadObject(signedPath, stamped, 'application/pdf');
-      await repo.setSignedCopy(row.id, {
-        signedPath,
-        signedMime: 'application/pdf',
-        signedBytes: stamped.length,
-      });
-    }
+  if (stamped) {
+    const signedPath = storage.objectPath(
+      consignmentId,
+      `${SLUGS[kind]}-${leg.toLowerCase()}-signed`,
+      'pdf',
+    );
+    await storage.uploadObject(signedPath, stamped, 'application/pdf');
+    await repo.setSignedCopy(row.id, {
+      signedPath,
+      signedMime: 'application/pdf',
+      signedBytes: stamped.length,
+    });
   }
 
   return list(consignmentId);
+}
+
+/** "Dec 12, 2026, 14:05" on the business clock. */
+function signedAtText(d: Date): string {
+  const p = zonedParts(d);
+  return `${formatSignDate(d)}, ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+/**
+ * The signed copy for one new signature, or null when none can be built.
+ *
+ * If the customer has a placement template with boxes for this stop, the
+ * signature, name and date are drawn onto the document's own pages — on top of
+ * the copy already signed at the other stop when there is one, so the final
+ * document carries both stops. Otherwise, or if placement fails, the old
+ * behaviour: the original with a signature page appended. Called after the
+ * signature row exists, so a null here costs only the copy, never the signature.
+ */
+async function buildSignedCopy(
+  clientId: string,
+  doc: repo.DocumentWithSignatures,
+  leg: PodLeg,
+  capturedAt: Date,
+  sig: { signature: Buffer; signatureMime: string; signerName: string | null },
+): Promise<Buffer | null> {
+  const kind = doc.kind;
+
+  // A template that cannot be read (lookup failure, unreadable JSON) falls back
+  // to the appended page rather than costing the signed copy.
+  const fields = await fieldsFor(clientId, kind)
+    .then((all) => (all ?? []).filter((f) => f.leg === leg))
+    .catch(() => []);
+
+  if (fields.length > 0) {
+    const other = doc.signatures.find((s) => s.leg !== leg && s.signedPath);
+    const otherCopy = other?.signedPath ? await storage.downloadObject(other.signedPath) : null;
+    const base = otherCopy ?? (await storage.downloadObject(doc.path));
+    if (base) {
+      const placed = await stampPlaced({
+        base,
+        baseMime: otherCopy ? (other?.signedMime ?? 'application/pdf') : doc.mime,
+        signature: sig.signature,
+        signatureMime: sig.signatureMime,
+        fields,
+        signerName: sig.signerName,
+        dateText: formatSignDate(capturedAt),
+      });
+      if (placed) return placed.pdf;
+    }
+  }
+
+  const original = await storage.downloadObject(doc.path);
+  if (!original) return null;
+
+  const rows: [string, string][] = [];
+  if (sig.signerName) rows.push(['Signed by', sig.signerName]);
+  rows.push(
+    ['Signed at', signedAtText(capturedAt)],
+    ['Stop', leg === PodLeg.PICKUP ? 'Pickup' : 'Delivery'],
+    ['Document', KIND_LABELS[kind]],
+  );
+
+  return stampSigned({
+    original,
+    originalMime: doc.mime,
+    signature: sig.signature,
+    signatureMime: sig.signatureMime,
+    heading: `${KIND_LABELS[kind].replace(/^./, (c) => c.toUpperCase())} — signed at ${
+      leg === PodLeg.PICKUP ? 'pickup' : 'delivery'
+    }`,
+    rows,
+  });
 }
 
 /**

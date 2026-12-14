@@ -209,7 +209,7 @@ All paths below are prefixed `/api` unless stated. All require `authenticate` un
 | Method | Path | Who | Returns |
 |---|---|---|---|
 | GET | `/health` (no prefix, no auth) | anyone | `{ status: "ok" }` after `SELECT 1` |
-| GET | `/auth/me` | any signed-in user | `{ user, timeZone }` — profile + driver row (see §3), and the business's IANA zone, which both apps adopt at sign-in |
+| GET | `/auth/me` | any signed-in user | `{ user, timeZone, arrivalRadiusM }` — profile + driver row (see §3), the business's IANA zone, which both apps adopt at sign-in, and the arrival geofence radius in metres |
 
 ### 4.2 Reference — `GET /reference` (operator+)
 
@@ -378,6 +378,12 @@ over budget → `available: false`; any other error is a 500.
 **Status change** — `PATCH /:id/status` `{ status, note? (≤500) }`, `status` ∈ `EN_ROUTE_TO_PICKUP`,
 `AT_PICKUP`, `EN_ROUTE_TO_DELIVERY`, `AT_DELIVERY`. Compare-and-swap on the expected current status;
 if another caller moved it first → 409. Writes a tracking event.
+**Arrival geofence**: when a **driver** sets `AT_PICKUP` / `AT_DELIVERY`, their `driver_positions` fix
+must be newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (+ up to 100 m of fix accuracy,
+never over 500 m) of the sender / receiver pin, else **422** `ARRIVAL_TOO_FAR` (details `{ distanceM,
+allowedM }`), `ARRIVAL_NO_FIX` or `ARRIVAL_NO_PIN`, checked after the 409 transition gate. Operators
+and admins are never fenced. The event note gains `Arrived 120 m from pickup (±15 m GPS)` (driver) or
+`Marked by dispatch — driver was 2.3 km away (fix 4 min old)` (dispatch), joined to any typed note with ` · `.
 
 **Assign** — `POST /:id/assign` `{ driverId, note? }`. Driver must exist and be active (400) and **on
 shift (409: "must clock on before taking new work")**. Allowed from `UNASSIGNED` (fresh; stamps
@@ -785,6 +791,32 @@ extension is where the mime type comes from, so there is no name and no mime col
 `hasReleaseLetter` — a boolean, never the path — rides along on the detail DTO, the grid rows and a
 driver's own job list, so the console can badge a row and the phone can show a button without a second
 request.
+
+### 4.14a Signature templates — `/clients/:clientId/signature-templates` (operator+)
+
+Where on a client's own release letter / bill of lading the signature, printed name and date go, so a
+signed copy can be stamped in place. One template per **(client, kind)** (`client_signature_templates`).
+Module `src/modules/signatureTemplates/`, mounted before `/api/clients` with `mergeParams`; schemas in
+`src/schemas/signatureTemplate.schema.ts`. `:kind` is the same slug as order documents
+(`release-letter` / `bill-of-lading`, `KIND_SLUGS`). Every route is `authenticate` + `requireMinRole('operator')`,
+the same bar as uploading an order document; an unknown client is 404.
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| GET | `/:clientId/signature-templates` | — | `{ templates: TemplateDto[] }` |
+| PUT | `/:clientId/signature-templates/:kind` | JSON `{ fields: SignatureField[], sampleFromDocumentId? }` | `TemplateDto`; upserts. `sampleFromDocumentId` copies that order document's file as the sample — it must belong to an order of this client and be of this kind, else **422** `SAMPLE_DOCUMENT_MISMATCH` |
+| PUT | `/:clientId/signature-templates/:kind/sample` | multipart, field `file` | `TemplateDto`; upserts (fields untouched, `[]` if new). PDF/PNG/JPEG by magic bytes, up to `ORDER_DOCS_MAX_BYTES` |
+| DELETE | `/:clientId/signature-templates/:kind` | — | 204; the sample object is removed best-effort |
+
+`TemplateDto` is `{ kind, fields, sampleUrl, sampleMime, updatedAt }`; `sampleUrl` is a signed link like
+an order document's, `null` with no sample. A `SignatureField` is `{ leg: 'PICKUP'|'DELIVERY', field:
+'SIGNATURE'|'NAME'|'DATE', page, x, y, w, h }` — page 0-based (0..199), coordinates fractions of the page
+from the **top-left**; x, y in [0,1], w, h in [0.005,1], and the box must stay on the page (x+w, y+h ≤
+1.001). At most 24 per template; the body is `.strict()`. Samples live in the `order-docs` bucket at
+`templates/{clientId}/{kindSlug}-sample.{ext}`; a replacement with a different extension deletes the old
+object after the row is updated. `signatureTemplates.service` also exports `fieldsFor(clientId, kind)`
+and `templateSummary(clientId, kind)`, which re-validate the stored JSON and answer `null` when there is
+no template or it is unreadable.
 
 ---
 
@@ -1296,6 +1328,7 @@ longer schedules anything (location pruning went with the GPS trail).
 | `POD_MAX_SIGNATURE_BYTES` | `2097152` (2 MB) | |
 | `POD_SIGNED_URL_TTL` | `300` s | proof links |
 | `POSITION_LIVE_SECONDS` | `120` | how recent a ping must be to count as live |
+| `ARRIVAL_RADIUS_M` | `300` | arrival geofence radius for drivers (int, max 500); returned by `/auth/me` |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |
 | `GOOGLE_ROUTES_TRAFFIC` | `TRAFFIC_AWARE` | `TRAFFIC_UNAWARE` is cheapest, `TRAFFIC_AWARE_OPTIMAL` costs materially more for a marginal gain |

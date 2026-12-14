@@ -41,3 +41,68 @@ export function plottable(lat: number | null, lng: number | null): boolean {
   if (lat === 0 && lng === 0) return false;
   return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
 }
+
+/** `450 m` under a kilometre, `1.4 km` from there up. For people, not maths. */
+export function formatDistance(metres: number): string {
+  const m = Math.round(metres);
+  if (m < 1000) return `${m} m`;
+  return `${(m / 1000).toFixed(1)} km`;
+}
+
+/** Hard ceiling on the arrival allowance, however weak the fix. */
+export const ARRIVAL_MAX_ALLOWED_M = 500;
+/** The most GPS inaccuracy that is given as benefit of the doubt. */
+export const ARRIVAL_MAX_ACCURACY_BONUS_M = 100;
+
+export interface ArrivalFix {
+  lat: number;
+  lng: number;
+  accuracyM: number | null;
+  recordedAt: Date;
+}
+
+export type ArrivalVerdict =
+  | { ok: true; distanceM: number; accuracyM: number | null }
+  | { ok: false; reason: 'NO_PIN' }
+  | { ok: false; reason: 'NO_FIX' }
+  | { ok: false; reason: 'TOO_FAR'; distanceM: number; allowedM: number };
+
+/**
+ * Arrival geofence: may a driver whose latest fix is `fix` say they are at `stop`?
+ *
+ * Pure — the caller loads the stop and the fix. A stop with no usable pin cannot be
+ * checked (NO_PIN); a missing fix, an unusable one, or one older than `maxAgeS`
+ * is NO_FIX. The allowance is the radius plus the fix's own accuracy (capped at
+ * 100 m), never more than 500 m in total.
+ */
+export function arrivalVerdict(input: {
+  stop: { lat: number | null; lng: number | null } | null;
+  fix: ArrivalFix | null;
+  now: Date;
+  radiusM: number;
+  maxAgeS: number;
+}): ArrivalVerdict {
+  const { stop, fix, now, radiusM, maxAgeS } = input;
+
+  if (!stop || !plottable(stop.lat, stop.lng)) return { ok: false, reason: 'NO_PIN' };
+
+  if (!fix || !plottable(fix.lat, fix.lng)) return { ok: false, reason: 'NO_FIX' };
+  const ageMs = now.getTime() - fix.recordedAt.getTime();
+  if (!Number.isFinite(ageMs) || ageMs > maxAgeS * 1000) return { ok: false, reason: 'NO_FIX' };
+
+  const distanceM = haversineMetres(
+    { lat: stop.lat as number, lng: stop.lng as number },
+    { lat: fix.lat, lng: fix.lng },
+  );
+  const accuracy =
+    fix.accuracyM !== null && Number.isFinite(fix.accuracyM) && fix.accuracyM > 0
+      ? fix.accuracyM
+      : 0;
+  const allowedM = Math.min(
+    radiusM + Math.min(accuracy, ARRIVAL_MAX_ACCURACY_BONUS_M),
+    ARRIVAL_MAX_ALLOWED_M,
+  );
+
+  if (distanceM > allowedM) return { ok: false, reason: 'TOO_FAR', distanceM, allowedM };
+  return { ok: true, distanceM, accuracyM: fix.accuracyM };
+}
