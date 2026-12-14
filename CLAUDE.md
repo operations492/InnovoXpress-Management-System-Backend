@@ -56,6 +56,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Clients | Admin-only list (reads included) with a stored address, under Finance → Clients in the console (the console no longer prefills an order’s sender from it); operators may only search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
 | Rate cards | Admin-only, like zone lists and invoices (§5). Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
 | Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports (admin-only; quoting itself is operator+) |
+| Discounts | One discount % (0–100, 2 dp) off the **total, after tax**, never a single row (`utils/discount.ts`). On a quote: operator-set with a reason, in `price_log`, locks with the quote. On an invoice: admin-only `PATCH { discountPct }` until approved; `grandTotal` is the amount payable. A quote's discount is not carried into the invoice |
 | Operator alerts (Phase 1) | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
 | Reference | One call that fills every console dropdown |
 
@@ -287,6 +288,14 @@ logged.
   service level → rate card with a warning. Switching a row between card and quoted price is
   **admin-only**. `price_log` is append-only by trigger (no UPDATE/DELETE/TRUNCATE). Full rules:
   README §4.16.
+- **A discount comes off the total, after tax — never off a row** (a business decision). One %
+  (0–100, 2 dp), one helper for both: `applyDiscount(totalBefore, pct)` in `src/utils/discount.ts`.
+  **Quotes:** optional `discountPct` on calculate / quick-save / order-save; above 0 it needs a reason
+  (key `discount`, ≥ 3 chars), lands in the changes and `price_log`, never touches the card side, and
+  locks with the quote; `quotes.total` is discounted and `calcHash` includes it only when > 0.
+  **Invoices** ignore a quote's discount (a "Quoted with x% discount" note only) and carry their own,
+  admin-only, via `PATCH /api/invoices/:id { discountPct }`, refused once `APPROVED`; `refreshTotals`
+  re-applies it on every line change and `grandTotal` is the amount payable. README §4.16.
 - **Order numbers** are `{CLIENTCODE}-{YYYYMMDD}-{0001}`, allocated by one atomic upsert on
   `order_counters` **before and outside** the insert transaction. Holding that lock for a whole
   transaction made concurrent creates queue and time out. A failed insert burns a number; gaps are fine.
@@ -355,8 +364,8 @@ logged.
   with pickups, assignments and service levels). `npm run seed` deletes both.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
-  ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql`
-  (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
+  ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
+  → discounts.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
   constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the
   Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code
@@ -366,7 +375,8 @@ logged.
   GPS trail table `driver_locations` and is **opt-in** the same way: only `npm run db:dropTrail`
   runs it, after the backend that no longer writes the trail is deployed.
   **Invoice pricing now queries `quotes`, so `quotes.sql` must be applied before deploying this
-  backend** — without it every invoice price fails, quoted or not. `ratingV2.sql` swaps
+  backend** — without it every invoice price fails, quoted or not. The same goes for the additive
+  `discounts.sql` (quote and invoice `discountPct` / `discountAmount`). `ratingV2.sql` swaps
   stored working hours into after-hours ranges and is guarded to do it once. `constraints.sql` revokes across the whole schema, and
   `positions.sql` calls `is_ops_user()` which `map.sql` creates. The `db:chat`, `db:map`, `db:positions`
   and `db:routes` npm scripts all run the same applier.

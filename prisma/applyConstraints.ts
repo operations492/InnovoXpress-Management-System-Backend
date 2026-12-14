@@ -40,6 +40,8 @@ const SQL_FILES = [
   'sharedRateCards.sql',
   // Operator alerts (Phase 1). Needs is_ops_user() from map.sql; additive only.
   'alerts.sql',
+  // Discount % on the total (after tax) for quotes and invoices; additive only.
+  'discounts.sql',
 ];
 
 /**

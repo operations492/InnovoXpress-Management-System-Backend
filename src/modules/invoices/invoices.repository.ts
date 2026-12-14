@@ -1,5 +1,6 @@
 import { Prisma, type InvoiceStatus } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
+import { applyDiscount } from '../../utils/discount.js';
 
 /* ------------------------------------------------------------- settings */
 
@@ -56,6 +57,10 @@ export const invoiceListSelect = {
   levyTotal: true,
   taxTotal: true,
   grandTotal: true,
+  // Invoice-level discount (% off the total after tax) and the money it took
+  // off; `grandTotal` is already net of it.
+  discountPct: true,
+  discountAmount: true,
   notes: true,
   billToName: true,
   billToLine1: true,
@@ -144,6 +149,8 @@ const lineSelect = {
       createdAt: true,
       createdByName: true,
       createdByEmail: true,
+      // Display only (a UI note); never read by invoice pricing.
+      discountPct: true,
     },
   },
   priceLines: {
@@ -241,6 +248,18 @@ export function createInvoice(data: Prisma.InvoiceUncheckedCreateInput) {
 
 export function updateInvoice(id: string, data: Prisma.InvoiceUpdateInput) {
   return prisma.invoice.update({ where: { id }, data, select: { id: true } });
+}
+
+/**
+ * Save a header change that moves the headline total (the discount) and
+ * recompute the totals in the same transaction, so `discountPct`,
+ * `discountAmount` and `grandTotal` always commit together.
+ */
+export function updateInvoiceAndRefreshTotals(id: string, data: Prisma.InvoiceUpdateInput) {
+  return prisma.$transaction(async (tx) => {
+    await tx.invoice.update({ where: { id }, data, select: { id: true } });
+    return refreshTotals(id, tx);
+  });
 }
 
 export function deleteInvoice(id: string) {
@@ -404,6 +423,12 @@ export async function refreshTotals(
   if (!tx) return prisma.$transaction((t) => refreshTotals(invoiceId, t));
 
   await tx.$queryRaw`SELECT id FROM invoices WHERE id = ${invoiceId} FOR UPDATE`;
+  // Read under the lock just taken, so a discount changed concurrently is
+  // either fully before this sum or waits for it.
+  const head = await tx.invoice.findUnique({
+    where: { id: invoiceId },
+    select: { discountPct: true },
+  });
   const sum = await tx.invoiceLine.aggregate({
     where: { invoiceId },
     _sum: {
@@ -415,6 +440,13 @@ export async function refreshTotals(
     },
   });
 
+  // The invoice discount comes off the total AFTER tax: the lines (and the
+  // base / service / levy / tax totals) stay at full price, and only the
+  // headline grand total is reduced. `grandTotal + discountAmount` is the
+  // sum of the lines again.
+  const linesTotal = Number(sum._sum.grandTotal ?? 0);
+  const d = applyDiscount(linesTotal, Number(head?.discountPct ?? 0));
+
   return tx.invoice.update({
     where: { id: invoiceId },
     data: {
@@ -422,7 +454,8 @@ export async function refreshTotals(
       serviceTotal: sum._sum.serviceAmount ?? 0,
       levyTotal: sum._sum.levyAmount ?? 0,
       taxTotal: sum._sum.taxAmount ?? 0,
-      grandTotal: sum._sum.grandTotal ?? 0,
+      grandTotal: d.total,
+      discountAmount: d.discountAmount,
     },
     select: { id: true },
   });
@@ -742,6 +775,9 @@ const currentQuoteSelect = {
   waitRatePerMinute: true,
   levyPct: true,
   afterHoursIncluded: true,
+  // DISPLAY ONLY — a note that the quote carried a discount. A quote's discount
+  // never carries into invoice pricing: nothing that prices a line reads it.
+  discountPct: true,
   createdByName: true,
   createdByEmail: true,
   services: { select: { additionalServiceId: true, name: true, isAfterHours: true, price: true } },

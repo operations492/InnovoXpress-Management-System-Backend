@@ -31,6 +31,13 @@ export interface QuoteTotalsDto {
   lines: QuoteCalcLineDto[];
   subTotal: number;
   taxAmount: number;
+  /** subTotal + tax, before the discount comes off */
+  totalBeforeDiscount: number;
+  /** 0–100, taken off the total after tax; always 0 on the card side */
+  discountPct: number;
+  /** money taken off, ≥ 0; always 0 on the card side */
+  discountAmount: number;
+  /** what the customer pays: totalBeforeDiscount − discountAmount */
   total: number;
 }
 export interface QuoteValueDto {
@@ -295,11 +302,18 @@ export function toStoredQuoteDto(row: QuoteFullRow): StoredQuoteDto {
     price: s.price,
   }));
   const finalRes = priceQuote({ values: finalVals, distanceKm, waitMinutes: null, services: finalEngine, taxPct });
+  // The stored total is already discounted; the amount taken off is stored
+  // beside it, so the pre-discount total is their sum.
+  const total = num(row.total);
+  const discountAmount = Number(row.discountAmount ?? 0);
   const final: QuoteTotalsDto = {
     lines: finalRes.lines.map(toCalcLineDto),
     subTotal: num(row.subTotal),
     taxAmount: num(row.taxAmount),
-    total: num(row.total),
+    totalBeforeDiscount: round2(total + discountAmount),
+    discountPct: Number(row.discountPct ?? 0),
+    discountAmount,
+    total,
   };
 
   let card: QuoteTotalsDto | null = null;
@@ -331,11 +345,16 @@ export function toStoredQuoteDto(row: QuoteFullRow): StoredQuoteDto {
       services: cardEngine,
       taxPct,
     });
+    const cardTotal = maybe(row.cardTotal) ?? cardRes.total;
     card = {
       lines: cardRes.lines.map(toCalcLineDto),
       subTotal: maybe(row.cardSubTotal) ?? cardRes.subTotal,
       taxAmount: maybe(row.cardTaxAmount) ?? cardRes.taxAmount,
-      total: maybe(row.cardTotal) ?? cardRes.total,
+      // The card side is never discounted.
+      totalBeforeDiscount: cardTotal,
+      discountPct: 0,
+      discountAmount: 0,
+      total: cardTotal,
     };
   }
 

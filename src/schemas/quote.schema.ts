@@ -34,6 +34,16 @@ export const overridesSchema = z
   })
   .strict();
 
+/**
+ * A discount % off the quote's TOTAL, taken after tax. 0–100, at most 2 decimals.
+ * Exported so the invoice schema accepts exactly the same values.
+ */
+export const discountPctSchema = z
+  .number()
+  .min(0)
+  .max(100)
+  .refine((v) => Math.abs(v * 100 - Math.round(v * 100)) < 1e-6, { message: 'At most 2 decimals' });
+
 const serviceOverridesSchema = z
   .array(z.object({ additionalServiceId: id, price: money }).strict())
   .max(50);
@@ -57,6 +67,7 @@ const calcObject = z
     pickupAfter: isoDateTime.nullable().default(null),
     deliverBefore: isoDateTime.nullable().default(null),
     afterHours: z.boolean().nullable().default(null), // null = use the suggestion
+    discountPct: discountPctSchema.optional(),
     ...draftFields,
   })
   .strict();
@@ -85,6 +96,7 @@ export const saveQuickQuoteSchema = calcObject
 export const saveOrderQuoteSchema = z
   .object({
     afterHours: z.boolean(),
+    discountPct: discountPctSchema.optional(),
     ...draftFields,
     reasons: reasonsSchema,
     calcHash,

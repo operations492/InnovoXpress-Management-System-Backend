@@ -135,6 +135,11 @@ export const updateInvoiceSchema = z
     notes: z.string().trim().max(2000).nullable().optional(),
     /** Bill To for this invoice only; null goes back to the customer's saved details. */
     billTo: billToOverrideSchema.nullable().optional(),
+    /**
+     * Discount in percent (0–100, two decimals) taken off the invoice's total
+     * AFTER tax. Invoice-level only: a quote's own discount never carries in.
+     */
+    discountPct: pct.optional(),
   })
   .strict();
 

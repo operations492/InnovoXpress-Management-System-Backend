@@ -868,11 +868,11 @@ quoted job from it; and Finance → Quotes.
 
 | Method | Path | Who | Body / query | Notes |
 |---|---|---|---|---|
-| POST | `/quotes/calculate` | operator+ | `{ clientId (required: an existing, active customer — 400 otherwise), serviceLevelId, additionalServiceIds, pickup, drop (postcode required), pickupAfter?, deliverBefore?, afterHours (null = take the suggestion), typedKm?, overrides?, serviceOverrides? }` | prices it, stores nothing: card and final values side by side, the match, blockers, the reasons needed and a `calcHash` |
+| POST | `/quotes/calculate` | operator+ | `{ clientId (required: an existing, active customer — 400 otherwise), serviceLevelId, additionalServiceIds, pickup, drop (postcode required), pickupAfter?, deliverBefore?, afterHours (null = take the suggestion), typedKm?, overrides?, serviceOverrides?, discountPct? }` | prices it, stores nothing: card and final values side by side, the match, blockers, the reasons needed and a `calcHash` |
 | POST | `/quotes` | operator+ | the calculate body + `{ reasons, calcHash, ref? }` | 201, a quick quote (no order); `ref` (`Q-000123`) saves the next version of that quick quote |
 | GET | `/quotes/:quoteId` | operator+ | | `{ quote, versions, priceLog }` |
 | GET | `/consignments/:id/quotes` | operator+ | | `{ current, versions, locked, orderMissing, changedSinceQuote, sourceQuickQuote, priceLog, … }` |
-| POST | `/consignments/:id/quotes` | operator+ | `{ afterHours, typedKm?, overrides?, serviceOverrides?, reasons, calcHash, fromQuickQuote?, sourceQuoteId? }` | priced from the **saved** order; the next version; **409 once locked** |
+| POST | `/consignments/:id/quotes` | operator+ | `{ afterHours, typedKm?, overrides?, serviceOverrides?, discountPct?, reasons, calcHash, fromQuickQuote?, sourceQuoteId? }` | priced from the **saved** order; the next version; **409 once locked** |
 | GET | `/quote-reports/saved` | admin | `?from&to&q&kind=ALL\|QUICK\|ORDER&match&allVersions&page` | 50 a page, newest first |
 | GET | `/quote-reports/changes` | admin | `?from&to&groupBy=operator\|client\|level\|field` | price changes against the card, MATCHED quotes only |
 | GET | `/quote-reports/gaps` | admin | `?from&to` | rate card gaps: NO_MATCH quotes grouped by what would fix them |
@@ -970,6 +970,35 @@ reason, in the same transaction as the change. **It is immutable**: a trigger re
 `DELETE` and `TRUNCATE`, it has no foreign keys so it outlives what it mentions, and `npm run seed`
 leaves it alone.
 
+**Discount % on the total** (`src/utils/discount.ts` → `applyDiscount(totalBefore, pct)`, the one
+helper for quotes and invoices; `prisma/sql/discounts.sql`). A discount is a percentage, 0–100 with at
+most 2 decimals, and is **always taken off the total, after tax**: the tax line stays on the full price
+and the discount comes off the grand total. It is never applied to a single price row — a business
+decision.
+
+- **On a quote.** `discountPct` is optional in the calculate, quick-save and order-save bodies (all
+  still `.strict()`). Operators may set it; above 0 it is in `needsReason` and needs a reason of at
+  least 3 characters under the key `discount`, and it appears in the quote's changes ("Discount %") and
+  so in the immutable `price_log`. The card side is never discounted. Stored as `quotes.discountPct`
+  and `quotes.discountAmount`; `quotes.total` is the discounted total, and the DTO totals add
+  `totalBeforeDiscount`, `discountPct` and `discountAmount`. `calcHash` includes the discount only
+  when it is above 0, so hashes without one did not change. It locks with the quote from
+  `EN_ROUTE_TO_PICKUP`. The console has a Discount % box plus a reason in the Quick quote and the
+  order's Quoted price tab; the saved, read-only views show the discount row and its reason.
+- **A quote's discount is not carried into the invoice.** `priceQuotedJob` and the card/quote switch
+  are unchanged; the invoice only shows a note, "Quoted with x% discount".
+- **On an invoice** — its own single `discountPct`, **admin-only**, via `PATCH /api/invoices/:id
+  { discountPct }`; refused once the invoice is `APPROVED` (`mustBeEditable`). `refreshTotals` totals
+  the lines, applies the discount and stores `invoices.discountAmount`; **`invoices.grandTotal` is the
+  amount payable after the discount**. Every line change (add/remove jobs, edit, reprice, the
+  card/quote switch, use card prices) re-applies it. The DTO adds `discountPct`, `discountAmount` and
+  `totalBeforeDiscount`; the PDF prints a "Discount (x%)" row between Tax and Grand total, and the
+  email's amount is the discounted grand total.
+- **Deploy.** `discounts.sql` is additive only (`ADD COLUMN IF NOT EXISTS … DEFAULT 0` plus 0–100
+  CHECKs), so existing quotes and invoices are unchanged, and runs last, after `alerts.sql`. **Run
+  `npm run db:constraints` before deploying the backend that reads these columns** — the same rule as
+  `quotes.sql`.
+
 **Reports** (`/quote-reports`, Finance → Quotes, admin-only) are read-only, every figure includes tax, and only
 current versions count (the saved list can show old ones). The default range is the last 30 business
 days.
@@ -998,7 +1027,7 @@ days.
 | `routes` | a plan per driver | `status` ACTIVE \| SUPERSEDED (partial unique index: one ACTIVE per driver); `version` for optimistic locking; start/end coordinates and labels; `sequenceSource`; `plannedDistanceM`/`plannedDurationS` (cosmetic, recomputed); `(driverId, clientKey)` unique |
 | `route_stops` | one stop | `seq` ≥ 1, unique per route **DEFERRABLE**; `plannedLat`/`plannedLng` snapshot for detecting moved addresses; `(routeId, consignmentId)` unique |
 | `rate_cards` · `rate_card_clients` | price books; which customers use each (`sharedRateCards.sql`, §6 Rating) | no `clientId` on a card: the link table (PK `(rateCardId, clientId)`, card Cascade, client Restrict) joins it to any number of customers and holds a trigger-kept copy of the card's `validFrom`/`validTo`/`active`, under an EXCLUDE constraint — one active card per customer per date; `zoneListId` nullable; `isGeneric` (one card, never flipped, never deleted); `revision` bumped by triggers |
-| `quotes` | one saved quote version (`quotes.sql`, §4.16) | `ref` `Q-000123` + `version` unique; one `isCurrent` per ref and per order (partial unique indexes); `consignmentId` null for a quick quote; snapshots of client, level, addresses, card values and final values, totals, `match`/`matchReason`, `inputsKey`, `calcHash`, creator name + email |
+| `quotes` | one saved quote version (`quotes.sql`, §4.16) | `ref` `Q-000123` + `version` unique; one `isCurrent` per ref and per order (partial unique indexes); `consignmentId` null for a quick quote; snapshots of client, level, addresses, card values and final values, totals (`total` after `discountPct` / `discountAmount`, `discounts.sql`), `match`/`matchReason`, `inputsKey`, `calcHash`, creator name + email |
 | `quote_services` · `quote_changes` | a quote's services; its changed values | changes: `(quoteId, field)` unique, `reason` ≥ 3 characters, `automatic` for NO_MATCH values |
 | `price_log` | immutable price history | no FKs; events `QUOTE_SAVED` \| `VALUE_CHANGED` \| `LINE_SOURCE_SWITCHED`; a trigger refuses UPDATE, DELETE and TRUNCATE |
 
@@ -1190,6 +1219,9 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
   (`prisma/sql/invoiceBillTo.sql`); `billTo` in every invoice payload, the PDF and the email
   greeting use it, `billToOverride` echoes what was typed. Its email replaces only the default To;
   Cc stays the customer's. `null` goes back to the customer. Refused once approved.
+- `PATCH /api/invoices/:id` also takes `discountPct` (0–100, at most 2 decimals) — one discount off
+  the invoice's total, after tax, so `grandTotal` is the amount payable. Refused once approved; every
+  line change re-applies it. §4.16, "Discount % on the total".
 - **Waiting** is billed on pickup + delivery combined (see Rating above). Priced jobs and invoice
   lines carry both stops' waits, the free minutes and the charged minutes, and the invoice screen
   shows all three.
@@ -1322,7 +1354,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
@@ -1360,6 +1392,7 @@ src/
   types/auth.ts             AuthUser (req.user), SupabaseClaims
   utils/orderNo.ts          atomic order-number allocation
   utils/imageSniff.ts       PNG/JPEG/WebP by magic bytes
+  utils/discount.ts         applyDiscount(totalBefore, pct) — discount % off a total, quotes and invoices
   utils/geo.ts              haversineMetres, plottable (fallback only; the engine for anything an operator acts on)
   utils/pagination.ts       paginate, buildPageMeta { total, page, pageSize, totalPages }
   utils/httpError.ts        AppError factories; utils/asyncHandler.ts
@@ -1390,7 +1423,9 @@ prisma/
                             (0–100 CHECK); additive, after quotes.sql
   sql/sharedRateCards.sql   rate_card_clients + one-active-card-per-customer EXCLUDE, optional
                             zoneListId, the Generic card (seeded, guarded), revision-bump triggers,
-                            invoice_lines card revision + per-side terms; last in the order
+                            invoice_lines card revision + per-side terms
+  sql/discounts.sql         quotes/invoices discountPct + discountAmount (DEFAULT 0, 0–100 CHECKs);
+                            additive, last in the order (after alerts.sql)
   sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
                             (`npm run db:removeWalkIn`), after the code that stops using it is deployed
   sql/dropDriverLocations.sql  drops driver_locations (the removed GPS trail); opt-in
@@ -1545,7 +1580,7 @@ limiter.
 
 ## Operator alerts (Phase 1)
 
-Module `src/modules/alerts/`, SQL `prisma/sql/alerts.sql` (applied last by `npm run db:constraints`;
+Module `src/modules/alerts/`, SQL `prisma/sql/alerts.sql` (applied by `npm run db:constraints`, just before `discounts.sql`;
 additive and idempotent). Operators and admins only — every route is behind
 `authenticate, requireMinRole('operator')`.
 

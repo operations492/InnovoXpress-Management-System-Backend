@@ -6,7 +6,7 @@ import type {
   SaveOrderQuoteInput,
   SaveQuickQuoteInput,
 } from '../../schemas/quote.schema.js';
-import { calculateQuote, type QuoteCalcResult } from './quotes.calculate.js';
+import { calculateQuote, withDiscountChange, type QuoteCalcResult } from './quotes.calculate.js';
 import * as repo from './quotes.repository.js';
 import {
   buildChanges,
@@ -131,7 +131,7 @@ export async function saveQuickQuote(input: SaveQuickQuoteInput, actor: Actor): 
 
   const clientId = r.dto.client.id;
 
-  const changes = buildChanges(r.dto, reasons, r.save.impacts);
+  const changes = withDiscountChange(buildChanges(r.dto, reasons, r.save.impacts), r.dto, reasons);
   const actorName = await repo.findUserName(actor.id);
   const clientName = r.save.header.clientName;
 
@@ -231,6 +231,7 @@ function calcInputFromOrder(o: repo.OrderForQuote, body: SaveOrderQuoteInput): C
     typedKm: body.typedKm,
     overrides: body.overrides,
     serviceOverrides: body.serviceOverrides,
+    discountPct: body.discountPct,
   };
 }
 
@@ -256,7 +257,7 @@ export async function saveOrderQuote(
   const ahId = r.dto.afterHours.serviceId;
   const before = inputsKeyOf(canonicalFromOrder(orderSource(o), ahId));
 
-  const changes = buildChanges(r.dto, input.reasons, r.save.impacts);
+  const changes = withDiscountChange(buildChanges(r.dto, input.reasons, r.save.impacts), r.dto, input.reasons);
   const actorName = await repo.findUserName(actor.id);
 
   await repo.insertQuoteTx({
