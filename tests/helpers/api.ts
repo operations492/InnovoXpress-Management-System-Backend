@@ -169,15 +169,13 @@ export async function seedReference(): Promise<Reference> {
 
 /**
  * Child-first. Must include orderCounter (or the order-number suite becomes
- * order-dependent) and driverLocation (or trails leak between tests).
+ * order-dependent) and driverPosition (or live positions leak between tests).
  */
 export async function cleanConsignments(): Promise<void> {
   await prisma.trackingEvent.deleteMany({});
   await prisma.proofOfDelivery.deleteMany({});
-  await prisma.driverLocation.deleteMany({});
-  // Positions survive a history wipe otherwise, and they are the yardstick the
-  // service filters history against — a leftover row from the previous test would
-  // make the next batch look stationary and silently write nothing.
+  // A leftover position from the previous test would show up on the next test's
+  // live map.
   await prisma.driverPosition.deleteMany({});
   await prisma.item.deleteMany({});
   await prisma.consignment.deleteMany({});

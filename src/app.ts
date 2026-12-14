@@ -22,6 +22,7 @@ import userRoutes from './modules/users/users.routes.js';
 import chatRoutes from './modules/chat/chat.routes.js';
 import routePlanRoutes from './modules/routes/routes.routes.js';
 import mapRoutes from './modules/map/map.routes.js';
+import alertRoutes from './modules/alerts/alerts.routes.js';
 import quoteRoutes from './modules/quotes/quotes.routes.js';
 import consignmentQuoteRoutes from './modules/quotes/consignmentQuotes.routes.js';
 import quoteReportRoutes from './modules/quotes/quoteReports.routes.js';
@@ -64,6 +65,7 @@ app.use('/api/drivers', driverRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/map', mapRoutes);
+app.use('/api/alerts', alertRoutes);
 app.use('/api/routes', routePlanRoutes);
 
 // keep last

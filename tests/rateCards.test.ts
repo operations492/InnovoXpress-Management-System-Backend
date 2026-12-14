@@ -123,7 +123,7 @@ describe('postal codes', () => {
     expect(res.body.error.message).toContain('Brampton');
 
     // Nothing was written: the whole paste is rejected, not the half that fit.
-    const after = await api.get(`/api/zone-lists/${list}/zones/${toronto}`).set(asOperator());
+    const after = await api.get(`/api/zone-lists/${list}/zones/${toronto}`).set(asAdmin());
     expect(after.body.codes).toHaveLength(0);
   }, TIMEOUT);
 
@@ -175,7 +175,7 @@ describe('the drawn shape', () => {
     await putCodes(list, zone, 'M4C').expect(200);
     await putShape(list, zone, ['M5V']).expect(200);
 
-    const res = await api.get(`/api/zone-lists/${list}/zones/${zone}`).set(asOperator());
+    const res = await api.get(`/api/zone-lists/${list}/zones/${zone}`).set(asAdmin());
     const bySource = Object.fromEntries(
       res.body.codes.map((c: { code: string; source: string }) => [c.code, c.source]),
     );
@@ -194,7 +194,7 @@ describe('the drawn shape', () => {
     await putShape(list, zone, ['M5V', 'M5B']).expect(200);
     await putShape(list, zone, ['M5V']).expect(200);
 
-    const res = await api.get(`/api/zone-lists/${list}/zones/${zone}`).set(asOperator());
+    const res = await api.get(`/api/zone-lists/${list}/zones/${zone}`).set(asAdmin());
     expect(res.body.codes.map((c: { code: string }) => c.code).sort()).toEqual(['M4C', 'M5V']);
   }, TIMEOUT);
 
@@ -205,7 +205,7 @@ describe('the drawn shape', () => {
 
     await api.delete(`/api/zone-lists/${list}/zones/${zone}/shape`).set(asAdmin()).expect(204);
 
-    const res = await api.get(`/api/zone-lists/${list}/zones/${zone}`).set(asOperator());
+    const res = await api.get(`/api/zone-lists/${list}/zones/${zone}`).set(asAdmin());
     expect(res.body.shape).toBeNull();
     expect(res.body.codes.map((c: { code: string }) => c.code)).toEqual(['M5V']);
     expect(await resolveZone(list, 'M5V 3L9')).toMatchObject({ ok: true, zoneName: 'Toronto' });
@@ -322,7 +322,7 @@ describe('additional services on a card', () => {
     const card = await newCard(list, '2041-01-01', '2041-12-31');
     const svc = await newService(25);
 
-    const res = await api.get(`/api/rate-cards/${card}/services`).set(asOperator());
+    const res = await api.get(`/api/rate-cards/${card}/services`).set(asAdmin());
 
     expect(res.status).toBe(200);
     expect(find(res.body, svc.id)).toMatchObject({
@@ -376,7 +376,7 @@ describe('additional services on a card', () => {
     const card = await newCard(list, '2044-01-01', '2044-12-31');
     const svc = await newService(null);
 
-    const before = await api.get(`/api/rate-cards/${card}/services`).set(asOperator());
+    const before = await api.get(`/api/rate-cards/${card}/services`).set(asAdmin());
     expect(find(before.body, svc.id)).toMatchObject({
       defaultRate: null,
       effective: { rate: null },
@@ -413,7 +413,7 @@ describe('route rates', () => {
       })
       .expect(200);
 
-    const res = await api.get(`/api/rate-cards/${card}/rates`).set(asOperator());
+    const res = await api.get(`/api/rate-cards/${card}/rates`).set(asAdmin());
 
     expect(res.body).toHaveLength(1);
     expect(res.body[0]).toMatchObject({
@@ -441,7 +441,7 @@ describe('route rates', () => {
     await api.put(`/api/rate-cards/${card}/rates`).set(asAdmin()).send({ ...cell, baseRate: 10 }).expect(200);
     await api.put(`/api/rate-cards/${card}/rates`).set(asAdmin()).send({ ...cell, baseRate: 25 }).expect(200);
 
-    const res = await api.get(`/api/rate-cards/${card}/rates`).set(asOperator());
+    const res = await api.get(`/api/rate-cards/${card}/rates`).set(asAdmin());
     expect(res.body).toHaveLength(1);
     expect(res.body[0].baseRate).toBe(25);
   }, TIMEOUT);
@@ -488,6 +488,25 @@ describe('route rates', () => {
     const res = await api.get(`/api/rate-cards/${card}/rates`);
     expect(res.status).toBe(401);
   }, TIMEOUT);
+
+  it('refuses an operator: rate cards and zone lists are admin-only', async () => {
+    const list = await newList();
+    const card = await newCard(list, '2045-01-01', '2045-12-31');
+
+    await api.get('/api/rate-cards').set(asOperator()).expect(403);
+    await api.get(`/api/rate-cards/${card}/rates`).set(asOperator()).expect(403);
+    await api
+      .post(`/api/rate-cards/${card}/quote`)
+      .set(asOperator())
+      .send({
+        pickupPostalCode: 'M5V 3L9',
+        deliveryPostalCode: 'V6B 1A1',
+        serviceLevelId,
+        freightItemId,
+      })
+      .expect(403);
+    await api.get('/api/zone-lists').set(asOperator()).expect(403);
+  }, TIMEOUT);
 });
 
 /*
@@ -530,7 +549,7 @@ describe('pricing a job against a card', () => {
   const ask = (card: string, year: number, body: Record<string, unknown> = {}) =>
     api
       .post(`/api/rate-cards/${card}/quote`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({
         pickupPostalCode: 'M5V 3L9',
         deliveryPostalCode: 'V6B 1A1',

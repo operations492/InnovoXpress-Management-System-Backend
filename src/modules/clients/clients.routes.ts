@@ -16,18 +16,20 @@ const router = Router();
 
 router.use(authenticate);
 
-// Operators read the list — the consignment form's client dropdown prefills the
-// sender from it — but only admins change it, since the code is stamped into
-// every order number the client is ever given.
-router.get('/', requireMinRole('operator'), validate(listClientsQuerySchema, 'query'), controller.list);
+// The client list and detail are admin-only (Finance → Clients), and only
+// admins change a client, since the code is stamped into every order number
+// the client is ever given. Operators find a customer through `/search` and
+// create one through `/quick`.
+router.get('/', requireMinRole('admin'), validate(listClientsQuerySchema, 'query'), controller.list);
 
-// The quote window's customer picker. Declared before `/:id`, or Express would
-// read "search" as a client id. Quick-create is the one write an operator may
-// make here, and it cannot choose the code: the server generates it.
+// The customer picker in the Quick quote window and the consignment form.
+// Declared before `/:id`, or Express would read "search" as a client id.
+// Quick-create is the one write an operator may make here, and it cannot choose
+// the code: the server generates it.
 router.get('/search', requireMinRole('operator'), validate(clientSearchQuerySchema, 'query'), controller.search);
 router.post('/quick', requireMinRole('operator'), validate(quickClientSchema), controller.quickCreate);
 
-router.get('/:id', requireMinRole('operator'), validate(clientIdParamSchema, 'params'), controller.get);
+router.get('/:id', requireMinRole('admin'), validate(clientIdParamSchema, 'params'), controller.get);
 
 router.post('/', requireMinRole('admin'), validate(createClientSchema), controller.create);
 router.patch(

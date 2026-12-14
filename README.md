@@ -152,6 +152,21 @@ from `users.role` by `users.service.syncClaims`, and the middleware reads it fro
 → 403 `Requires <role> role or higher`. `requireDriver` additionally requires a linked `driverId` → else
 403 `This endpoint is for the driver app`.
 
+**Finance is admin-only, enforced here.** Every route under `/api/rate-cards`, `/api/zone-lists`,
+`/api/invoices` (including `/settings`) and `/api/quote-reports` sits behind one file-wide
+`router.use(authenticate, requireMinRole('admin'))`, so an operator gets 403. `GET /api/clients` and
+`GET /api/clients/:id` are admin too (client writes always were); `GET /api/clients/search` and
+`POST /api/clients/quick` stay operator+ because the Quick quote window and the consignment form use
+them. `/api/users` was already admin-only. Operators keep `/api/quotes` and
+`/api/consignments/:id/quotes` (Quick quote, the Quoted price tab, overrides with reasons — each change
+lands in quote versions and the immutable `price_log`), all of `/api/consignments` including
+`/services/:clientId` and `/distance`, `/api/reference`, the GET reads of `/api/service-levels`,
+`/api/freight-items` and `/api/additional-services`, and drivers, chat, map and routes. Server-side
+quoting calls the rate-card, zone and pricing services in-process, so locking their HTTP routes does not
+touch it. The console hides Finance (Clients included) and Users from non-admins, and its
+`AdminOnlyRoute` shows a "Not available" card to anyone else who types one of those URLs — presentation
+only; this gate is the enforcement.
+
 ### Layer 3 — is this record yours? (`src/middleware/ownership.ts`)
 
 `allowOperatorOrAssignedDriver`: operators and admins pass; a driver passes only when
@@ -439,7 +454,7 @@ Rules, in the order they are checked:
 | POST | `/me/shift` | driver | clock on / off |
 | GET | `/?q=&includeInactive=&onShift=` | operator+ | roster with live load |
 | GET | `/locations/latest?withinMinutes=&onShiftOnly=` | operator+ | live positions |
-| GET | `/:id/trail?from=&to=&limit=` | operator+ | GPS history |
+| GET | `/:id/last-position` | operator+ | one driver's last known position, **any age**, straight from `driver_positions` (no routing call); `{ data: null }` if they never reported, 404 for an unknown driver. The console's live-location window falls back to it when the driver has dropped off the live list |
 
 **My consignments**: `driverId` comes from the token (`req.user.driverId`), never from the URL. Excludes
 `DELIVERED` unless `includeDelivered=true` ("what is left to do, not a growing history"). Each row:
@@ -458,26 +473,25 @@ DELIVERED → NONE
 
 **Locations**: `{ pings: [{ lat, lng, accuracyM?, speedMps?, headingDeg?, consignmentId?, recordedAt? }] }`,
 1–200 per request (the phone buffers offline and flushes). Returns
-`{ accepted, position: { lat, lng, recordedAt } }`. Rules (`locations.service`):
+`{ accepted, position: { lat, lng, recordedAt } }` — `accepted` is always `0` now that no history is
+kept, and stays in the shape so installed driver apps keep working. Rules (`locations.service`):
 
 - A ping in the future is rejected; missing timestamps are spaced 1 ms apart so "latest" is never
   ambiguous.
-- The **live row** (`driver_positions`) is always upserted with the newest ping, but only if its
-  `recordedAt` is not older than what is stored, so a late buffered batch cannot rewind the pin.
-- **History** (`driver_locations`) keeps a ping only when it is at least `HISTORY_MIN_MOVE_M` (15 m,
-  haversine) from the last kept point, starting from the stored live position and walking cumulatively
-  through the batch. A parked driver adds one row, not one per batch.
-- An unknown `consignmentId` is nulled, not rejected (a reseed must not break position reporting).
+- The **live row** (`driver_positions`) is upserted with the newest ping — one database write per
+  batch — but only if its `recordedAt` is not older than what is stored, so a late buffered batch
+  cannot rewind the pin.
+- **No history is kept.** The GPS trail (`driver_locations`, `GET /:id/trail`) was removed as unused;
+  where a driver went cannot be replayed. The POD coordinate snapshot (`podLat`/`podLng`/
+  `podAccuracyM`/`podFixAt`, copied from the live row at capture) is unaffected.
+- An unknown `consignmentId` is stored as sent, not rejected — `driver_positions` has no FK on it,
+  so a reseed must not break position reporting.
 
-**Latest**: reads `driver_positions`, not history. A driver is **live** when `onShift` **and**
+**Latest**: reads `driver_positions`. A driver is **live** when `onShift` **and**
 `recordedAt` is within the window — default `POSITION_LIVE_SECONDS` (120), overridable with
 `withinMinutes` (1–1440; no default on purpose so it cannot silently widen the window). `onShiftOnly`
 defaults to `true`. Returns `{ data: [{ driverId, name, lat, lng, accuracyM?, speedMps?, headingDeg?,
 recordedAt }], meta: { withinSeconds, onShiftOnly } }`.
-
-**Trail**: oldest-first history for drawing a polyline; `limit` 1–5000 (default 1000). Returns
-`{ driver, retentionDays, count, data: [{ lat, lng, accuracyM?, speedMps?, recordedAt, consignmentId? }] }`.
-404 for an unknown driver.
 
 ### 4.8 Dispatch map — `/map` (operator+)
 
@@ -661,16 +675,17 @@ structurally identical to the Message DTO**. Delivery is best-effort; the client
 
 ### 4.12 Clients — `/clients`
 
-The companies whose parcels move. Admin-managed. The code prefixes every order number the client is
-ever given, and the default pickup address is what the console copies into a consignment's **sender**
-snapshot when an operator picks the client.
+The companies whose parcels move. Admin-managed, and **listing or reading them is admin-only too** —
+the console shows them under Finance → Clients (`/finance/clients`; the old `/clients` redirects).
+Operators reach customers only through `/search` and `/quick`. The code prefixes every order number
+the client is ever given. The stored address is no longer copied into a consignment's sender.
 
 | Method | Path | Who | Body / query | Notes |
 |---|---|---|---|---|
-| GET | `/` | operator+ | `?includeInactive=true` to include retired | ordered by name |
+| GET | `/` | admin | `?includeInactive=true` to include retired | ordered by name |
 | GET | `/search` | operator+ | `?q=` (2–80) | the quote window's and consignment form's customer picker: active customers; phone hits first (any formatting, ≥ 4 digits), then name / contact / code prefix / email; at most 20 |
 | POST | `/quick` | operator+ | `{ name, phone (≥ 7 digits), email?, company? }` | 201; operator quick-create, see below |
-| GET | `/:id` | operator+ | | 404 if unknown |
+| GET | `/:id` | admin | | 404 if unknown |
 | POST | `/` | admin | `{ name (1–120), code (2–6 alphanumeric), address? }` | 201; name and code unique case-insensitively → 409; the code is upper-cased |
 | PATCH | `/:id` | admin | `{ name?, code?, active?, address? }` (at least one) | **409 on a code change once the client has orders** |
 | DELETE | `/:id` | admin | | 204; **409 if any order references it** ("deactivate it instead") |
@@ -869,12 +884,13 @@ wrong and this is deliberately not bug-compatible with it.
 `scripts/pdfSpike.ts` is the spike this grew out of and is now redundant; it is kept only because it
 renders straight to a file without a server.
 
-### 4.16 Quotes — `/quotes`, `/consignments/:id/quotes`, `/quote-reports` (operator+)
+### 4.16 Quotes — `/quotes`, `/consignments/:id/quotes` (operator+), `/quote-reports` (admin)
 
 A **quote** is an **estimate** of what a job will cost, worked out from the customer's rate card. It
 fixes the carriage values, the levy and each additional service's price. **Waiting is never in a
 quote's total** — a quote carries only its waiting *terms* (free minutes, price per minute), shown as
-information and used later by the invoice. Every route is operator+, and **drivers never see a price**:
+information and used later by the invoice. Quoting is operator+; the reports and every `/invoices`
+route below are admin-only (§3, Finance). **Drivers never see a price**:
 nothing here is added to the consignment DTO, the driver app or a realtime payload.
 
 Where it is used: the **Quick quote** window beside *New consignment* (a phone enquiry, no order
@@ -889,12 +905,12 @@ quoted job from it; and Finance → Quotes.
 | GET | `/quotes/:quoteId` | operator+ | | `{ quote, versions, priceLog }` |
 | GET | `/consignments/:id/quotes` | operator+ | | `{ current, versions, locked, orderMissing, changedSinceQuote, sourceQuickQuote, priceLog, … }` |
 | POST | `/consignments/:id/quotes` | operator+ | `{ afterHours, typedKm?, overrides?, serviceOverrides?, reasons, calcHash, fromQuickQuote?, sourceQuoteId? }` | priced from the **saved** order; the next version; **409 once locked** |
-| GET | `/quote-reports/saved` | operator+ | `?from&to&q&kind=ALL\|QUICK\|ORDER&match&allVersions&page` | 50 a page, newest first |
-| GET | `/quote-reports/changes` | operator+ | `?from&to&groupBy=operator\|client\|level\|field` | price changes against the card, MATCHED quotes only |
-| GET | `/quote-reports/gaps` | operator+ | `?from&to` | rate card gaps: NO_MATCH quotes grouped by what would fix them |
-| GET | `/quote-reports/vs-invoice` | operator+ | `?from&to&clientId` | what each quoted job was quoted against what its invoice line charged |
+| GET | `/quote-reports/saved` | admin | `?from&to&q&kind=ALL\|QUICK\|ORDER&match&allVersions&page` | 50 a page, newest first |
+| GET | `/quote-reports/changes` | admin | `?from&to&groupBy=operator\|client\|level\|field` | price changes against the card, MATCHED quotes only |
+| GET | `/quote-reports/gaps` | admin | `?from&to` | rate card gaps: NO_MATCH quotes grouped by what would fix them |
+| GET | `/quote-reports/vs-invoice` | admin | `?from&to&clientId` | what each quoted job was quoted against what its invoice line charged |
 | POST | `/invoices/:id/lines/:lineId/price-source` | **admin** | `{ key: 'base'\|'distance'\|'waiting'\|'service:<id>'\|'levy', source: 'CARD'\|'QUOTE' }` | charge one row of a quoted job from the card or the quote |
-| GET | `/invoices/:id/lines/:lineId/price-log` | operator+ | | the job's price history |
+| GET | `/invoices/:id/lines/:lineId/price-log` | admin | | the job's price history |
 | POST | `/invoices/:id/lines/:lineId/quote` | **admin** | `{ quoteId: string \| null }` | which saved version of the job's quote prices this line; `null` = rate card only. Returns the invoice detail |
 | POST | `/invoices/:id/use-card-price` | **admin** | (none) | reprices every job on the invoice from the rate card only; `{ invoice, priced, skipped: [{ lineId, orderNo, reason }] }` |
 
@@ -948,8 +964,9 @@ does when a quote cannot be applied. A job with no quote is priced exactly as be
 keeps both sides (`cardAmount` / `quotedAmount` and their working) and which one is charged
 (`source`); the line has `priceSource = 'QUOTE'`.
 
-- **"Use card price" / "Use quoted price" is admin-only.** Operators see the Rate card | Quoted |
-  Charged columns and the reasons, read-only. Levy and tax follow the switch; the free waiting minutes
+- **"Use card price" / "Use quoted price" is admin-only** — as is every invoice route now (operators
+  cannot open invoices at all). The invoice screen shows the Rate card | Quoted | Charged columns and
+  the reasons beside the switch. Levy and tax follow the switch; the free waiting minutes
   follow the waiting row's side. 409 when the job is not priced from a quote or the chosen side has no
   amount. Reprice keeps the admin's switches (any that no longer apply are logged) and still discards
   hand edits. Writes are optimistic on the line's `updatedAt`: a line changed since it was read is a 409.
@@ -964,7 +981,7 @@ keeps both sides (`cardAmount` / `quotedAmount` and their working) and which one
   - **"Use rate card price" — admin, whole invoice.** `POST /invoices/:id/use-card-price` reprices
     every job from the rate card only and sets `cardOnly` on each line it priced. A job the card
     cannot price is skipped, left unchanged and listed in `skipped` with its reason.
-  - **Editable rates — operator+, through the existing line edit (`PATCH`).** The edit now also takes
+  - **Editable rates — admin, through the existing line edit (`PATCH`).** The edit now also takes
     `levyPct` and `taxPct` (0–100, at most 2 decimals) and the After Hour Charge row — including the
     one the system adds automatically (it is now `editable`; older stored lines report it editable
     too). **Only rates are typed, never a total**: levy, tax, sub total and grand total amounts stay
@@ -985,7 +1002,7 @@ reason, in the same transaction as the change. **It is immutable**: a trigger re
 `DELETE` and `TRUNCATE`, it has no foreign keys so it outlives what it mentions, and `npm run seed`
 leaves it alone.
 
-**Reports** (`/quote-reports`, Finance → Quotes) are read-only, every figure includes tax, and only
+**Reports** (`/quote-reports`, Finance → Quotes, admin-only) are read-only, every figure includes tax, and only
 current versions count (the saved list can show old ones). The default range is the last 30 business
 days.
 
@@ -1006,7 +1023,6 @@ days.
 | `proofs_of_delivery` | photo + signature per leg | `(consignmentId, leg)` unique; file paths, mimes, byte counts; `signedByName`; `capturedByDriverId` (SetNull), `capturedByUserId`, `idempotencyKey`, `replacedAt` |
 | `tracking_events` | audit trail | `fromStatus?` → `toStatus`, `driverId` (SetNull), `actorUserId`, `actorEmail` (plain columns so history survives account deletion), `note`, `recordedAt` |
 | `order_counters` | order-number sequence | PK `(clientId, dateKey)`, `lastSeq`; one atomic upsert per create |
-| `driver_locations` | GPS history, append-only | significant movement only; `consignmentId` FK SetNull; indexes `(driverId, recordedAt)`, `recordedAt`; pruned after 7 days |
 | `driver_positions` | live position, one row per driver | PK `driverId`, overwritten forever; `consignmentId` has **no FK** on purpose (a stale job id is better than losing the position); `recordedAt` is device time |
 | `chat_conversations` | DM or space | `type`; `directKey` unique for DIRECT (sorted member ids), NULL for spaces; `lastMessageAt` |
 | `chat_members` | membership + read state | PK `(conversationId, userId)`; `role` OWNER \| MEMBER; `lastReadAt` |
@@ -1082,8 +1098,8 @@ client keeps a slow poll underneath.
 
 | Job | Schedule | Does |
 |---|---|---|
-| `prune_driver_locations` | `17 3 * * *` (03:17 daily) | `DELETE FROM driver_locations WHERE recordedAt < now() − 7 days` |
-| ~~`reset_driver_shifts`~~ | **not scheduled** (removed on purpose) | the function remains for manual use: every on-shift driver gets `onShift = false`, `shiftEndedAt = max(recordedAt)` of their pings since `shiftStartedAt`, else `now()` |
+| ~~`prune_driver_locations`~~ | **removed** with the GPS trail | the job and its function are gone; `constraints.sql` no longer references `driver_locations` |
+| ~~`reset_driver_shifts`~~ | **not scheduled** (removed on purpose) | the function remains for manual use: every on-shift driver gets `onShift = false`, `shiftEndedAt` = the live row's `recordedAt` in `driver_positions` if it falls inside this shift, else `now()` |
 
 ---
 
@@ -1214,7 +1230,7 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
 - **One transaction each.** `createInvoiceWithLines` writes header, lines and totals together (a clash
   no longer leaves an empty invoice). `addLinesLocked` locks the invoice row and re-checks it is still
   OPEN after pricing. `refreshTotals` locks the row too, so concurrent edits cannot write stale sums.
-- **A job claimed by two operators at once** is a 409 that says so, not "Duplicate value".
+- **A job claimed by two admins at once** is a 409 that says so, not "Duplicate value".
 - **The distance is stored on the order** (`consignments.billableDistanceM`): measured once when the
   order is logged and again only when a pin moves, so pricing a job normally costs no Google call at
   all. An order without one (engine down at logging) is looked up at pricing and stored then.
@@ -1257,9 +1273,10 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
   `quotedAmount`, and its amount when the row is charged from that side; on an unquoted job the card
   side is the row's own amount. The row keeps its `source`, the detail keeps the PDF's format, the
   free minutes follow so `chargedWaitMinutes` agrees, and a row with unknown km or minutes keeps its
-  amount. Terms beat a `distanceAmount` / `waitingAmount` in the same body; a quote side on an
-  unquoted job is a 400. Totals, levy and tax recompute as for any edit; the line is marked edited.
-- `GET /api/invoices/:id/lines/:lineId/service-options` (operator+) →
+  amount. Terms are the only way to change Distance and Waiting: a `distanceAmount` /
+  `waitingAmount` equal to the stored amount is accepted and ignored, any other is a 400. A quote
+  side on an unquoted job is a 400. Totals, levy and tax recompute as for any edit; the line is marked edited.
+- `GET /api/invoices/:id/lines/:lineId/service-options` (admin) →
   `{ rateCard: { id, name, isGeneric } | null, services: [{ id, name, rate, source: 'CARD' | 'GENERIC' | 'STANDARD', onJob }] }`:
   the active manual additional services (never After Hour) for the job's service level on its
   delivery business day, each at the customer's card price, else Generic's, else its `defaultRate`;
@@ -1290,8 +1307,8 @@ zone (Render runs in UTC, which made a 5 PM Toronto pickup read as 10 PM):
 
 `/api/auth/me` returns the zone and both apps format and accept every time in it, so a laptop or
 phone set to another zone still shows Toronto time. Switching the business to Pakistan is
-`BUSINESS_TIME_ZONE=Asia/Karachi` and a restart. pg_cron still runs in UTC; its only job
-(location pruning) does not care.
+`BUSINESS_TIME_ZONE=Asia/Karachi` and a restart. pg_cron runs in UTC, but it no
+longer schedules anything (location pruning went with the GPS trail).
 
 ## 7. Configuration
 
@@ -1310,9 +1327,7 @@ phone set to another zone still shows Toronto time. Switching the business to Pa
 | `POD_MAX_PHOTO_BYTES` | `10485760` (10 MB) | |
 | `POD_MAX_SIGNATURE_BYTES` | `2097152` (2 MB) | |
 | `POD_SIGNED_URL_TTL` | `300` s | proof links |
-| `LOCATION_RETENTION_DAYS` | `7` | reported in the trail response; the cron job hard-codes 7 |
 | `POSITION_LIVE_SECONDS` | `120` | how recent a ping must be to count as live |
-| `HISTORY_MIN_MOVE_M` | `15` | metres a driver must move before a ping is kept as history |
 | `ARRIVAL_RADIUS_M` | `300` | arrival geofence radius for drivers (int, max 500); returned by `/auth/me` |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |
@@ -1340,8 +1355,9 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
+| `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
 | `test` / `test:watch` | Vitest, serial (`fileParallelism: false`), 30 s timeouts |
 | `prisma:migrate`, `prisma:deploy` | present but unused — the project does not keep migrations |
@@ -1392,7 +1408,7 @@ src/
   schemas/quote.schema.ts, quoteReports.schema.ts
 prisma/
   schema.prisma             16 models, 10 enums, documented inline
-  sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, two pg_cron jobs
+  sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, manual reset_driver_shifts(); no pg_cron jobs
   sql/chat.sql              chat RLS policy, broadcast triggers, chat table lockdown
   sql/map.sql               is_ops_user(), dispatch:tasks policy, invalidation triggers
   sql/positions.sql         dispatch:drivers policy, position broadcast trigger
@@ -1410,6 +1426,8 @@ prisma/
                             invoice_lines card revision + per-side terms; last in the order
   sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
                             (`npm run db:removeWalkIn`), after the code that stops using it is deployed
+  sql/dropDriverLocations.sql  drops driver_locations (the removed GPS trail); opt-in
+                            (`npm run db:dropTrail`), after the code that stops writing it is deployed
   applyConstraints.ts       applies the SQL files in order; opt-in files need their flag
   seed.ts                   destructive rebuild
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
@@ -1481,7 +1499,7 @@ delivered orders with no proof.
 | `clients` | 8 | permissions, code and postcode normalisation, address as a value object, code frozen by orders, delete vs deactivate, prefill on `/reference` |
 | `pod` | 18 | real Storage, signed URLs, magic bytes, idempotent replay, admin replace |
 | `drivers` | 22 | roster, my consignments + nextAction, shift rules, ownership 403s |
-| `locations` | 22 | ping batching, live vs history, windows, trail |
+| `locations` | 12 | ping batching, the live row, windows |
 | `map` · `mapRealtime` | 18 · 12 | pins, counts, filters; who may join `dispatch:*` topics |
 | `nearestDrivers` · `driverRoute` | 15 · 14 | written to pass **with or without a routing key**; degraded behaviour asserted |
 | `routes` | 32 | create, one-active, reorder as permutation, version conflicts, optimise as preview |
@@ -1536,6 +1554,7 @@ credentials for the user's and break every later Storage upload.
 | Save a quote with a changed value and no reason (< 3 characters) | 400 |
 | Save an order quote once the order is `EN_ROUTE_TO_PICKUP` or later | 409 |
 | Operator token on `POST /invoices/:id/lines/:lineId/price-source` | 403 |
+| Operator token on any `/rate-cards`, `/zone-lists`, `/invoices` or `/quote-reports` route, or on `GET /clients` / `GET /clients/:id` | 403 |
 | Add a customer to a card while they have another active card overlapping its dates (or move/reactivate a card into that clash) | 409 |
 | Add a customer to the Generic card | 400 |
 | Delete the Generic card | 409 |
@@ -1554,3 +1573,70 @@ geocoding (the console captures coordinates from TomTom or a dragged pin). No pu
 chat message edit or delete endpoints (the `deletedAt` column is ready for it). No storage reaper for
 orphaned objects beyond the best-effort cleanup on failed uploads. One process only for the chat rate
 limiter.
+
+---
+
+## Operator alerts (Phase 1)
+
+Module `src/modules/alerts/`, SQL `prisma/sql/alerts.sql` (applied last by `npm run db:constraints`;
+additive and idempotent). Operators and admins only — every route is behind
+`authenticate, requireMinRole('operator')`.
+
+### Rules (`alerts.rules.ts`, pure; thresholds in `THRESHOLDS`)
+
+| Rule | Opens when | Severity | Closes by itself when |
+|---|---|---|---|
+| `NEEDS_DRIVER` | `UNASSIGNED` and `pickupAfter` ≤ now + 60 min | Warning; Critical once now ≥ `pickupAfter` | A driver is assigned |
+| `NOT_STARTED` | `ASSIGNED`, now ≥ `pickupAfter` + 10 min and ≤ `pickupBefore` | Warning | Started, reassigned, or superseded by `LATE_PICKUP` |
+| `LATE_PICKUP` | Driver attached, status ASSIGNED / EN_ROUTE_TO_PICKUP / AT_PICKUP, now > `pickupBefore` | Critical | Picked up (records `lateMinutes`) |
+| `LATE_DELIVERY` | Driver attached, not delivered, now > `deliverBefore` | Critical | Delivered (records `lateMinutes`) |
+| `DRIVER_SILENT` | Driver holds a started job and silence ≥ 10 min | Warning; Critical at 20 | A position or tap arrives |
+
+Silence = now − latest of `driver_positions.updatedAt` (server receive time) and the driver's latest
+`tracking_events.recordedAt` on their started orders. One `DRIVER_SILENT` per driver, pointing at their
+most urgent order. There is no age cut-off: an order stuck for days alerts like any other, and an
+abandoned order (there is no CANCELLED status) is silenced by dismissing it with a reason.
+
+`dedupKey` names the situation — e.g. `LATE_PICKUP:{consignmentId}:{driverId}:{pickupBefore}` — so a
+reassignment or a time edit is a new alert and the same problem seen every sweep is the same one.
+
+### Checker (`alerts.checker.ts`)
+
+Every 30 s (first run 5 s after start), in one transaction holding
+`pg_try_advisory_xact_lock(hashtext('alerts:checker'))` — a second server skips. It snapshots, asks the
+rules, diffs against open alerts (`alerts.evaluate.ts`, pure) and writes only the difference: create,
+escalate (re-announces; wakes a snooze), wake an expired snooze, refresh facts, resolve (`AUTO` or
+`SUPERSEDED`). A situation **dismissed** with a reason stays quiet unless its severity rises. The
+heartbeat row `alert_engine_state` records `lastRunAt` / `lastError`; failures are logged at most every
+10 min and never crash the server (including before `alerts.sql` is applied). Started from
+`server.ts` only; `ALERTS_ENABLED=false` turns it off.
+
+### Endpoints
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| GET | `/api/alerts` | — | `{ data: { open[], resolvedToday[] }, meta: { serverNow, lastRunAt, checkerStale, intervalSeconds } }`. "Today" in the business time zone. Each alert carries the live order (`orderNo`, status, client, windows), the driver (`name`, login `userId` for Chat), `claimedBy`, `facts` |
+| POST | `/api/alerts/:id/claim` | — | "I'm on it". First claimant wins; others get 409 "Sara is already on it." |
+| POST | `/api/alerts/:id/snooze` | `{ minutes: 15 \| 30 \| 60 }` | Releases any claim; pops again when it ends if still true |
+| POST | `/api/alerts/:id/dismiss` | `{ reason: 3..500 chars }` | Resolves as `DISMISSED` with the reason |
+| POST | `/api/alerts/check` | — | Runs a sweep now (joins one in flight). The console calls it after an assign made from an alert |
+| GET | `/api/alerts/consignment/:id/events` | — | Alert history for an order's Task History |
+
+### Tables
+
+`alerts` (status `OPEN | CLAIMED | SNOOZED | RESOLVED`, `notifiedAt` bumped whenever it should pop
+again), `alert_events` (`OPENED | ESCALATED | CLAIMED | SNOOZED | REOPENED | DISMISSED | RESOLVED`, actor
+and note), `alert_engine_state` (one row). RLS on, no policies, no grants — like every table. **No
+foreign keys to consignments or drivers**, on purpose: seed and test cleanup clear those tables, and an
+orphaned alert simply stops being wanted and resolves. Mirrored in `schema.prisma`; the CHECKs and the
+partial unique index (`dedupKey` where not resolved) live only in the SQL.
+
+### Realtime
+
+Trigger `alerts_broadcast` sends `{ id, op }` on private topic **`ops:alerts`**, event
+`alerts.changed`, read policy `is_ops_user()`. An invalidation only; the console keeps a 60 s poll.
+
+### Deploy
+
+Run `npm run db:constraints` before (or with) deploying this backend. If it has not been applied, the
+checker records an error and idles, `GET /api/alerts` fails, and the console simply shows no alerts.

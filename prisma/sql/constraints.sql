@@ -81,7 +81,6 @@ ALTER TABLE items              ENABLE ROW LEVEL SECURITY;
 ALTER TABLE proofs_of_delivery ENABLE ROW LEVEL SECURITY;
 ALTER TABLE tracking_events    ENABLE ROW LEVEL SECURITY;
 ALTER TABLE order_counters     ENABLE ROW LEVEL SECURITY;
-ALTER TABLE driver_locations   ENABLE ROW LEVEL SECURITY;
 
 -- Defence in depth: even if RLS were later switched off on some table by
 -- accident, the PostgREST roles hold no privileges on it at all.
@@ -95,33 +94,17 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM anon, aut
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM anon, authenticated;
 
 -- ---------------------------------------------------------------------------
--- GPS trail retention
+-- GPS trail — REMOVED
 -- ---------------------------------------------------------------------------
--- driver_locations is the only table here that grows without bound: one row
--- every few seconds per driver on shift is ~2,900 rows per driver per day.
--- Unpruned that is millions of rows a year, which eventually slows the trail
--- query and costs storage for data nobody reads.
---
--- Seven days is long enough to replay a disputed delivery and short enough to
--- keep the table small.
+-- The append-only trail (driver_locations), its prune_driver_locations()
+-- function and the 'prune-driver-locations' pg_cron job are gone. Nothing here
+-- references them any more, so this file re-runs cleanly before and after the
+-- table is dropped. The drop itself is opt-in: `npm run db:dropTrail`
+-- (prisma/sql/dropDriverLocations.sql), run only once the backend that no longer
+-- writes the trail is deployed. Live positions (driver_positions) are unaffected.
 
+-- Still needed: the unschedule of 'reset-driver-shifts' below reads cron.job.
 CREATE EXTENSION IF NOT EXISTS pg_cron;
-
-CREATE OR REPLACE FUNCTION prune_driver_locations()
-RETURNS void
-LANGUAGE sql
-AS $$
-  DELETE FROM driver_locations
-  WHERE "recordedAt" < now() - interval '7 days';
-$$;
-
--- Re-scheduling with the same name replaces the existing job, so this stays
--- idempotent alongside the rest of the file.
-SELECT cron.schedule(
-  'prune-driver-locations',
-  '17 3 * * *',            -- 03:17 daily, off the hour to avoid the busy minute
-  $$SELECT prune_driver_locations()$$
-);
 
 -- ---------------------------------------------------------------------------
 -- Clock everyone off overnight
@@ -140,7 +123,9 @@ SELECT cron.schedule(
 -- The close time is stamped here too, so an auto-closed shift is still a shift
 -- with two ends. 04:00 is a fiction — nobody stopped working then — so prefer the
 -- driver's last GPS ping, which is the last moment we have evidence they were
--- actually out there, and fall back to now() for a driver who reported nothing.
+-- actually out there, and fall back to now() for a driver who reported nothing
+-- this shift. The ping is the live row in driver_positions (its device fix time,
+-- "recordedAt"); there is no GPS history table any more.
 --
 -- `shiftStartedAt` is left alone: clearing it would leave a close time with no
 -- matching open time, which cannot answer "how long was that shift?".
@@ -159,10 +144,10 @@ AS $$
   UPDATE public.drivers d
   SET "onShift" = false,
       "shiftEndedAt" = COALESCE(
-        (SELECT max(l."recordedAt")
-           FROM public.driver_locations l
-          WHERE l."driverId" = d.id
-            AND l."recordedAt" >= COALESCE(d."shiftStartedAt", now() AT TIME ZONE 'utc' - interval '1 day')),
+        (SELECT p."recordedAt"
+           FROM public.driver_positions p
+          WHERE p."driverId" = d.id
+            AND p."recordedAt" >= COALESCE(d."shiftStartedAt", now() AT TIME ZONE 'utc' - interval '1 day')),
         now() AT TIME ZONE 'utc'
       ),
       "updatedAt" = now() AT TIME ZONE 'utc'

@@ -19,89 +19,82 @@ import * as controller from './zones.controller.js';
 
 const router = Router();
 
-router.use(authenticate);
+router.use(authenticate, requireMinRole('admin'));
 
 /*
- * Operators read zones, because every rate card and every quote is expressed in
- * them. Only admins redraw them: moving one postal code from one zone to another
+ * The whole router is admin-only, reads included. Every rate card and every
+ * quote is expressed in zones, but operators quote through `/api/quotes`, which
+ * resolves zones in-process through the service rather than over these routes.
+ * Only admins redraw them: moving one postal code from one zone to another
  * silently reprices every future order that lands in it.
  */
-router.get('/', requireMinRole('operator'), validate(listZonesQuerySchema, 'query'), controller.list);
+router.get('/', validate(listZonesQuerySchema, 'query'), controller.list);
 router.get(
   '/:id',
-  requireMinRole('operator'),
   validate(zoneListIdParamSchema, 'params'),
   validate(listZonesQuerySchema, 'query'),
   controller.get,
 );
 
-router.post('/', requireMinRole('admin'), validate(createZoneListSchema), controller.create);
+router.post('/', validate(createZoneListSchema), controller.create);
 router.patch(
   '/:id',
-  requireMinRole('admin'),
   validate(zoneListIdParamSchema, 'params'),
   validate(updateZoneListSchema),
   controller.update,
 );
-router.delete('/:id', requireMinRole('admin'), validate(zoneListIdParamSchema, 'params'), controller.remove);
+router.delete('/:id', validate(zoneListIdParamSchema, 'params'), controller.remove);
 
 /* The zones inside one list. */
 router.post(
   '/:id/zones',
-  requireMinRole('admin'),
   validate(zoneListIdParamSchema, 'params'),
   validate(createZoneSchema),
   controller.createZone,
 );
 router.get(
   '/:id/zones/:zoneId',
-  requireMinRole('operator'),
   validate(zoneParamSchema, 'params'),
   controller.getZone,
 );
 router.patch(
   '/:id/zones/:zoneId',
-  requireMinRole('admin'),
   validate(zoneParamSchema, 'params'),
   validate(updateZoneSchema),
   controller.updateZone,
 );
 router.delete(
   '/:id/zones/:zoneId',
-  requireMinRole('admin'),
   validate(zoneParamSchema, 'params'),
   controller.removeZone,
 );
 
 /*
  * The postal codes. `preview` writes nothing — it is a POST only because the
- * pasted box is a body, and it exists so an operator sees the invalid tokens and
+ * pasted box is a body, and it exists so an admin sees the invalid tokens and
  * the conflicts before anything is stored rather than after.
  */
 router.post(
   '/:id/zones/:zoneId/codes/preview',
-  requireMinRole('admin'),
   validate(zoneParamSchema, 'params'),
   validate(postalTextSchema),
   controller.previewCodes,
 );
 router.put(
   '/:id/zones/:zoneId/codes',
-  requireMinRole('admin'),
   validate(zoneParamSchema, 'params'),
   validate(postalTextSchema),
   controller.saveCodes,
 );
 router.delete(
   '/:id/zones/:zoneId/codes/:code',
-  requireMinRole('admin'),
   validate(zoneCodeParamSchema, 'params'),
   controller.removeCode,
 );
 
 /*
  * The drawn shape. `preview` answers "which postal codes does this cover?" and
- * writes nothing; the save takes the shape together with the codes the operator
+ * writes nothing; the save takes the shape together with the codes the admin
  * kept, so unticking one in the preview actually leaves it out.
  *
  * Deleting the shape deliberately leaves its codes behind: the codes are what
@@ -109,21 +102,18 @@ router.delete(
  */
 router.post(
   '/:id/zones/:zoneId/shape/preview',
-  requireMinRole('admin'),
   validate(zoneParamSchema, 'params'),
   validate(shapePreviewSchema),
   controller.previewShape,
 );
 router.put(
   '/:id/zones/:zoneId/shape',
-  requireMinRole('admin'),
   validate(zoneParamSchema, 'params'),
   validate(shapeSaveSchema),
   controller.saveShape,
 );
 router.delete(
   '/:id/zones/:zoneId/shape',
-  requireMinRole('admin'),
   validate(zoneParamSchema, 'params'),
   controller.removeShape,
 );

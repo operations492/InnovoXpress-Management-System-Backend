@@ -273,24 +273,39 @@ export interface FsaHit {
  *
  * Area is measured on the geography type, so a shape in northern Ontario is not
  * judged by a projection that stretches it.
+ *
+ * Coverage is measured against the drawn areas welded into one shape exactly as
+ * `normaliseShape` welds them for saving, so ground under an overlap counts as
+ * covered and the preview matches what is stored. Each code is then filed under
+ * the drawn area, in drawing order, that covers the most of it.
  */
 export async function fsasTouching(geojson: unknown): Promise<FsaHit[]> {
   const rows = await prisma.$queryRaw<
     Array<{ code: string; fully_inside: boolean; pct: number; part: number | null }>
   >`
-    WITH poly AS (
-      SELECT extensions.ST_MakeValid(
-               extensions.ST_SetSRID(
-                 extensions.ST_GeomFromGeoJSON(${JSON.stringify(geojson)}::text), 4326
-               )
+    WITH raw AS (
+      SELECT extensions.ST_SetSRID(
+               extensions.ST_GeomFromGeoJSON(${JSON.stringify(geojson)}::text), 4326
              ) AS g
     )
     ,
-    -- One row per drawn area, numbered as the console lists them. A single
-    -- polygon dumps to exactly one part, so nothing changes for the simple case.
+    -- The saved shape: same expression as normaliseShape (union, then repair).
+    poly AS (
+      SELECT extensions.ST_Multi(
+               extensions.ST_CollectionExtract(
+                 extensions.ST_MakeValid(extensions.ST_UnaryUnion(raw.g)),
+                 3
+               )
+             ) AS g
+      FROM raw
+    )
+    ,
+    -- One row per drawn area, dumped from the geometry as sent so the numbering
+    -- is the drawing order. A single Polygon dumps with an empty path, hence 1.
     parts AS (
-      SELECT (d).path[1]::int AS part, (d).geom AS g
-      FROM poly, extensions.ST_Dump(poly.g) AS d
+      SELECT COALESCE((d).path[1], 1)::int AS part,
+             extensions.ST_MakeValid((d).geom) AS g
+      FROM raw, extensions.ST_Dump(raw.g) AS d
     )
     SELECT b.code,
            extensions.ST_CoveredBy(b.geom, poly.g) AS fully_inside,
@@ -304,7 +319,8 @@ export async function fsasTouching(geojson: unknown): Promise<FsaHit[]> {
              WHERE extensions.ST_Intersects(b.geom, p.g)
              ORDER BY extensions.ST_Area(
                         extensions.ST_Intersection(b.geom, p.g)::extensions.geography
-                      ) DESC
+                      ) DESC,
+                      p.part ASC
              LIMIT 1
            )::int AS part
     FROM fsa_boundaries b, poly

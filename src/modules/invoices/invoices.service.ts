@@ -203,6 +203,62 @@ function rateTermsOf(row: repo.InvoiceLineRow): { card: RateTerms | null; quote:
   };
 }
 
+/**
+ * Did the card a line names actually price the job, and if not, why?
+ *
+ * A line names its customer's card even when that card priced nothing and the
+ * Generic card could not either, so `cardChanged` can still notice the card
+ * being fixed. The console must not read that as "priced by this card".
+ */
+type CardPricing = { rateCardPriced: boolean; rateCardProblem: string | null };
+
+const NO_CARD: CardPricing = { rateCardPriced: false, rateCardProblem: null };
+const CARD_PRICED: CardPricing = { rateCardPriced: true, rateCardProblem: null };
+
+/** The sentence priceQuotedJob writes into a quoted job's notes when its card priced nothing. */
+const NOTES_CARD_MISS = /^No rate card price for this job: (.+)\.$/m;
+
+/**
+ * A card's miss as one short sentence naming the card. The rate-card engine
+ * says "This card has no rate to Peel on Expedite"; the line says "Apple
+ * Express has no rate to Peel on Expedite". A postcode sentence already reads
+ * on its own. With no reason recorded, a plain fallback.
+ */
+function cardProblemText(cardName: string | null | undefined, raw: string | null | undefined): string {
+  const name = cardName?.trim() || 'The rate card';
+  const text = (raw ?? '').trim().replace(/\.$/, '');
+  if (!text) return `${name} has no price for this job`;
+  return text.replace(/^This card\b/, name);
+}
+
+/**
+ * A stored line. Only a job priced from its quote can be stored naming a card
+ * that priced nothing: every other job is refused unless a card priced it
+ * (refuseUnpriced on add, repriceLine's conflicts), and a quoted line stores the
+ * card's total exactly when the card priced it (`cardGrandTotal`, from the quote
+ * engine's `cardUsable`; nothing edits it by hand). Card terms and row card
+ * amounts are not used: terms can be typed, and a quoted row carries a standard
+ * price on the card side when no card priced it. The reason is the one the
+ * pricing wrote into the notes.
+ */
+function cardPricingOfLine(row: repo.InvoiceLineRow): CardPricing {
+  const card = row.rateCard ?? null;
+  if (row.rateCardId === null || card === null) return NO_CARD;
+  if (row.priceSource !== 'QUOTE' || row.cardGrandTotal != null) return CARD_PRICED;
+  const noted = row.ratingNotes ? (NOTES_CARD_MISS.exec(row.ratingNotes)?.[1] ?? null) : null;
+  return { rateCardPriced: false, rateCardProblem: cardProblemText(card.name, noted) };
+}
+
+/** A priced job: the card's terms are set exactly when it matched a rate (termsOf). */
+function cardPricingOfJob(p: PricedJob): CardPricing {
+  if (p.rateCardId === null) return NO_CARD;
+  if (p.cardTerms != null) return CARD_PRICED;
+  return {
+    rateCardPriced: false,
+    rateCardProblem: cardProblemText(p.rateCardName, p.cardProblem ?? (p.ok ? null : p.problem)),
+  };
+}
+
 function toLineDto(
   row: repo.InvoiceLineRow,
   invoiceTaxPct: Prisma.Decimal | number,
@@ -248,8 +304,13 @@ function toLineDto(
       })),
     },
     rateCardId: row.rateCardId,
-    /** The card that priced the card side: the customer's own, or the Generic card. */
+    /**
+     * The card on the card side: the customer's own, or the Generic card. Also
+     * the customer's card when it was tried and priced nothing (nor could the
+     * Generic card): `rateCardPriced` false, `rateCardProblem` saying why.
+     */
     rateCard: card ? { id: card.id, name: card.name, isGeneric: card.isGeneric } : null,
+    ...cardPricingOfLine(row),
     /**
      * The card's prices have changed since this line was priced from it, so a
      * Reprice would give a different answer. False for lines priced before
@@ -697,13 +758,20 @@ export async function previewInvoice(input: PreviewInvoiceInput) {
 
 /** A priced job as the console shows it: the price, the order, and its waits. */
 function pricedJobDto(p: PricedJob, job: repo.InvoiceableRow, w?: repo.WaitWindow) {
+  // The card's raw reason leaves as `rateCardProblem`, worded for the console.
+  const { cardProblem: _cardProblem, ...priced } = p;
   return {
-    ...p,
-    /** The card that priced it: the customer's own or the Generic card; null when none did. */
+    ...priced,
+    /**
+     * The card on the card side: the customer's own or the Generic card; null
+     * when no card was tried. Also the customer's card when it was tried and
+     * priced nothing (nor could the Generic card), so check `rateCardPriced`.
+     */
     rateCard:
       p.rateCardId !== null
         ? { id: p.rateCardId, name: p.rateCardName ?? '', isGeneric: p.rateCardIsGeneric === true }
         : null,
+    ...cardPricingOfJob(p),
     ...summaryOf(job, w),
     // Last, so the combined minutes and free minutes are the ones it was priced on.
     ...waitFields(p.waitMinutes, p.freeWaitMinutes),
@@ -1138,6 +1206,8 @@ function sameRows(a: readonly RowLike[], b: readonly RowLike[]): boolean {
  *
  * A side's distance and waiting terms may be typed too (`rateTerms`): they are
  * stored, and that side's Distance and Waiting rows are worked out from them.
+ * The Distance and Waiting AMOUNTS are never typed: one that differs from the
+ * stored amount is a 400.
  */
 export async function editLine(id: string, lineId: string, input: EditLineInput) {
   const row = await invoiceOr404(id);
@@ -1196,23 +1266,44 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
    */
   const unchanged = (stored: number, sent: number) => round2(stored) === round2(sent);
 
-  const set = (kind: 'BASE' | 'DISTANCE' | 'WAITING', amount: number | undefined) => {
-    if (amount === undefined) return;
-    const found = kept.find((p) => p.kind === kind);
+  /*
+   * Distance and Waiting are worked out from their terms and never typed, the
+   * same as the levy and tax amounts. An amount sent for one is accepted only
+   * when it is the stored amount (an older console resends the whole group
+   * unchanged) and is then ignored; any other is refused before anything is
+   * written. A row with no stored amount counts as 0.
+   */
+  for (const [kind, sent] of [
+    ['DISTANCE', input.distanceAmount],
+    ['WAITING', input.waitingAmount],
+  ] as const) {
+    if (sent === undefined) continue;
+    const stored = kept.find((p) => p.kind === kind)?.amount ?? 0;
+    if (!unchanged(stored, sent)) {
+      throw AppError.badRequest(
+        'Distance and Waiting are worked out from their terms — change Free km / Price per km or Free waiting / Waiting price per min instead.',
+      );
+    }
+  }
+
+  if (input.baseAmount !== undefined) {
+    const amount = input.baseAmount;
+    const found = kept.find((p) => p.kind === 'BASE');
     if (found) {
-      if (unchanged(found.amount, amount)) return;
-      found.amount = amount;
-      // The old detail described arithmetic that no longer produced this
-      // number, so it would read as a lie. Say who changed it instead.
-      found.detail = 'edited by hand';
-      // Typed by hand: neither side is charged any more, so it is no longer a
-      // quoted price change.
-      found.source = null;
+      if (!unchanged(found.amount, amount)) {
+        found.amount = amount;
+        // The old detail described arithmetic that no longer produced this
+        // number, so it would read as a lie. Say who changed it instead.
+        found.detail = 'edited by hand';
+        // Typed by hand: neither side is charged any more, so it is no longer
+        // a quoted price change.
+        found.source = null;
+      }
     } else {
       kept.push({
-        kind,
-        key: kind.toLowerCase(),
-        label: kind === 'BASE' ? 'Base rate' : kind === 'DISTANCE' ? 'Distance' : 'Waiting',
+        kind: 'BASE',
+        key: 'base',
+        label: 'Base rate',
         detail: 'added by hand',
         amount,
         sortOrder: kept.length,
@@ -1220,36 +1311,17 @@ export async function editLine(id: string, lineId: string, input: EditLineInput)
         ...noQuote,
       });
     }
-  };
+  }
 
   /*
-   * Terms typed for a side work its Distance and Waiting rows out again, so
-   * they win over an amount sent for the same row in this body (the console
-   * resends the whole group) — but only where that side sets the row's charged
-   * amount. A row with no figure to work from — no distance or no wait
-   * recorded — keeps its amount, and an amount sent for it applies; so does
-   * one for a quoted row charged from the side whose terms were not sent,
-   * rather than being dropped without a word.
+   * Terms typed for a side work its Distance and Waiting rows out again —
+   * where that side sets the row's charged amount. A row with no figure to
+   * work from (no distance or no wait recorded) keeps its stored amount.
    */
   const distanceKm = optNum(line.distanceKm);
   const waitMinutes = line.waitMinutes ?? null;
   const fromQuote = line.priceSource === 'QUOTE';
   const sentSides = (['card', 'quote'] as const).filter((s) => terms[s] !== undefined);
-  const termsCharge = (kind: 'DISTANCE' | 'WAITING', figure: number | null) => {
-    if (figure === null) return false;
-    const found = kept.find((p) => p.kind === kind);
-    return sentSides.some((s) =>
-      found && fromQuote
-        ? found.source === (s === 'card' ? 'CARD' : 'QUOTE')
-        : fromQuote
-          ? s === 'quote'
-          : s === 'card',
-    );
-  };
-
-  set('BASE', input.baseAmount);
-  if (!termsCharge('DISTANCE', distanceKm)) set('DISTANCE', input.distanceAmount);
-  if (!termsCharge('WAITING', waitMinutes)) set('WAITING', input.waitingAmount);
 
   /*
    * A job priced from its quote keeps both sides on each row, and charges each

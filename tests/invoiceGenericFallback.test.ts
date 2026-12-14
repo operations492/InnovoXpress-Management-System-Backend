@@ -314,6 +314,9 @@ describe('priceConsignment — when the Generic card cannot price it either, not
     expect(out.problem).toBe('Delivery postcode "L5B 1M2" is not in the "Acme zones" zone list');
     expect(out.rateCardId).toBe('rc1');
     expect(out.rateCardIsGeneric).toBe(false);
+    // The card is named but priced nothing: no terms, and its reason kept for the line.
+    expect(out.cardTerms).toBeNull();
+    expect(out.cardProblem).toBe(out.problem);
     expect(out.distanceKm).toBe(12.4);
     expect(out.lines).toEqual([]);
   });
@@ -398,11 +401,31 @@ describe('priceMany — a saved quote still beats the Generic card', () => {
     expect(out!.rateCardIsGeneric).toBe(true);
     expect(out!.rateCardRevision).toBe(3);
     expect(out!.cardTerms).toEqual(GENERIC_TERMS);
+    expect(out!.cardProblem).toBeNull();
     const base = out!.lines.find((l) => l.key === 'base')!;
     expect(base.source).toBe('QUOTE');
     expect(base.amount).toBe(250);
     expect(base.cardAmount).toBe(100);
     expect(out!.ratingNotes.split('\n')[0]).toBe('Priced from quote Q-000001 v1 (by Olive Operator).');
+  });
+  it('a customer card miss and a Generic miss on a quoted job: the card is named, with its reason', async () => {
+    vi.mocked(repo.findCurrentQuotes).mockResolvedValue(new Map([['c1', quote]]) as never);
+    vi.mocked(repo.findActiveCardFor).mockResolvedValue([CUSTOMER_CARD] as never);
+    answers({ rc1: RATE_MISS('rc1'), gen: RATE_MISS('gen') });
+
+    const [out] = await priceMany([job()], ctx);
+
+    expect(out!.priceSource).toBe('QUOTE');
+    // The quote priced the job, so it is ok with no problem of its own…
+    expect(out!.ok).toBe(true);
+    expect(out!.problem).toBeNull();
+    // …but the customer card on the card side priced nothing.
+    expect(out!.rateCardId).toBe('rc1');
+    expect(out!.rateCardIsGeneric).toBe(false);
+    expect(out!.cardTerms).toBeNull();
+    expect(out!.cardGrandTotal).toBeNull();
+    expect(out!.cardProblem).toBe('This card has no rate to Zone A on Same Day');
+    expect(out!.ratingNotes).toContain('No rate card price for this job: This card has no rate to Zone A on Same Day.');
   });
 
   it('a card-only job is priced from the Generic card exactly as priceConsignment prices it', async () => {

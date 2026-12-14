@@ -46,16 +46,17 @@ Everything below is real and shipped. Nothing here is a plan.
 | POD coordinates | Every proof keeps the driver's live position and its device fix time, snapshotted at capture — the phone sends nothing new |
 | Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
 | Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
-| GPS | Batched pings; live position table + significant-movement history; 7-day retention |
+| GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
 | Planned routes | One active plan per driver; sequence stored, line regenerated; reorder with optimistic locking; optimise preview |
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
 | Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
-| Clients | Admin-managed list with a stored address (the console no longer prefills an order’s sender from it); operators may search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
-| Rate cards | Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
-| Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports |
+| Clients | Admin-only list (reads included) with a stored address, under Finance → Clients in the console (the console no longer prefills an order’s sender from it); operators may only search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
+| Rate cards | Admin-only, like zone lists and invoices (§5). Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
+| Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports (admin-only; quoting itself is operator+) |
+| Operator alerts (Phase 1) | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -145,6 +146,20 @@ Confusing these is the usual source of security bugs here.
    exist"**, so a driver cannot probe which order ids are real. Chat has the same idea in
    `requireConversationMember`: membership, not role, and 403 for both cases, with no admin bypass.
 
+**Finance is admin-only, enforced by the server.** Every route under `/api/rate-cards`,
+`/api/zone-lists`, `/api/invoices` (incl. `/settings`) and `/api/quote-reports` sits behind one
+file-wide `router.use(authenticate, requireMinRole('admin'))` per router; an operator gets 403.
+`GET /api/clients` and `GET /api/clients/:id` are admin too (client writes always were), with only
+`GET /api/clients/search` and `POST /api/clients/quick` left operator for the Quick quote and the
+consignment form. `/api/users` was already admin. Operators keep `/api/quotes` and
+`/api/consignments/:id/quotes` (overrides with reasons, every change in quote versions and the immutable
+`price_log`), all of `/api/consignments/*` incl. `/services/:clientId` and `/distance`, `/api/reference`,
+GET reads of `/api/service-levels`, `/api/freight-items` and `/api/additional-services`, and drivers,
+chat, map and routes. Server-side quoting calls the rate-card / zone / pricing services in-process, so
+locking those HTTP routes does not affect it. The console hides Finance (now incl. Clients, at
+`/finance/clients`; `/clients` redirects) and Users from non-admins, and `AdminOnlyRoute` shows a "Not
+available" card to anyone who types one of those URLs — presentation only.
+
 ### The `role` claim is not our role
 Supabase's top-level `role` claim is always `anon` / `authenticated` / `service_role`. It is the
 **Postgres role used for RLS**. Our role lives in `app_metadata.role`, mirrored from `users.role` by
@@ -181,7 +196,7 @@ routes → controller → service → repository → Prisma
 - Routes wire middleware; controllers only read the request and send the response; services hold every
   rule; repositories hold every query.
 
-**Modules** (`src/modules/`): `auth · chat · clients · consignments · drivers · locations · map · pod · quotes
+**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignments · drivers · locations · map · pod · quotes
 · reference · documents · routes · routing · serviceLevels · users`.
 
 - **`routing`** owns the Google Routes client (`routing.google.ts`) and nothing else talks to the provider except
@@ -195,6 +210,10 @@ routes → controller → service → repository → Prisma
   quote and an invoice line priced from one, so `invoices` / `pricing.service` import it, and
   `quotes.calculate` imports the card path (`zones.service`, `rateCards.service`, `routing.google`,
   `pricing.service`) rather than copying it.
+- **`alerts`** reads consignments, `driver_positions` and `tracking_events` through its own repository
+  (read-only) and writes only its three tables. `alerts.rules.ts` and `alerts.evaluate.ts` are pure;
+  `alerts.checker.ts` is the 30 s sweep, **started from `server.ts` only** so importing the app in a
+  test never starts a timer. No existing service calls into it.
 
 Cross-module imports that exist and are tolerated: `locations.service → drivers.repository`,
 `routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
@@ -293,10 +312,14 @@ logged.
 - **Addresses are snapshots** on the consignment, not references, so editing a client's address never
   rewrites dispatched history. Coordinates are captured by the console's TomTom picker and are nullable.
   **No address text is validated** beyond length: the coordinate is what the system routes on.
-- **Live position vs history.** `driver_positions` holds one row per driver, overwritten forever, and is
-  what "where is the driver now" reads. `driver_locations` is append-only and keeps a ping only when the
-  driver moved at least `HISTORY_MIN_MOVE_M` (15 m) from the last kept point. Answering both questions
-  from one table made liveness depend on movement: a parked courier vanished from the map.
+- **Live position, no history.** `driver_positions` holds one row per driver, overwritten forever, and is
+  what "where is the driver now" reads. `POST /api/drivers/me/locations` upserts it once per batch and
+  still answers `{ accepted, position }` with `accepted` always 0, so installed apps keep working. The
+  GPS trail (`driver_locations`, `GET /:id/trail`, `LOCATION_RETENTION_DAYS`, `HISTORY_MIN_MOVE_M`,
+  the prune job) was removed as unused: where a driver went can no longer be replayed. (Answering
+  "where now" from that history once made liveness depend on movement — a parked courier vanished.)
+  `reset_driver_shifts()` takes its last fix from `driver_positions`, and the POD coordinate snapshot
+  is copied from the same live row, so neither lost anything.
 - **A planned route is a plan.** It records an intended visiting order and gates nothing. The
   **sequence is stored; the line never is** — geometry comes from the engine on every read, now behind a TTL cache because the engine is metered. **The computer
   suggests, the operator decides**: optimise is a preview until the operator saves the order.
@@ -308,6 +331,14 @@ logged.
   failures), so every client keeps a slow poll underneath.
 - **Proof upload is storage first, then one transaction** (compare-and-swap the status, insert the proof
   row, write the tracking event). Never reorder: row-first would allow `DELIVERED` with no proof file.
+
+- **Alerts are conditions, not messages.** One open alert per situation (partial unique index on
+  `alerts."dedupKey"` where not resolved); the key includes the deadline and driver, so editing an
+  order's times or reassigning it is a new situation. Silence is measured on **server receive time**
+  (`driver_positions.updatedAt`), never the phone's `recordedAt`. There is **no age cut-off**: an
+  order stuck for days alerts (an abandoned one is silenced by dismissing it with a reason, since
+  there is no CANCELLED status). `ops:alerts` carries `{id, op}` only.
+  The alert tables have no FKs to consignments/drivers on purpose: seed and test cleanup clear those.
 
 ---
 
@@ -333,14 +364,16 @@ logged.
   with pickups, assignments and service levels). `npm run seed` deletes both.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
-  ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql`
+  ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql`
   (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
   constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the
   Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code
   selects `rate_cards."clientId"`, which no longer exists. `removeWalkIn.sql` drops `consignments."customerName"` and is **opt-in**: only
   `npm run db:removeWalkIn` runs it, after the code that stops using it is deployed (the legacy `WLK`
-  customer and its orders were deleted; README §4.12).
+  customer and its orders were deleted; README §4.12). `dropDriverLocations.sql` drops the removed
+  GPS trail table `driver_locations` and is **opt-in** the same way: only `npm run db:dropTrail`
+  runs it, after the backend that no longer writes the trail is deployed.
   **Invoice pricing now queries `quotes`, so `quotes.sql` must be applied before deploying this
   backend** — without it every invoice price fails, quoted or not. `ratingV2.sql` swaps
   stored working hours into after-hours ranges and is guarded to do it once. `constraints.sql` revokes across the whole schema, and
@@ -393,6 +426,9 @@ logged.
 - `/api/drivers/roster`, `/api/drivers/session`, `ALLOW_DRIVER_SELF_SELECT` (the password-free driver
   sign-in). `super_admin` role.
 - `prisma/seedNust.ts` and the `NST-` prefix (replaced by `seedGta.ts`).
+- The GPS trail: `GET /api/drivers/:id/trail`, writes to `driver_locations` (the table itself goes with
+  the opt-in `npm run db:dropTrail`), `LOCATION_RETENTION_DAYS`, `HISTORY_MIN_MOVE_M`, and the
+  `prune-driver-locations` pg_cron job with `prune_driver_locations()`.
 - Photon geocoding (the console uses TomTom Search). `senderArea` / `receiverArea` (now `senderProvince`
   / `receiverProvince`).
 - `weightKg`, `packageType`, the `PackageType` enum, `packageTypes` in `/api/reference`.

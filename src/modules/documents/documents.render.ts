@@ -420,6 +420,28 @@ function podPair(
   cell(doc, value, vx, y, vw, 9.6);
 }
 
+/**
+ * `podPair` for a value that may need more than one line. It wraps within `vw`
+ * but stops at `bottom`, ending in an ellipsis, rather than letting pdfkit spill
+ * the rest onto a page of its own.
+ */
+function podPairWrapped(
+  doc: PDFKit.PDFDocument,
+  label: string,
+  value: string,
+  lx: number,
+  vx: number,
+  y: number,
+  vw: number,
+  bottom: number,
+) {
+  doc.font(BOLD).fontSize(9.6).fillColor(INK);
+  doc.text(label, lx, y, { characterSpacing: 0, lineBreak: false });
+  doc.font(REG).fontSize(9.6).fillColor(INK);
+  const height = Math.max(bottom - y, doc.currentLineHeight(true));
+  doc.text(value, vx, y, { width: vw, height, ellipsis: true, characterSpacing: 0 });
+}
+
 /** `DELIVERED` -> `Delivered`, the way the reference prints a status. */
 function statusWord(status: string): string {
   return status
@@ -442,15 +464,38 @@ function coordOf(s: PodStop): string {
   return `${s.lat.toFixed(6)}, ${s.lng.toFixed(6)}${acc}`;
 }
 
-/** Minutes between reporting arrival and capturing the proof. */
-function waitOf(s: PodStop): number {
-  if (!s.arrivalAt) return 0;
-  const ms = s.completedAt.getTime() - s.arrivalAt.getTime();
-  return ms > 0 ? ms / 60_000 : 0;
+/**
+ * Whole minutes between reporting arrival and capturing the proof.
+ *
+ * Null when the driver never tapped "arrived" (or the leg has no proof): an
+ * unrecorded wait is not a zero wait, and printing 0 would put a false claim on
+ * the customer's copy.
+ */
+function waitOf(s: PodStop | undefined): number | null {
+  if (!s?.arrivalAt) return null;
+  // Rounded and clamped exactly as invoices' `waitsOf` (pricing.service.ts) does,
+  // so the report and the bill agree to the minute. Copied, not imported, to
+  // keep documents free of a dependency on the invoices module.
+  return Math.max(0, Math.round((s.completedAt.getTime() - s.arrivalAt.getTime()) / 60000));
+}
+
+function waitText(minutes: number | null): string {
+  return minutes == null ? 'Not recorded' : `${minutes} min`;
+}
+
+/** A line's weight with its unit, or a dash when none was entered - never 0.0. */
+function weightText(v: unknown): string {
+  return v == null || String(v).trim() === '' ? '—' : `${num(v).toFixed(1)} lb`;
+}
+
+/** The order's ticked additional services, A-Z, or "None". */
+function servicesText(o: PrintableConsignment): string {
+  const names = o.services.map((s) => s.additionalService.name).sort((a, b) => a.localeCompare(b));
+  return names.length ? names.join(', ') : 'None';
 }
 
 function legWord(leg: PodStop['leg']): string {
-  return leg === 'PICKUP' ? 'Collection' : 'Delivery';
+  return leg === 'PICKUP' ? 'Pickup' : 'Delivery';
 }
 
 /**
@@ -547,7 +592,7 @@ function drawPodStop(
     oy + 227,
     150,
   );
-  podPair(doc, 'Wait Time:', `${waitOf(s).toFixed(2)} minutes`, POD_RLX, POD_RVX, oy + 227, 150);
+  podPair(doc, 'Waiting Time:', waitText(waitOf(s)), POD_RLX, POD_RVX, oy + 227, 150);
 }
 
 /**
@@ -637,7 +682,7 @@ export function drawPodReport(doc: PDFKit.PDFDocument, o: PrintableConsignment, 
   for (const it of o.items.slice(0, MAX_ROWS)) {
     podPair(doc, 'Item Quantity:', String(it.qty), POD_LX, 95, y, 46);
     podPair(doc, 'Item Description:', it.description ?? '', 146, 231, y, 215);
-    podPair(doc, 'Item Weight:', num(it.weightLb).toFixed(1), 452, 515, y, 60);
+    podPair(doc, 'Item Weight:', weightText(it.weightLb), 452, 515, y, 60);
     y += POD_ROW;
   }
   const more = o.items.length - MAX_ROWS;
@@ -654,15 +699,44 @@ export function drawPodReport(doc: PDFKit.PDFDocument, o: PrintableConsignment, 
   rule(doc, 22, y + 21, 88, 1.5);
 
   y += 34;
-  podPair(doc, 'Service:', serviceOf(o), 21, 106, y, 220);
+  /*
+   * Two columns: what the job was on the left, how long the driver waited on the
+   * right. Six rows stacked would run past the bottom margin once the item list
+   * is full. The left values start at 120 because "Additional Services:" is the
+   * widest label there; the right ones at 442 clear "Delivery Waiting Time:".
+   */
+  const SUM_VX = 120;
+  const SUM_VW = POD_RLX - SUM_VX - 12;
+  const SUM_RVX = 442;
+  const SUM_RVW = right - SUM_RVX;
+
+  podPair(doc, 'Service:', serviceOf(o), 21, SUM_VX, y, SUM_VW);
   /*
    * Dangerous goods: a labelled blank, not the reference's "No". There is no
    * column for it, and on a safety field an invented answer is worse than an
    * obvious gap - the same rule the docket already follows.
    */
-  podPair(doc, 'DGS:', '', 21, 106, y + POD_ROW, 220);
-  const totalWait = stops.reduce((n, s) => n + waitOf(s), 0);
-  podPair(doc, 'Total Wait Time:', totalWait.toFixed(2), 21, 106, y + 2 * POD_ROW, 220);
+  podPair(doc, 'DGS:', '', 21, SUM_VX, y + POD_ROW, SUM_VW);
+  podPairWrapped(
+    doc,
+    'Additional Services:',
+    servicesText(o),
+    21,
+    SUM_VX,
+    y + 2 * POD_ROW,
+    SUM_VW,
+    A4[1] - POD_M,
+  );
+
+  // A leg with no proof, or no arrival tap, is "Not recorded" - never a 0 that
+  // would quietly lower the total.
+  const pickupWait = waitOf(stops.find((s) => s.leg === 'PICKUP'));
+  const deliveryWait = waitOf(stops.find((s) => s.leg === 'DELIVERY'));
+  const recorded = [pickupWait, deliveryWait].filter((m): m is number => m != null);
+  const totalWait = recorded.length ? recorded.reduce((n, m) => n + m, 0) : null;
+  podPair(doc, 'Pickup Waiting Time:', waitText(pickupWait), POD_RLX, SUM_RVX, y, SUM_RVW);
+  podPair(doc, 'Delivery Waiting Time:', waitText(deliveryWait), POD_RLX, SUM_RVX, y + POD_ROW, SUM_RVW);
+  podPair(doc, 'Total Waiting Time:', waitText(totalWait), POD_RLX, SUM_RVX, y + 2 * POD_ROW, SUM_RVW);
 
   drawPodShots(doc, stops);
 }

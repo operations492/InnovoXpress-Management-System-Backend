@@ -57,6 +57,13 @@ export interface PricedJob {
   rateCardRevision: number | null;
   /** The card's terms for this job (its matched rate). Null when no card priced it. */
   cardTerms: Terms | null;
+  /**
+   * Why the card named by `rateCardId` priced nothing, in the rate-card
+   * engine's words ("This card has no rate to Peel on Expedite"). Set only when
+   * a card is named and `cardTerms` is null; a quoted job needs it because its
+   * own `problem` is null (the quote priced it).
+   */
+  cardProblem?: string | null;
   /** The saved quote's terms, when the job is priced from a quote. Null otherwise. */
   quotedTerms: Terms | null;
   levyPct: number;
@@ -636,6 +643,7 @@ export async function priceConsignment(
     out.rateCardName = own.card.name;
     out.rateCardIsGeneric = own.card.isGeneric;
     out.rateCardRevision = own.card.revision;
+    out.cardProblem = out.problem;
     // The distance was measured (and stored) above. Keep it: a saved quote
     // prices this job from the ACTUAL km, and dropping it here would bill the
     // quoted km instead, with a false "not measured" warning.
@@ -1106,6 +1114,9 @@ export function quotedJob(
     rateCardIsGeneric: cardJob.rateCardIsGeneric ?? false,
     rateCardRevision: cardJob.rateCardRevision ?? null,
     cardTerms,
+    // The card named above priced nothing: keep its reason, which `problem`
+    // (null — the quote priced the job) cannot carry.
+    cardProblem: cardJob.rateCardId !== null && cardTerms === null ? (cardJob.problem ?? null) : null,
     quotedTerms,
     levyPct: r.levyPct,
     distanceKm: r.distanceKm,

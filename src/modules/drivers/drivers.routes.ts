@@ -9,11 +9,9 @@ import {
   latestLocationsQuerySchema,
   myConsignmentsQuerySchema,
   recordLocationsSchema,
-  trailQuerySchema,
   updateDriverSchema,
 } from '../../schemas/driver.schema.js';
 import { shiftSchema } from '../../schemas/user.schema.js';
-import { consignmentIdParamSchema } from '../../schemas/consignment.schema.js';
 import * as controller from './drivers.controller.js';
 // Tracking is its own module; the routes live here because the URLs sit under
 // /api/drivers and moving them would break callers for no gain.
@@ -52,7 +50,7 @@ router.post(
 // assigning, so this is the switch that makes a driver assignable.
 router.post('/me/shift', requireDriver, validate(shiftSchema), controller.setShift);
 
-// Console: the roster, the live map, and one driver's trail.
+// Console: the roster and the live map.
 router.get(
   '/',
   requireMinRole('operator'),
@@ -67,12 +65,13 @@ router.get(
   locations.latest,
 );
 
+// Where one driver was last seen, however long ago. The live list above drops
+// a driver after POSITION_LIVE_SECONDS; this is for finding one who went quiet.
 router.get(
-  '/:id/trail',
+  '/:id/last-position',
   requireMinRole('operator'),
-  validate(consignmentIdParamSchema, 'params'),
-  validate(trailQuerySchema, 'query'),
-  locations.trail,
+  validate(driverIdParamSchema, 'params'),
+  locations.lastPosition,
 );
 
 // The Drivers tab owns the roster. Reads are operator+, writes are admin.

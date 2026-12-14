@@ -204,12 +204,12 @@ async function deliveredJob(overrides: Record<string, unknown> = {}): Promise<st
 }
 
 const preview = (from = '2020-01-01', to = '2040-12-31') =>
-  api.post('/api/invoices/preview').set(asOperator()).send({ clientId, from, to });
+  api.post('/api/invoices/preview').set(asAdmin()).send({ clientId, from, to });
 
 async function newInvoice(ids: string[]): Promise<string> {
   const res = await api
     .post('/api/invoices')
-    .set(asOperator())
+    .set(asAdmin())
     .send({ clientId, consignmentIds: ids });
   if (res.status !== 201) throw new Error(`invoice: ${res.status} ${JSON.stringify(res.body)}`);
   invoiceIds.push(res.body.id);
@@ -325,7 +325,7 @@ describe('an invoice', () => {
     const b = await deliveredJob();
 
     const id = await newInvoice([a, b]);
-    const res = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const res = await api.get(`/api/invoices/${id}`).set(asAdmin());
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('OPEN');
@@ -349,7 +349,7 @@ describe('an invoice', () => {
 
     const res = await api
       .post('/api/invoices')
-      .set(asOperator())
+      .set(asAdmin())
       .send({ clientId, consignmentIds: [job] });
 
     expect(res.status).toBe(400);
@@ -373,7 +373,7 @@ describe('an invoice', () => {
 
     const res = await api
       .post('/api/invoices')
-      .set(asOperator())
+      .set(asAdmin())
       .send({ clientId, consignmentIds: [made.body.id] });
 
     expect(res.status).toBe(400);
@@ -382,12 +382,12 @@ describe('an invoice', () => {
   it('recomputes the levy and the tax when the base is edited by hand', async () => {
     const job = await deliveredJob();
     const id = await newInvoice([job]);
-    const before = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const before = await api.get(`/api/invoices/${id}`).set(asAdmin());
     const lineId = before.body.lines[0].id;
 
     const res = await api
       .patch(`/api/invoices/${id}/lines/${lineId}`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ baseAmount: 200 });
 
     expect(res.status).toBe(200);
@@ -405,12 +405,12 @@ describe('an invoice', () => {
   it('adds a manual line that the levy ignores but the tax does not', async () => {
     const job = await deliveredJob();
     const id = await newInvoice([job]);
-    const before = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const before = await api.get(`/api/invoices/${id}`).set(asAdmin());
     const lineId = before.body.lines[0].id;
 
     const res = await api
       .patch(`/api/invoices/${id}/lines/${lineId}`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ manualLines: [{ label: 'Pallet wrap', amount: 20 }] });
 
     expect(res.status).toBe(200);
@@ -426,18 +426,18 @@ describe('an invoice', () => {
   it('puts an edited job back on the rate card when repriced', async () => {
     const job = await deliveredJob();
     const id = await newInvoice([job]);
-    const before = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const before = await api.get(`/api/invoices/${id}`).set(asAdmin());
     const lineId = before.body.lines[0].id;
 
     await api
       .patch(`/api/invoices/${id}/lines/${lineId}`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ baseAmount: 999 })
       .expect(200);
 
     const res = await api
       .post(`/api/invoices/${id}/lines/${lineId}/reprice`)
-      .set(asOperator());
+      .set(asAdmin());
 
     expect(res.status).toBe(200);
     expect(res.body.lines[0].baseAmount).toBe(100);
@@ -447,11 +447,11 @@ describe('an invoice', () => {
   it('returns a removed job to the pool', async () => {
     const job = await deliveredJob();
     const id = await newInvoice([job]);
-    const before = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const before = await api.get(`/api/invoices/${id}`).set(asAdmin());
 
     const res = await api
       .delete(`/api/invoices/${id}/lines/${before.body.lines[0].id}`)
-      .set(asOperator());
+      .set(asAdmin());
 
     expect(res.status).toBe(200);
     expect(res.body.lines).toHaveLength(0);
@@ -470,18 +470,18 @@ describe('closing and approving', () => {
     const b = await deliveredJob();
     const id = await newInvoice([a]);
 
-    await api.patch(`/api/invoices/${id}`).set(asOperator()).send({ status: 'CLOSED' }).expect(200);
+    await api.patch(`/api/invoices/${id}`).set(asAdmin()).send({ status: 'CLOSED' }).expect(200);
 
     const add = await api
       .post(`/api/invoices/${id}/lines`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ consignmentIds: [b] });
     expect(add.status).toBe(409);
 
-    const detail = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const detail = await api.get(`/api/invoices/${id}`).set(asAdmin());
     const fix = await api
       .patch(`/api/invoices/${id}/lines/${detail.body.lines[0].id}`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ baseAmount: 120 });
     expect(fix.status).toBe(200);
   }, TIMEOUT);
@@ -489,7 +489,7 @@ describe('closing and approving', () => {
   it('freezes everything on approval and names who did it', async () => {
     const job = await deliveredJob();
     const id = await newInvoice([job]);
-    const detail = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const detail = await api.get(`/api/invoices/${id}`).set(asAdmin());
     const lineId = detail.body.lines[0].id;
 
     const approved = await api.post(`/api/invoices/${id}/approve`).set(asAdmin());
@@ -501,13 +501,13 @@ describe('closing and approving', () => {
     // Every way in is shut.
     await api
       .patch(`/api/invoices/${id}/lines/${lineId}`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ baseAmount: 1 })
       .expect(409);
-    await api.delete(`/api/invoices/${id}/lines/${lineId}`).set(asOperator()).expect(409);
+    await api.delete(`/api/invoices/${id}/lines/${lineId}`).set(asAdmin()).expect(409);
     await api
       .patch(`/api/invoices/${id}`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ status: 'OPEN' })
       .expect(409);
     await api.delete(`/api/invoices/${id}`).set(asAdmin()).expect(409);
@@ -525,10 +525,10 @@ describe('closing and approving', () => {
     expect(res.body.approvedAt).toBeNull();
 
     // Editable again.
-    const detail = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const detail = await api.get(`/api/invoices/${id}`).set(asAdmin());
     await api
       .patch(`/api/invoices/${id}/lines/${detail.body.lines[0].id}`)
-      .set(asOperator())
+      .set(asAdmin())
       .send({ baseAmount: 150 })
       .expect(200);
   }, TIMEOUT);
@@ -536,22 +536,46 @@ describe('closing and approving', () => {
   it('will not approve an invoice with nothing on it', async () => {
     const job = await deliveredJob();
     const id = await newInvoice([job]);
-    const detail = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const detail = await api.get(`/api/invoices/${id}`).set(asAdmin());
     await api
       .delete(`/api/invoices/${id}/lines/${detail.body.lines[0].id}`)
-      .set(asOperator())
+      .set(asAdmin())
       .expect(200);
 
     const res = await api.post(`/api/invoices/${id}/approve`).set(asAdmin());
     expect(res.status).toBe(409);
   }, TIMEOUT);
 
-  it('lets only an admin approve', async () => {
+});
+
+/* ----------------------------------------------------------------- access */
+
+describe('who may invoice', () => {
+  it('operators are refused every invoice route', async () => {
     const job = await deliveredJob();
     const id = await newInvoice([job]);
+    const detail = await api.get(`/api/invoices/${id}`).set(asAdmin());
+    const lineId = detail.body.lines[0].id;
 
-    const res = await api.post(`/api/invoices/${id}/approve`).set(asOperator());
-    expect(res.status).toBe(403);
+    await api.get('/api/invoices').set(asOperator()).expect(403);
+    await api.get('/api/invoices/settings').set(asOperator()).expect(403);
+    await api
+      .post('/api/invoices/preview')
+      .set(asOperator())
+      .send({ clientId, from: '2020-01-01', to: '2040-12-31' })
+      .expect(403);
+    await api
+      .post('/api/invoices')
+      .set(asOperator())
+      .send({ clientId, consignmentIds: [job] })
+      .expect(403);
+    await api.get(`/api/invoices/${id}`).set(asOperator()).expect(403);
+    await api
+      .patch(`/api/invoices/${id}/lines/${lineId}`)
+      .set(asOperator())
+      .send({ baseAmount: 1 })
+      .expect(403);
+    await api.post(`/api/invoices/${id}/approve`).set(asOperator()).expect(403);
   }, TIMEOUT);
 });
 
@@ -563,11 +587,11 @@ describe('the printed invoice', () => {
     const b = await deliveredJob();
     const id = await newInvoice([a, b]);
 
-    const detail = await api.get(`/api/invoices/${id}`).set(asOperator());
+    const detail = await api.get(`/api/invoices/${id}`).set(asAdmin());
     // Both jobs came off the same card, so one levy line at 50%.
     expect(detail.body.levyBreakdown).toEqual([{ pct: 50, amount: 100, label: 'Levy 50%' }]);
 
-    const res = await api.get(`/api/invoices/${id}/invoice.pdf`).set(asOperator());
+    const res = await api.get(`/api/invoices/${id}/invoice.pdf`).set(asAdmin());
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toContain('application/pdf');
     expect(res.body.slice(0, 5).toString()).toBe('%PDF-');
@@ -578,11 +602,12 @@ describe('the printed invoice', () => {
 /* --------------------------------------------------------------- settings */
 
 describe('finance settings', () => {
-  it('is readable by an operator and writable only by an admin', async () => {
-    const read = await api.get('/api/invoices/settings').set(asOperator());
+  it('is readable by an admin and refused to an operator', async () => {
+    const read = await api.get('/api/invoices/settings').set(asAdmin());
     expect(read.status).toBe(200);
     expect(read.body.taxPct).toBe(13);
 
+    await api.get('/api/invoices/settings').set(asOperator()).expect(403);
     await api.put('/api/invoices/settings').set(asOperator()).send({ taxPct: 5 }).expect(403);
   }, TIMEOUT);
 });

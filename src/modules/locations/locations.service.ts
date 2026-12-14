@@ -1,19 +1,14 @@
 import { env } from '../../config/env.js';
+import type { RecordLocationsInput, LatestLocationsQuery } from '../../schemas/driver.schema.js';
 import { AppError } from '../../utils/httpError.js';
-import { haversineMetres } from '../../utils/geo.js';
-import type { RecordLocationsInput, TrailQuery, LatestLocationsQuery } from '../../schemas/driver.schema.js';
-import * as driversRepo from '../drivers/drivers.repository.js';
 import * as repo from './locations.repository.js';
 
 /**
- * GPS tracking.
- *
- * Its own module rather than part of `drivers`: it owns a separate table, a
- * different write pattern (high-frequency append-only), and a retention job.
+ * GPS tracking: positions are kept as one live row per driver, and no movement history is stored.
  */
 
 /**
- * Store a batch of pings for one driver.
+ * Record a batch of pings for one driver — only the newest becomes the live position.
  *
  * Pings are expected in chronological order — a phone buffers while offline and
  * flushes oldest-first.
@@ -44,36 +39,16 @@ export async function recordLocations(driverId: string, input: RecordLocationsIn
   }));
 
   /*
-   * One request, two destinations — and this split is the whole point.
-   *
    * The LIVE POSITION takes the newest fix unconditionally. It is the answer to
    * "is this driver online", so filtering it is what made a parked courier vanish.
-   *
-   * HISTORY takes only fixes that represent real movement. A phone on a dashboard
-   * reports its own GPS jitter every few seconds, and writing that would bloat the
-   * table and turn every stop into a scribble on the trail.
-   *
-   * The comparison starts from the STORED position — read before the overwrite —
-   * so a driver who parks and reports for an hour adds one history row, not one per
-   * batch. Within the batch it then walks cumulatively from the last kept point.
    */
-  const previous = await repo.findPosition(driverId);
-  let anchor: { lat: number; lng: number } | null = previous;
-  const history = rows.filter((row) => {
-    if (anchor && haversineMetres(anchor, row) < env.HISTORY_MIN_MOVE_M) return false;
-    anchor = { lat: row.lat, lng: row.lng };
-    return true;
-  });
-
-  if (history.length > 0) await repo.createPings(history);
-
   const newest = rows[rows.length - 1];
   await repo.upsertPosition(newest);
 
   return {
-    // What went into the trail. The live position always updates, so a batch that
-    // reports zero here is still a driver we can see.
-    accepted: history.length,
+    // The GPS trail was removed, so nothing is kept as history; the field stays at 0
+    // so installed driver apps that read it keep working.
+    accepted: 0,
     position: { lat: newest.lat, lng: newest.lng, recordedAt: newest.recordedAt },
   };
 }
@@ -109,17 +84,28 @@ export async function latestLocations(q?: LatestLocationsQuery) {
   };
 }
 
-/** The path a driver took. */
-export async function driverTrail(driverId: string, q: TrailQuery) {
-  const driver = await driversRepo.findDriverById(driverId);
-  if (!driver) throw AppError.notFound('Driver not found');
-
-  const rows = await repo.findTrail(driverId, { from: q.from, to: q.to }, q.limit);
-
+/**
+ * One driver's last known position, whatever its age — the console's
+ * live-location window falls back to this when the driver has dropped off the
+ * live list, so a driver who went quiet is still shown where they were last seen.
+ * Read straight from `driver_positions`: no routing engine, nothing metered.
+ *
+ * `data: null` when the driver has never reported; 404 for an unknown driver.
+ */
+export async function lastPosition(driverId: string) {
+  const row = await repo.findLastPosition(driverId);
+  if (!row) throw AppError.notFound('Driver not found');
+  if (row.lat === null || row.lng === null || row.recordedAt === null) return { data: null };
   return {
-    driver,
-    retentionDays: env.LOCATION_RETENTION_DAYS,
-    count: rows.length,
-    data: rows,
+    data: {
+      driverId: row.driverId,
+      name: row.name,
+      lat: row.lat,
+      lng: row.lng,
+      accuracyM: row.accuracyM,
+      speedMps: row.speedMps,
+      headingDeg: row.headingDeg,
+      recordedAt: row.recordedAt,
+    },
   };
 }

@@ -1,39 +1,6 @@
-import type { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
 
-/** All Prisma access for GPS tracking. */
-
-/**
- * A ping may name the job it was taken during, and that column has a foreign key
- * to `consignments`. A phone holds its current job in localStorage, so after the
- * order is deleted — a reseed, most often — every ping it sends references a row
- * that no longer exists and the whole batch fails with P2003.
- *
- * Losing the job link is a far better outcome than losing the positions, so an
- * unknown id is dropped rather than rejected.
- */
-export async function createPings(rows: Prisma.DriverLocationCreateManyInput[]) {
-  const ids = [...new Set(rows.map((r) => r.consignmentId).filter((id): id is string => !!id))];
-
-  const known = new Set(
-    ids.length === 0
-      ? []
-      : (
-          await prisma.consignment.findMany({
-            where: { id: { in: ids } },
-            select: { id: true },
-          })
-        ).map((c) => c.id),
-  );
-
-  const safe = rows.map((row) =>
-    row.consignmentId && !known.has(row.consignmentId)
-      ? { ...row, consignmentId: null }
-      : row,
-  );
-
-  return prisma.driverLocation.createMany({ data: safe });
-}
+/** All Prisma access for GPS tracking: one live position row per driver, no movement history stored. */
 
 export interface LatestLocationRow {
   driverId: string;
@@ -76,20 +43,6 @@ export function findLivePositions(cutoff: Date, onShiftOnly = true) {
   `;
 }
 
-export interface PositionRow {
-  lat: number;
-  lng: number;
-  recordedAt: Date;
-}
-
-/** The stored position, read BEFORE overwriting it — the yardstick for history. */
-export function findPosition(driverId: string) {
-  return prisma.driverPosition.findUnique({
-    where: { driverId },
-    select: { lat: true, lng: true, recordedAt: true },
-  });
-}
-
 /**
  * Overwrite a driver's current position.
  *
@@ -130,33 +83,33 @@ export function upsertPosition(row: {
   `;
 }
 
-/** Oldest first, so the result can be drawn straight as a polyline. */
-export function findTrail(
-  driverId: string,
-  range: { from?: Date; to?: Date },
-  limit: number,
-) {
-  return prisma.driverLocation.findMany({
-    where: {
-      driverId,
-      ...(range.from || range.to
-        ? {
-            recordedAt: {
-              ...(range.from ? { gte: range.from } : {}),
-              ...(range.to ? { lte: range.to } : {}),
-            },
-          }
-        : {}),
-    },
-    orderBy: { recordedAt: 'asc' },
-    take: limit,
-    select: {
-      lat: true,
-      lng: true,
-      accuracyM: true,
-      speedMps: true,
-      recordedAt: true,
-      consignmentId: true,
-    },
-  });
+/** A driver and their stored position; the position half is null if they never reported. */
+export interface LastPositionRow {
+  driverId: string;
+  name: string;
+  lat: number | null;
+  lng: number | null;
+  accuracyM: number | null;
+  speedMps: number | null;
+  headingDeg: number | null;
+  recordedAt: Date | null;
+}
+
+/**
+ * Where one driver was last heard from, however long ago.
+ *
+ * Unlike findLivePositions there is no recency, shift or active filter: this
+ * answers "where did we last see them?", which matters most exactly when they
+ * have gone quiet. No row means the driver does not exist.
+ */
+export async function findLastPosition(driverId: string): Promise<LastPositionRow | null> {
+  const rows = await prisma.$queryRaw<LastPositionRow[]>`
+    SELECT
+      d.id AS "driverId", d.name, p.lat, p.lng, p."accuracyM", p."speedMps",
+      p."headingDeg", p."recordedAt"
+    FROM drivers d
+    LEFT JOIN driver_positions p ON p."driverId" = d.id
+    WHERE d.id = ${driverId}
+  `;
+  return rows[0] ?? null;
 }

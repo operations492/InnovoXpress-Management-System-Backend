@@ -7,6 +7,9 @@ export const printInclude = {
   driver: { select: { name: true } },
   serviceLevel: { select: { name: true } },
   items: { orderBy: { createdAt: 'asc' } },
+  // The ticked additional services, for the POD report's Summary. Sorted by the
+  // renderer, so no orderBy here.
+  services: { include: { additionalService: { select: { name: true } } } },
   /*
    * The POD report needs both: the proof carries the signature, the signatory and
    * the coordinate, while `Arrival Time` and the wait at each stop exist only as

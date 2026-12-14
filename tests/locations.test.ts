@@ -44,14 +44,15 @@ describe('recording pings', () => {
   it('accepts a batch — a phone buffers offline and flushes on reconnect', async () => {
     const res = await post(asDriver(), ROUTE);
     expect(res.status).toBe(201);
-    expect(res.body.accepted).toBe(3);
+    // `accepted` counted history rows kept; the trail is gone, so it is always 0.
+    expect(res.body.accepted).toBe(0);
   });
 
-  it('stores the ping against the driver in the token', async () => {
+  it('stores the position against the driver in the token', async () => {
     await post(asDriver(), [{ lat: 31.52, lng: 74.35 }]);
 
-    const mine = await prisma.driverLocation.count({ where: { driverId: ref.driverId } });
-    const theirs = await prisma.driverLocation.count({ where: { driverId: ref.driverBId } });
+    const mine = await prisma.driverPosition.count({ where: { driverId: ref.driverId } });
+    const theirs = await prisma.driverPosition.count({ where: { driverId: ref.driverBId } });
     expect(mine).toBe(1);
     expect(theirs).toBe(0);
   });
@@ -63,21 +64,7 @@ describe('recording pings', () => {
       { lat: 31.52, lng: 74.35, driverId: ref.driverBId },
     ]);
     expect(res.status).toBe(400);
-    expect(await prisma.driverLocation.count()).toBe(0);
-  });
-
-  it('keeps a batch in order, so the newest point is genuinely the last one', async () => {
-    await post(asDriver(), ROUTE);
-
-    const rows = await prisma.driverLocation.findMany({
-      where: { driverId: ref.driverId },
-      orderBy: { recordedAt: 'asc' },
-    });
-
-    // Distinct timestamps: identical ones would make "latest position" arbitrary.
-    const times = rows.map((r) => r.recordedAt.getTime());
-    expect(new Set(times).size).toBe(3);
-    expect(rows[2].lat).toBeCloseTo(31.5218, 4);
+    expect(await prisma.driverPosition.count()).toBe(0);
   });
 
   it('rejects an impossible latitude', async () => {
@@ -93,24 +80,6 @@ describe('recording pings', () => {
   it('rejects an empty batch', async () => {
     const res = await post(asDriver(), []);
     expect(res.status).toBe(400);
-  });
-
-  it('refuses a device clock set to the future', async () => {
-    const future = new Date(Date.now() + 60 * 60_000);
-    await post(asDriver(), [{ lat: 31.52, lng: 74.35, recordedAt: future.toISOString() }]);
-
-    const row = await prisma.driverLocation.findFirst({ where: { driverId: ref.driverId } });
-    // Clamped to now — a forward-set phone clock must not park a ping in the
-    // future where retention will never reach it.
-    expect(row!.recordedAt.getTime()).toBeLessThanOrEqual(Date.now() + 1000);
-  });
-
-  it('keeps a past timestamp, so a buffered ping stays truthful', async () => {
-    const earlier = new Date(Date.now() - 10 * 60_000);
-    await post(asDriver(), [{ lat: 31.52, lng: 74.35, recordedAt: earlier.toISOString() }]);
-
-    const row = await prisma.driverLocation.findFirst({ where: { driverId: ref.driverId } });
-    expect(Math.abs(row!.recordedAt.getTime() - earlier.getTime())).toBeLessThan(2000);
   });
 
   it('needs a driver token — an operator has no position to report', async () => {
@@ -167,82 +136,17 @@ describe('the live map', () => {
     await prisma.driver.update({ where: { id: ref.driverId }, data: { onShift: true } });
 
     // Same coordinate twice, which is what a parked phone reports. The second batch
-    // adds nothing to history and must still refresh the position.
+    // must still refresh the position.
     await post(asDriver(), [{ lat: 31.52, lng: 74.35 }]);
     const second = await post(asDriver(), [{ lat: 31.52, lng: 74.35 }]);
 
-    expect(second.body.accepted).toBe(0); // nothing worth keeping as history
+    expect(second.body.accepted).toBe(0); // no history any more: always 0
     const res = await api.get('/api/drivers/locations/latest').set(auth());
     expect(res.body.data.some((d: { driverId: string }) => d.driverId === ref.driverId)).toBe(true);
   });
 
   it('is operator-only', async () => {
     const res = await api.get('/api/drivers/locations/latest').set(asDriver());
-    expect(res.status).toBe(403);
-  });
-});
-
-describe('the trail', () => {
-  it('returns the points oldest first, ready to draw as a line', async () => {
-    await post(asDriver(), ROUTE);
-
-    const res = await api.get(`/api/drivers/${ref.driverId}/trail`).set(auth());
-
-    expect(res.status).toBe(200);
-    expect(res.body.count).toBe(3);
-    expect(res.body.data[0].lat).toBeCloseTo(31.5204, 4);
-    expect(res.body.data[2].lat).toBeCloseTo(31.5218, 4);
-
-    const times = res.body.data.map((p: { recordedAt: string }) => new Date(p.recordedAt).getTime());
-    expect(times).toEqual([...times].sort((a, b) => a - b));
-  });
-
-  it('reports the retention window so the UI can say how far back it goes', async () => {
-    await post(asDriver(), ROUTE);
-    const res = await api.get(`/api/drivers/${ref.driverId}/trail`).set(auth());
-    expect(res.body.retentionDays).toBeGreaterThan(0);
-  });
-
-  it('returns only that driver’s points', async () => {
-    await post(asDriver(), ROUTE);
-    await post(asDriverB(), [{ lat: 24.8607, lng: 67.0011 }]);
-
-    const res = await api.get(`/api/drivers/${ref.driverId}/trail`).set(auth());
-    expect(res.body.count).toBe(3);
-  });
-
-  it('honours a time window', async () => {
-    const old = new Date(Date.now() - 2 * 60 * 60_000);
-    await prisma.driverLocation.create({
-      data: { driverId: ref.driverId, lat: 31.4, lng: 74.2, recordedAt: old },
-    });
-    await post(asDriver(), ROUTE);
-
-    const res = await api
-      .get(`/api/drivers/${ref.driverId}/trail`)
-      .query({ from: new Date(Date.now() - 30 * 60_000).toISOString() })
-      .set(auth());
-
-    expect(res.body.count).toBe(3);
-  });
-
-  it('caps the number of points returned', async () => {
-    await post(asDriver(), ROUTE);
-    const res = await api
-      .get(`/api/drivers/${ref.driverId}/trail`)
-      .query({ limit: 2 })
-      .set(auth());
-
-    expect(res.body.count).toBe(2);
-  });
-
-  it('404s for an unknown driver', async () => {
-    const res = await api.get('/api/drivers/drv_nope/trail').set(auth());
-    expect(res.status).toBe(404);
-  });
-
-  it('is operator-only', async () => {
-    const res = await api.get(`/api/drivers/${ref.driverId}/trail`).set(asDriver());
     expect(res.status).toBe(403);
   });
 });

@@ -64,9 +64,9 @@ export function captureProofTx(input: CaptureInput) {
     async (tx) => {
       /*
        * Where the driver is, copied onto the proof while it still means
-       * something. `driver_positions` is overwritten within seconds and
-       * `driver_locations` is pruned after a week, so a proof that does not keep
-       * its own copy can never be placed on a map again.
+       * something. The live `driver_positions` row is overwritten within
+       * seconds and no GPS history is kept, so a proof that does not keep its
+       * own copy can never be placed on a map again.
        *
        * A primary-key lookup, and tolerant of a missing row: a driver whose
        * phone has never reported a position still gets to deliver.

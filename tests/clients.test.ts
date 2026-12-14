@@ -58,9 +58,12 @@ async function createClient(body: Record<string, unknown>) {
 }
 
 describe('clients', () => {
-  it('operators read the list, drivers cannot, only admins write', async () => {
-    expect((await api.get('/api/clients').set(asOperator())).status).toBe(200);
+  it('only admins read the list or a client, and only admins write', async () => {
+    expect((await api.get('/api/clients').set(asAdmin())).status).toBe(200);
+    expect((await api.get('/api/clients').set(asOperator())).status).toBe(403);
     expect((await api.get('/api/clients').set(asDriver())).status).toBe(403);
+    expect((await api.get(`/api/clients/${ref.clientId}`).set(asAdmin())).status).toBe(200);
+    expect((await api.get(`/api/clients/${ref.clientId}`).set(asOperator())).status).toBe(403);
 
     const denied = await api
       .post('/api/clients')
@@ -183,7 +186,7 @@ describe('clients', () => {
     const retired = await api.patch(`/api/clients/${id}`).set(asAdmin()).send({ active: false });
     expect(retired.status).toBe(200);
 
-    const dropdown = await api.get('/api/clients').set(asOperator());
+    const dropdown = await api.get('/api/clients').set(asAdmin());
     expect(dropdown.body.some((c: { id: string }) => c.id === id)).toBe(false);
 
     const adminView = await api.get('/api/clients?includeInactive=true').set(asAdmin());
