@@ -46,6 +46,8 @@ const SQL_FILES = [
   'routeDispatch.sql',
   // Saved route line, last-calculation totals and the sent stop order; additive, nullable.
   'routeLine.sql',
+  // Ops Log: append-only internal notes per order; needs map_broadcast_task_items() from map.sql; additive only.
+  'consignmentNotes.sql',
 ];
 
 /**

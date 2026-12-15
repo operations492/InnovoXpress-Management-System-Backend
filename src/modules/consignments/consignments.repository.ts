@@ -136,6 +136,16 @@ export function buildWhere(q: ListConsignmentsQuery): Prisma.ConsignmentWhereInp
     ];
   }
 
+  // Ops Log flags. Retracted notes never count, so both filters exclude them; the
+  // definitions match the Ops Log module's "open action" and "standing cancellation".
+  if (q.opsFlag === 'open') {
+    where.opsNotes = { some: { needsAction: true, resolvedAt: null, retractedAt: null } };
+  } else if (q.opsFlag === 'cancelled') {
+    where.opsNotes = {
+      some: { kind: 'CANCELLATION', withdrawnAt: null, retractedAt: null },
+    };
+  }
+
   return where;
 }
 
@@ -150,6 +160,53 @@ export function listSummaries(
 
 export function countWhere(where: Prisma.ConsignmentWhereInput): Promise<number> {
   return prisma.consignment.count({ where });
+}
+
+/** The minimal Ops Log row the list folds into a per-order summary. */
+export interface OpsLogRow {
+  consignmentId: string;
+  kind: string;
+  needsAction: boolean;
+  resolvedAt: Date | null;
+  withdrawnAt: Date | null;
+  createdAt: Date;
+  authorName: string;
+}
+
+/**
+ * Every live (unretracted) Ops Log note for a page of orders, newest first, in ONE
+ * query — the service folds them per order. Retracted notes never count, so they
+ * are left out here rather than filtered later.
+ */
+export function findOpsLogRows(consignmentIds: string[]): Promise<OpsLogRow[]> {
+  if (consignmentIds.length === 0) return Promise.resolve([]);
+  return prisma.consignmentNote.findMany({
+    where: { consignmentId: { in: consignmentIds }, retractedAt: null },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: {
+      consignmentId: true,
+      kind: true,
+      needsAction: true,
+      resolvedAt: true,
+      withdrawnAt: true,
+      createdAt: true,
+      authorName: true,
+    },
+  });
+}
+
+/**
+ * The customer cancellation that currently stands on an order (not withdrawn, not
+ * retracted), or null. The partial unique index allows at most one.
+ */
+export function findStandingCancellation(
+  consignmentId: string,
+): Promise<{ createdAt: Date; authorName: string } | null> {
+  return prisma.consignmentNote.findFirst({
+    where: { consignmentId, kind: 'CANCELLATION', withdrawnAt: null, retractedAt: null },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true, authorName: true },
+  });
 }
 
 export function findClientById(id: string) {

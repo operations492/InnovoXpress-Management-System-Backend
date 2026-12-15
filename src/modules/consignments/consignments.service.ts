@@ -15,7 +15,7 @@ import type {
 } from '../../schemas/consignment.schema.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
 import { sendPush } from '../../utils/push.js';
-import { businessToday } from '../../utils/businessTime.js';
+import { businessDate, businessToday, zonedParts } from '../../utils/businessTime.js';
 import * as repo from './consignments.repository.js';
 import { refreshBillableDistance } from './consignments.distance.js';
 // The one link into `routes`: an order that leaves a driver must leave their
@@ -401,10 +401,63 @@ export async function listConsignments(query: ListConsignmentsQuery) {
     repo.countWhere(where),
   ]);
 
+  // One batched query for the whole page, folded per order below.
+  const opsLogOf = foldOpsLog(await repo.findOpsLogRows(rows.map((r) => r.id)));
+
   return {
-    data: rows.map(toSummary),
+    data: rows.map((row) => ({
+      ...toSummary(row),
+      opsLog: opsLogOf.get(row.id) ?? emptyOpsLog(),
+    })),
     meta: buildPageMeta(total, query.page, query.pageSize),
   };
+}
+
+/** The grid's per-order Ops Log digest. Retracted notes are never counted. */
+export interface OpsLogRowSummary {
+  count: number;
+  openActions: number;
+  cancellation: { at: string; byName: string } | null;
+  lastAt: string | null;
+  lastByName: string | null;
+}
+
+function emptyOpsLog(): OpsLogRowSummary {
+  return { count: 0, openActions: 0, cancellation: null, lastAt: null, lastByName: null };
+}
+
+/**
+ * Fold the page's live notes (newest first, retracted already excluded) into one
+ * digest per order: the first row seen for an order is its latest entry, and the
+ * first standing cancellation seen is the one on file.
+ */
+function foldOpsLog(notes: repo.OpsLogRow[]): Map<string, OpsLogRowSummary> {
+  const byOrder = new Map<string, OpsLogRowSummary>();
+  for (const n of notes) {
+    let s = byOrder.get(n.consignmentId);
+    if (!s) {
+      s = {
+        ...emptyOpsLog(),
+        lastAt: n.createdAt.toISOString(),
+        lastByName: n.authorName,
+      };
+      byOrder.set(n.consignmentId, s);
+    }
+    s.count += 1;
+    if (n.needsAction && n.resolvedAt === null) s.openActions += 1;
+    if (!s.cancellation && n.kind === 'CANCELLATION' && n.withdrawnAt === null) {
+      s.cancellation = { at: n.createdAt.toISOString(), byName: n.authorName };
+    }
+  }
+  return byOrder;
+}
+
+/** "2026-12-15 15:02" — a moment as the office reads it (BUSINESS_TIME_ZONE). */
+function businessStamp(at: Date): string {
+  const p = zonedParts(at);
+  const hh = String(p.hour).padStart(2, '0');
+  const mm = String(p.minute).padStart(2, '0');
+  return `${businessDate(at)} ${hh}:${mm}`;
 }
 
 /**
@@ -731,6 +784,27 @@ async function commitAssignment(consignmentId: string, input: AssignDriverInput,
 
   if (isFreshAssignment && !canTransition(existing.status, ConsignmentStatus.ASSIGNED, 'ASSIGNMENT')) {
     throw AppError.conflict('That status change is not allowed');
+  }
+
+  /*
+   * A customer cancellation on file blocks giving the order to anyone — fresh
+   * assign, swap and bulk assign alike, since all three commit through here. It
+   * never changes the status (there is no CANCELLED); "Reinstate" in the Ops Log
+   * withdraws it. Unassign is deliberately NOT blocked: taking a driver off a
+   * cancelled job is exactly what dispatch should do next.
+   *
+   * Checked after the driver and status guards on purpose: a CANCELLATION_ON_FILE
+   * answer then means the cancellation is the only thing in the way, so the
+   * console's "Reinstate & assign" retry can succeed rather than reinstating an
+   * order that would still be refused for another reason.
+   */
+  const cancellation = await repo.findStandingCancellation(consignmentId);
+  if (cancellation) {
+    throw new AppError(
+      409,
+      'CANCELLATION_ON_FILE',
+      `Cancelled by customer ${businessStamp(cancellation.createdAt)} (${cancellation.authorName}). Reinstate it in the Ops Log before assigning.`,
+    );
   }
 
   const previousDriver = existing.driverId

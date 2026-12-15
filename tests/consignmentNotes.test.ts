@@ -1,0 +1,559 @@
+import { describe, it, expect, beforeAll, beforeEach } from 'vitest';
+import {
+  api,
+  authHeader,
+  cleanConsignments,
+  ensureConsoleUser,
+  getDriverToken,
+  getToken,
+  prisma,
+  seedReference,
+  TEST_ADMIN_EMAIL,
+  TEST_DOMAIN,
+  type Reference,
+} from './helpers/api.js';
+import { buildConsignment } from './helpers/factory.js';
+
+/*
+ * Ops Log — HTTP behaviour against a real database.
+ *
+ * ⚠️ Like every DB suite here this wipes consignments and creates real Supabase
+ * Auth logins. Point it at a scratch project; never at the shared one.
+ */
+
+let ref: Reference;
+let adminToken: string;
+let adminId: string;
+let driverToken: string;
+let opA: { id: string; token: string };
+let opB: { id: string; token: string };
+
+beforeAll(async () => {
+  ref = await seedReference();
+  adminToken = await getToken();
+  driverToken = await getDriverToken(ref.driverId);
+  opA = await ensureConsoleUser({
+    email: `notes-operator-a@${TEST_DOMAIN}`,
+    name: 'Notes Operator A',
+    role: 'operator',
+  });
+  opB = await ensureConsoleUser({
+    email: `notes-operator-b@${TEST_DOMAIN}`,
+    name: 'Notes Operator B',
+    role: 'operator',
+  });
+  const admin = await prisma.user.findUniqueOrThrow({
+    where: { email: TEST_ADMIN_EMAIL },
+    select: { id: true },
+  });
+  adminId = admin.id;
+});
+
+beforeEach(async () => {
+  // Notes go with their order: consignment_notes cascades on the FK.
+  await cleanConsignments();
+});
+
+const asAdmin = () => authHeader(adminToken);
+const asDriver = () => authHeader(driverToken);
+const asOpA = () => authHeader(opA.token);
+const asOpB = () => authHeader(opB.token);
+
+/** The name the server signs a note with: users.name, else the email. */
+async function signerNameOf(userId: string): Promise<string> {
+  const u = await prisma.user.findUniqueOrThrow({
+    where: { id: userId },
+    select: { name: true, email: true },
+  });
+  return u.name?.trim() ? u.name.trim() : u.email;
+}
+
+async function newOrder(): Promise<string> {
+  const res = await api.post('/api/consignments').set(asAdmin()).send(buildConsignment(ref.clientId));
+  expect(res.status, JSON.stringify(res.body)).toBe(201);
+  return res.body.id as string;
+}
+
+const notesUrl = (id: string) => `/api/consignments/${id}/notes`;
+const noteUrl = (id: string, noteId: string, action: 'resolve' | 'withdraw' | 'retract') =>
+  `/api/consignments/${id}/notes/${noteId}/${action}`;
+
+const assign = (id: string, driverId = ref.driverId) =>
+  api.post(`/api/consignments/${id}/assign`).set(asAdmin()).send({ driverId });
+
+const addNote = (id: string, body: Record<string, unknown>, headers = asAdmin()) =>
+  api.post(notesUrl(id)).set(headers).send(body);
+
+const CANCEL = {
+  kind: 'CANCELLATION',
+  body: 'Customer called to cancel the shipment',
+  contactName: 'Ali Raza',
+  contactChannel: 'PHONE',
+};
+
+async function cancelOrder(id: string, headers = asAdmin()) {
+  const res = await addNote(id, CANCEL, headers);
+  expect(res.status, JSON.stringify(res.body)).toBe(201);
+  return res.body.data as { id: string; needsAction: boolean };
+}
+
+/* ================================================================= access */
+
+describe('access', () => {
+  it('refuses a driver on every notes route with 403', async () => {
+    const id = await newOrder();
+    await assign(id);
+
+    const list = await api.get(notesUrl(id)).set(asDriver());
+    expect(list.status).toBe(403);
+
+    const add = await addNote(id, { body: 'driver trying to write' }, asDriver());
+    expect(add.status).toBe(403);
+
+    const note = await addNote(id, { kind: 'EXCEPTION', body: 'Gate locked' });
+    const noteId = note.body.data.id as string;
+    for (const action of ['resolve', 'withdraw', 'retract'] as const) {
+      const key = action === 'resolve' ? 'resolution' : 'reason';
+      const res = await api
+        .post(noteUrl(id, noteId, action))
+        .set(asDriver())
+        .send({ [key]: 'driver attempt' });
+      expect(res.status, action).toBe(403);
+    }
+  });
+
+  it('refuses a driver with 403 for an order that does not exist (no probing)', async () => {
+    const list = await api.get(notesUrl('cl_does_not_exist')).set(asDriver());
+    expect(list.status).toBe(403);
+
+    const add = await addNote('cl_does_not_exist', { body: 'hello' }, asDriver());
+    expect(add.status).toBe(403);
+  });
+
+  it('refuses an unauthenticated caller', async () => {
+    const id = await newOrder();
+    expect((await api.get(notesUrl(id))).status).toBe(401);
+  });
+
+  it('gives an operator 404 for an unknown order', async () => {
+    const list = await api.get(notesUrl('cl_does_not_exist')).set(asOpA());
+    expect(list.status).toBe(404);
+
+    const add = await addNote('cl_does_not_exist', { body: 'hello' }, asOpA());
+    expect(add.status).toBe(404);
+  });
+
+  it('gives 404 for a note that belongs to another order', async () => {
+    const a = await newOrder();
+    const b = await newOrder();
+    const note = await addNote(a, { kind: 'EXCEPTION', body: 'Wrong address' });
+    const noteId = note.body.data.id as string;
+
+    const res = await api.post(noteUrl(b, noteId, 'resolve')).set(asAdmin()).send({ resolution: 'Fixed it' });
+    expect(res.status).toBe(404);
+  });
+
+  it('rejects an unknown body key with 400', async () => {
+    const id = await newOrder();
+    const res = await addNote(id, { body: 'hi', authorName: 'Someone else' });
+    expect(res.status).toBe(400);
+  });
+
+  it('rejects a CANCELLATION without who asked and how with 400', async () => {
+    const id = await newOrder();
+    const res = await addNote(id, { kind: 'CANCELLATION', body: 'Cancel please' });
+    expect(res.status).toBe(400);
+  });
+});
+
+/* ================================================================ writing */
+
+describe('POST /api/consignments/:id/notes', () => {
+  it('stamps author, status and driver from the server', async () => {
+    const id = await newOrder();
+    await assign(id);
+
+    const res = await addNote(id, { body: '  Receiver asked for a morning drop  ' }, asOpA());
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const dto = res.body.data;
+
+    expect(dto.kind).toBe('NOTE');
+    expect(dto.body).toBe('Receiver asked for a morning drop');
+    expect(dto.statusAtWrite).toBe('ASSIGNED');
+    expect(dto.driverAtWrite).toEqual({ id: ref.driverId, name: 'Test Driver' });
+    expect(dto.author).toEqual({ id: opA.id, name: await signerNameOf(opA.id), role: 'operator' });
+    expect(dto.needsAction).toBe(false);
+    expect(dto.contact).toBeNull();
+    expect(dto.resolved).toBeNull();
+    expect(dto.withdrawn).toBeNull();
+    expect(dto.retracted).toBeNull();
+    expect(new Date(dto.createdAt).toString()).not.toBe('Invalid Date');
+    // The author, just now: may retract, nothing to resolve.
+    expect(dto.can).toEqual({ resolve: false, withdraw: false, retract: true });
+  });
+
+  it('signs an admin note as admin, with no driver on an unassigned order', async () => {
+    const id = await newOrder();
+    const res = await addNote(id, { kind: 'CUSTOMER', body: 'Asked for ETA', contactName: 'Sana', contactChannel: 'EMAIL' });
+    expect(res.status).toBe(201);
+    expect(res.body.data.author).toEqual({ id: adminId, name: await signerNameOf(adminId), role: 'admin' });
+    expect(res.body.data.statusAtWrite).toBe('UNASSIGNED');
+    expect(res.body.data.driverAtWrite).toBeNull();
+    expect(res.body.data.contact).toEqual({ name: 'Sana', channel: 'EMAIL' });
+  });
+
+  it('forces needsAction on for an EXCEPTION', async () => {
+    const id = await newOrder();
+    const res = await addNote(id, { kind: 'EXCEPTION', body: 'Address does not exist', needsAction: false });
+    expect(res.status).toBe(201);
+    expect(res.body.data.needsAction).toBe(true);
+    expect(res.body.data.can.resolve).toBe(true);
+  });
+
+  it('forces needsAction on for a CANCELLATION only when a driver is attached', async () => {
+    const free = await newOrder();
+    expect((await cancelOrder(free)).needsAction).toBe(false);
+
+    const taken = await newOrder();
+    await assign(taken);
+    expect((await cancelOrder(taken)).needsAction).toBe(true);
+  });
+
+  it('never changes the order status', async () => {
+    const id = await newOrder();
+    await assign(id);
+    await cancelOrder(id);
+    const order = await prisma.consignment.findUniqueOrThrow({ where: { id }, select: { status: true, driverId: true } });
+    expect(order.status).toBe('ASSIGNED');
+    expect(order.driverId).toBe(ref.driverId);
+  });
+
+  it('refuses a second CANCELLATION while one stands with 409 CANCELLATION_ON_FILE', async () => {
+    const id = await newOrder();
+    await cancelOrder(id);
+
+    const again = await addNote(id, { ...CANCEL, body: 'Second call, same request' }, asOpB());
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe('CANCELLATION_ON_FILE');
+
+    expect(await prisma.consignmentNote.count({ where: { consignmentId: id, kind: 'CANCELLATION' } })).toBe(1);
+  });
+
+  it('allows a new CANCELLATION once the previous one is withdrawn', async () => {
+    const id = await newOrder();
+    const first = await cancelOrder(id);
+    const w = await api.post(noteUrl(id, first.id, 'withdraw')).set(asAdmin()).send({ reason: 'Customer changed mind' });
+    expect(w.status).toBe(200);
+
+    const again = await addNote(id, CANCEL);
+    expect(again.status).toBe(201);
+  });
+});
+
+/* ======================================================== reading the log */
+
+describe('GET /api/consignments/:id/notes', () => {
+  it('lists newest first with a summary over every note and the booking note', async () => {
+    const id = await newOrder();
+    const n1 = await addNote(id, { body: 'First' });
+    const n2 = await addNote(id, { kind: 'EXCEPTION', body: 'Second' });
+    const c = await cancelOrder(id);
+
+    const res = await api.get(notesUrl(id)).set(asOpA());
+    expect(res.status).toBe(200);
+    expect(res.body.data.map((n: { id: string }) => n.id)).toEqual([c.id, n2.body.data.id, n1.body.data.id]);
+    expect(res.body.summary.total).toBe(3);
+    expect(res.body.summary.openActions).toBe(1);
+    expect(res.body.summary.cancellation).toMatchObject({
+      id: c.id,
+      statusAtWrite: 'UNASSIGNED',
+      contactName: 'Ali Raza',
+      contactChannel: 'PHONE',
+      body: CANCEL.body,
+    });
+    expect(res.body.bookingNote).toBe('Handle with care');
+
+    // A filter narrows the list, never the summary.
+    const open = await api.get(notesUrl(id)).set(asOpA()).query({ filter: 'open' });
+    expect(open.status).toBe(200);
+    expect(open.body.data.map((n: { id: string }) => n.id)).toEqual([n2.body.data.id]);
+    expect(open.body.summary.total).toBe(3);
+
+    const bad = await api.get(notesUrl(id)).set(asOpA()).query({ filter: 'nope' });
+    expect(bad.status).toBe(400);
+  });
+});
+
+/* ============================================================ assignment */
+
+describe('assignment while a cancellation stands', () => {
+  it('refuses a single assign with 409 CANCELLATION_ON_FILE', async () => {
+    const id = await newOrder();
+    await cancelOrder(id);
+
+    const res = await assign(id);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('CANCELLATION_ON_FILE');
+    expect(res.body.error.message).toMatch(/Reinstate it in the Ops Log/);
+
+    const order = await prisma.consignment.findUniqueOrThrow({ where: { id }, select: { status: true, driverId: true } });
+    expect(order.status).toBe('UNASSIGNED');
+    expect(order.driverId).toBeNull();
+  });
+
+  it('refuses a driver swap on an assigned order', async () => {
+    const id = await newOrder();
+    await assign(id);
+    await cancelOrder(id);
+
+    const res = await assign(id, ref.driverBId);
+    expect(res.status).toBe(409);
+    expect(res.body.error.code).toBe('CANCELLATION_ON_FILE');
+  });
+
+  it('still allows unassigning a cancelled order', async () => {
+    const id = await newOrder();
+    await assign(id);
+    await cancelOrder(id);
+
+    const res = await api.delete(`/api/consignments/${id}/assign`).set(asAdmin());
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const order = await prisma.consignment.findUniqueOrThrow({ where: { id }, select: { status: true } });
+    expect(order.status).toBe('UNASSIGNED');
+  });
+
+  it('lists a cancelled order in failed[] of a bulk assign', async () => {
+    const cancelled = await newOrder();
+    const fine = await newOrder();
+    await cancelOrder(cancelled);
+
+    const res = await api
+      .post('/api/consignments/assign-bulk')
+      .set(asAdmin())
+      .send({ consignmentIds: [cancelled, fine], driverId: ref.driverId });
+    expect(res.status).toBe(200);
+    expect(res.body.assigned).toEqual([fine]);
+    expect(res.body.failed).toHaveLength(1);
+    expect(res.body.failed[0]).toMatchObject({ id: cancelled, code: 'CANCELLATION_ON_FILE' });
+    expect(res.body.counts).toMatchObject({ requested: 2, assigned: 1, failed: 1 });
+  });
+
+  it('assigns again once the cancellation is withdrawn (Reinstate)', async () => {
+    const id = await newOrder();
+    const c = await cancelOrder(id);
+
+    const w = await api.post(noteUrl(id, c.id, 'withdraw')).set(asOpB()).send({ reason: 'Customer wants it after all' });
+    expect(w.status, JSON.stringify(w.body)).toBe(200);
+    expect(w.body.data.withdrawn).toMatchObject({
+      byName: await signerNameOf(opB.id),
+      reason: 'Customer wants it after all',
+    });
+    expect(w.body.data.can.withdraw).toBe(false);
+
+    const again = await api.post(noteUrl(id, c.id, 'withdraw')).set(asOpB()).send({ reason: 'Twice over' });
+    expect(again.status).toBe(409);
+
+    const res = await assign(id);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.status).toBe('ASSIGNED');
+
+    const log = await api.get(notesUrl(id)).set(asOpA());
+    expect(log.body.summary.cancellation).toBeNull();
+    // The withdrawn cancellation still counts as a note; it just no longer stands.
+    expect(log.body.summary.total).toBe(1);
+  });
+
+  it('assigns again once the cancellation is retracted by an admin', async () => {
+    const id = await newOrder();
+    const c = await cancelOrder(id, asOpA());
+
+    const r = await api.post(noteUrl(id, c.id, 'retract')).set(asAdmin()).send({ reason: 'Logged on the wrong order' });
+    expect(r.status).toBe(200);
+
+    expect((await assign(id)).status).toBe(200);
+  });
+
+  it('refuses withdraw on a note that is not a cancellation', async () => {
+    const id = await newOrder();
+    const n = await addNote(id, { body: 'Plain note' });
+    const res = await api.post(noteUrl(id, n.body.data.id, 'withdraw')).set(asAdmin()).send({ reason: 'Not a cancellation' });
+    expect(res.status).toBe(409);
+  });
+});
+
+/* ======================================================== close-out rules */
+
+describe('resolve', () => {
+  it('marks an open action done once; the second attempt is 409 naming who', async () => {
+    const id = await newOrder();
+    const n = await addNote(id, { kind: 'EXCEPTION', body: 'Receiver not answering' }, asOpA());
+    const noteId = n.body.data.id as string;
+
+    const first = await api.post(noteUrl(id, noteId, 'resolve')).set(asOpB()).send({ resolution: '  Reached them by SMS  ' });
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    expect(first.body.data.resolved).toMatchObject({
+      byName: await signerNameOf(opB.id),
+      resolution: 'Reached them by SMS',
+    });
+    expect(first.body.data.can.resolve).toBe(false);
+
+    const second = await api.post(noteUrl(id, noteId, 'resolve')).set(asOpA()).send({ resolution: 'Me too' });
+    expect(second.status).toBe(409);
+    expect(second.body.error.message).toContain(`Already done by ${await signerNameOf(opB.id)}`);
+
+    const log = await api.get(notesUrl(id)).set(asOpA());
+    expect(log.body.summary.openActions).toBe(0);
+  });
+
+  it('refuses a note that never needed action', async () => {
+    const id = await newOrder();
+    const n = await addNote(id, { body: 'Just a note' });
+    const res = await api.post(noteUrl(id, n.body.data.id, 'resolve')).set(asAdmin()).send({ resolution: 'Done it' });
+    expect(res.status).toBe(409);
+  });
+
+  it('rejects a reason shorter than 3 characters', async () => {
+    const id = await newOrder();
+    const n = await addNote(id, { kind: 'EXCEPTION', body: 'Gate locked' });
+    const res = await api.post(noteUrl(id, n.body.data.id, 'resolve')).set(asAdmin()).send({ resolution: ' ok ' });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('retract', () => {
+  it('refuses another operator with 403, lets an admin, then 409 on a second retract', async () => {
+    const id = await newOrder();
+    const n = await addNote(id, { kind: 'EXCEPTION', body: 'Wrong order, sorry' }, asOpA());
+    const noteId = n.body.data.id as string;
+
+    const byOther = await api.post(noteUrl(id, noteId, 'retract')).set(asOpB()).send({ reason: 'Not mine to retract' });
+    expect(byOther.status).toBe(403);
+
+    const byAdmin = await api.post(noteUrl(id, noteId, 'retract')).set(asAdmin()).send({ reason: 'Posted on the wrong order' });
+    expect(byAdmin.status, JSON.stringify(byAdmin.body)).toBe(200);
+    expect(byAdmin.body.data.retracted).toMatchObject({
+      byName: await signerNameOf(adminId),
+      reason: 'Posted on the wrong order',
+    });
+    expect(byAdmin.body.data.can).toEqual({ resolve: false, withdraw: false, retract: false });
+
+    const again = await api.post(noteUrl(id, noteId, 'retract')).set(asAdmin()).send({ reason: 'Once more' });
+    expect(again.status).toBe(409);
+
+    // Still listed (struck through in the console), but counted nowhere.
+    const log = await api.get(notesUrl(id)).set(asOpA());
+    expect(log.body.data).toHaveLength(1);
+    expect(log.body.data[0].retracted).not.toBeNull();
+    expect(log.body.summary).toEqual({ total: 0, openActions: 0, cancellation: null });
+  });
+
+  it('lets the author retract their own note straight away', async () => {
+    const id = await newOrder();
+    const n = await addNote(id, { body: 'Typo note' }, asOpA());
+    const res = await api.post(noteUrl(id, n.body.data.id, 'retract')).set(asOpA()).send({ reason: 'Typo, rewriting' });
+    expect(res.status).toBe(200);
+  });
+
+  it("refuses the author once the 15-minute window has passed", async () => {
+    const id = await newOrder();
+    const n = await addNote(id, { body: 'Old note' }, asOpA());
+    const noteId = n.body.data.id as string;
+    // createdAt is outside the close-out groups, so the append-only trigger
+    // refuses an UPDATE of it; re-create the row with an old timestamp instead.
+    const row = await prisma.consignmentNote.findUniqueOrThrow({ where: { id: noteId } });
+    await prisma.$transaction([
+      prisma.consignmentNote.delete({ where: { id: noteId } }),
+      prisma.consignmentNote.create({ data: { ...row, createdAt: new Date(Date.now() - 16 * 60_000) } }),
+    ]);
+
+    const res = await api.post(noteUrl(id, noteId, 'retract')).set(asOpA()).send({ reason: 'Too late now' });
+    expect(res.status).toBe(403);
+  });
+});
+
+/* ================================================== what drivers can see */
+
+describe('driver view of the order', () => {
+  it('never carries note text on GET /api/consignments/:id', async () => {
+    const id = await newOrder();
+    await assign(id);
+    const secret = 'INTERNAL-ONLY customer was rude on the phone 7c1f';
+    await addNote(id, { kind: 'CUSTOMER', body: secret, contactName: 'Customer', contactChannel: 'PHONE' });
+    await addNote(id, { kind: 'EXCEPTION', body: `${secret} exception` });
+
+    const res = await api.get(`/api/consignments/${id}`).set(asDriver());
+    expect(res.status).toBe(200);
+    const text = JSON.stringify(res.body);
+    expect(text).not.toContain(secret);
+    expect(text).not.toContain('7c1f');
+    expect(res.body).not.toHaveProperty('opsLog');
+    expect(res.body).not.toHaveProperty('opsNotes');
+    expect(res.body).not.toHaveProperty('notes');
+  });
+});
+
+/* ============================================================ list rows */
+
+describe('GET /api/consignments — opsLog on every row', () => {
+  type Row = {
+    id: string;
+    opsLog: {
+      count: number;
+      openActions: number;
+      cancellation: { at: string; byName: string } | null;
+      lastAt: string | null;
+      lastByName: string | null;
+    };
+  };
+
+  const listRows = async (query: Record<string, unknown> = {}) => {
+    const res = await api.get('/api/consignments').set(asOpA()).query({ pageSize: 100, ...query });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    return res.body.data as Row[];
+  };
+
+  it('carries counts, the standing cancellation and the last writer; zeros when none', async () => {
+    const quiet = await newOrder();
+    const busy = await newOrder();
+
+    await addNote(busy, { body: 'First' }, asOpA());
+    await addNote(busy, { kind: 'EXCEPTION', body: 'Open thing' }, asOpA());
+    const gone = await addNote(busy, { body: 'Retract me' }, asOpA());
+    await api.post(noteUrl(busy, gone.body.data.id, 'retract')).set(asAdmin()).send({ reason: 'Not needed' });
+    await cancelOrder(busy, asOpB());
+
+    const rows = await listRows();
+    const q = rows.find((r) => r.id === quiet);
+    const b = rows.find((r) => r.id === busy);
+    expect(q?.opsLog).toEqual({ count: 0, openActions: 0, cancellation: null, lastAt: null, lastByName: null });
+
+    const opBName = await signerNameOf(opB.id);
+    expect(b?.opsLog.count).toBe(3);
+    expect(b?.opsLog.openActions).toBe(1);
+    expect(b?.opsLog.cancellation).toMatchObject({ byName: opBName });
+    expect(b?.opsLog.lastByName).toBe(opBName);
+    expect(b?.opsLog.lastAt).not.toBeNull();
+  });
+
+  it('filters with opsFlag=cancelled and opsFlag=open', async () => {
+    const plain = await newOrder();
+    const cancelled = await newOrder();
+    const withAction = await newOrder();
+    const reinstated = await newOrder();
+
+    await addNote(plain, { body: 'Nothing to see' });
+    await cancelOrder(cancelled);
+    await addNote(withAction, { kind: 'EXCEPTION', body: 'Needs a call' });
+    const c = await cancelOrder(reinstated);
+    await api.post(noteUrl(reinstated, c.id, 'withdraw')).set(asAdmin()).send({ reason: 'Back on' });
+
+    const cancelledIds = (await listRows({ opsFlag: 'cancelled' })).map((r) => r.id);
+    expect(cancelledIds).toEqual([cancelled]);
+
+    const openIds = (await listRows({ opsFlag: 'open' })).map((r) => r.id);
+    expect(openIds).toEqual([withAction]);
+
+    const bad = await api.get('/api/consignments').set(asOpA()).query({ opsFlag: 'bogus' });
+    expect(bad.status).toBe(400);
+  });
+});

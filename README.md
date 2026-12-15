@@ -1047,6 +1047,61 @@ decision.
 current versions count (the saved list can show old ones). The default range is the last 30 business
 days.
 
+### 4.17 Ops Log (consignment notes) — `/consignments/:id/notes` (operator+)
+
+Signed, timestamped, **append-only** internal notes per order, for operators and admins only. The
+router (`Router({ mergeParams: true })`, `router.use(authenticate, requireMinRole('operator'))`) is
+mounted **before** `/api/consignments`, like the quotes router. **Drivers get 403 on every notes
+route**, and `GET /consignments/:id` (driver-readable) is unchanged and never carries notes. A note
+**never changes an order's status** — there is still no `CANCELLED` / `FAILED`.
+
+**Table `consignment_notes`** (`prisma/sql/consignmentNotes.sql`, model `ConsignmentNote`, relation
+`Consignment.opsNotes`). `kind` is `NOTE | CUSTOMER | EXCEPTION | CANCELLATION`; `body` 1–2000 chars
+trimmed; optional `contactName` (≤ 120) and `contactChannel` (`PHONE | EMAIL | PORTAL | IN_PERSON |
+OTHER`), both required for a CANCELLATION; `needsAction`, forced for an EXCEPTION. The server stamps
+the author (`users.name`, else the email; role `operator | admin`), `statusAtWrite` and the driver id +
+name at write. Three close-out groups — `resolved*`, `withdrawn*` (CANCELLATION only), `retracted*` —
+are each all-null or all-set (CHECKs). A **BEFORE UPDATE trigger** refuses (`insufficient_privilege`,
+"consignment_notes is append-only") any change except filling a close-out group from all-null to
+all-set. There is **no DELETE guard**: the FK to `consignments` is `ON DELETE CASCADE` because seed and
+test cleanup `deleteMany` consignments, and the app has no order delete. Indexes: `(consignmentId,
+createdAt)`; a partial **unique** `consignment_notes_one_standing_cancellation`; a partial open-actions
+index. RLS on, no policies, no grants. An AFTER INSERT OR UPDATE trigger reuses
+`map_broadcast_task_items()` (`map.sql`), so a note is a `{id, op}` invalidation on `dispatch:tasks` —
+no note text on the wire.
+
+**Definitions** (`consignmentNotes.rules.ts`, pure). *Standing cancellation* = CANCELLATION, not
+withdrawn, not retracted. *Open action* = `needsAction`, not resolved, not retracted. A retracted note
+stays listed (struck through in the console) but never counts in totals, open actions or the
+cancellation state.
+
+| Method | Path | Body | Result / errors |
+|---|---|---|---|
+| GET | `/consignments/:id/notes?filter=all\|open\|cancellation\|exception` | — | `{ data: NoteDto[], summary: { total, openActions, cancellation: CancellationDto \| null }, bookingNote }` — `data` newest first, max 300, filtered; `summary` over **all** notes; `bookingNote` is the order's `generalNote`. 404 unknown order |
+| POST | `/consignments/:id/notes` | `{ kind?='NOTE', body, contactName?, contactChannel?, needsAction? }` | 201 `{ data: NoteDto }`. Allowed at **every** status. `needsAction` forced for EXCEPTION, and for CANCELLATION when a driver is attached. 400 CANCELLATION without contact; 409 `CANCELLATION_ON_FILE` if one already stands (pre-check + the unique index); 409 `ORDER_DELIVERED` for a CANCELLATION on a delivered order; 404 |
+| POST | `…/notes/:noteId/resolve` | `{ resolution: 3..500 }` | 200 `{ data }`; 409 unless an open action (an already-done one names who and when, "Already done by Sara K at 15:02") |
+| POST | `…/notes/:noteId/withdraw` | `{ reason: 3..500 }` | 200 `{ data }`; 409 unless a standing cancellation. The console calls it **Reinstate** |
+| POST | `…/notes/:noteId/retract` | `{ reason: 3..500 }` | 200 `{ data }`; 403 unless admin, or the author within 15 min; 409 if already retracted |
+
+A `noteId` from another order is 404. Every close-out is a conditional `updateMany` guarded on its
+nulls, so two people acting at once get one 200 and one clean 409. There is no PUT, PATCH or DELETE.
+`NoteDto` = `{ id, kind, body, contact: { name, channel } | null, statusAtWrite, driverAtWrite: { id,
+name } | null, needsAction, author: { id, name, role }, createdAt, resolved | withdrawn | retracted: {
+at, byName, resolution | reason } | null, can: { resolve, withdraw, retract } }`; `CancellationDto` =
+`{ id, at, byName, statusAtWrite, contactName, contactChannel, body }`.
+
+**A customer cancellation gates two things, and only while it stands.** Assignment — single, swap and
+bulk alike, in `commitAssignment` — is refused with **409 `CANCELLATION_ON_FILE`** ("Cancelled by
+customer {time} ({author}). Reinstate it in the Ops Log before assigning."), and bulk assign lists the
+order in `failed[]` with that code. The alerts sweep skips the order, so its open alerts close on the
+next run. **Unassign stays allowed**, and nothing else changes. Withdrawing (Reinstate) or retracting
+it lifts both.
+
+**On the list.** Every `GET /consignments` row gains `opsLog: { count, openActions, cancellation: { at,
+byName } | null, lastAt, lastByName }` — retracted notes excluded, one batched query over the page's
+ids folded in the service, zeros/nulls when none. The list query takes `opsFlag=open|cancelled` (some
+open action / a standing cancellation).
+
 ---
 
 ## 5. Data model
@@ -1398,7 +1453,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
@@ -1452,7 +1507,9 @@ src/
   modules/routes/           routes.plan (pure: groupByPin, chooseOpenEnd, collapseConsecutive,
                             routeProgress) · routes.notify (fire-and-forget driver pushes, `jobs` channel) ·
                             routes.service also exports dropStopsForOrders (auto-drop, called by consignments)
-  schemas/quote.schema.ts, quoteReports.schema.ts
+  modules/consignmentNotes/ the Ops Log (§4.17): consignmentNotes.rules (pure: standing / open / can,
+                            DTOs, summary, filter) · routes · controller · service · repository
+  schemas/quote.schema.ts, quoteReports.schema.ts, consignmentNote.schema.ts
 prisma/
   schema.prisma             16 models, 10 enums, documented inline
   sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, manual reset_driver_shifts(); no pg_cron jobs
@@ -1477,7 +1534,10 @@ prisma/
                             additive (old routes read as Draft), after discounts.sql
   sql/routeLine.sql         routes.calculatedVersion, calculatedAt, plannedLine (jsonb), sentStops
                             (jsonb) — the saved line and the last-sent order; additive, nullable,
-                            last in the order (after routeDispatch.sql)
+                            after routeDispatch.sql
+  sql/consignmentNotes.sql  consignment_notes (the Ops Log): CHECKs, append-only UPDATE trigger,
+                            partial indexes, RLS lockdown, dispatch:tasks trigger; additive, last
+                            in the order (after routeLine.sql)
   sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
                             (`npm run db:removeWalkIn`), after the code that stops using it is deployed
   sql/dropDriverLocations.sql  drops driver_locations (the removed GPS trail); opt-in
@@ -1487,7 +1547,8 @@ prisma/
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
   seedBuildings.ts          +72 orders at 58 real GTA buildings (BLD-), --clean
 scripts/pdfSpike.ts         label + POD sheet PDF for one order (spike; superseded by §4.15)
-tests/                      35 Vitest files; helpers/api.ts, factory.ts, files.ts
+tests/                      53 Vitest files (incl. consignmentNotes.rules, pure, and consignmentNotes,
+                            which uses the database); helpers/api.ts, factory.ts, files.ts
 ```
 
 ---
@@ -1653,7 +1714,11 @@ additive and idempotent). Operators and admins only — every route is behind
 Silence = now − latest of `driver_positions.updatedAt` (server receive time) and the driver's latest
 `tracking_events.recordedAt` on their started orders. One `DRIVER_SILENT` per driver, pointing at their
 most urgent order. There is no age cut-off: an order stuck for days alerts like any other, and an
-abandoned order (there is no CANCELLED status) is silenced by dismissing it with a reason.
+abandoned order (there is no CANCELLED status) is silenced by dismissing it with a reason — or, when
+the customer cancelled, by a CANCELLATION in the Ops Log (§4.17). The snapshot reads consignments,
+`driver_positions`, `tracking_events` and, only to skip orders with a standing cancellation,
+`consignment_notes` (`loadOrderCandidates` and `loadStartedJobs`); such an order's open alerts close on
+the next sweep.
 
 `dedupKey` names the situation — e.g. `LATE_PICKUP:{consignmentId}:{driverId}:{pickupBefore}` — so a
 reassignment or a time edit is a new alert and the same problem seen every sweep is the same one.

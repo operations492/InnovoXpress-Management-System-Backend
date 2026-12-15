@@ -555,6 +555,9 @@ model Consignment {
   /// Saved price estimates for this order, every version. Back-relation only;
   /// never part of the consignment DTO.
   quotes         Quote[]
+  /// Ops Log: internal notes (operators/admins only). Back-relation only;
+  /// never part of the consignment detail or any driver payload.
+  opsNotes       ConsignmentNote[]
 
   @@unique([clientId, clientReference])
   @@index([clientId, status])
@@ -1839,4 +1842,68 @@ model AlertEngineState {
   updatedAt DateTime  @updatedAt
 
   @@map("alert_engine_state")
+}
+
+// ---------------------------------------------------------------------------
+// Ops Log (Phase 1). The table, its CHECKs, the partial unique index (one
+// standing cancellation per order), the open-actions partial index, the
+// append-only trigger and the Realtime trigger are created by
+// prisma/sql/consignmentNotes.sql; this model mirrors it so `prisma db push`
+// never wants to drop the table. Re-run db:constraints after a db:push.
+// ---------------------------------------------------------------------------
+
+/// One internal, signed, timestamped note on an order. Operators and admins
+/// only; never in any driver payload. Never changes the order's status.
+/// Append-only: after the insert the only legal write fills one empty
+/// close-out group (resolved / withdrawn / retracted), once, completely.
+model ConsignmentNote {
+  id            String      @id @default(cuid())
+  consignmentId String
+  consignment   Consignment @relation(fields: [consignmentId], references: [id], onDelete: Cascade)
+
+  /// NOTE | CUSTOMER | EXCEPTION | CANCELLATION (CHECK in SQL).
+  kind String @default("NOTE")
+  /// Plain text, 1–2000 characters after trimming.
+  body String
+
+  /// Who the customer spoke for, and how. Both required for CANCELLATION.
+  contactName    String?
+  /// PHONE | EMAIL | PORTAL | IN_PERSON | OTHER
+  contactChannel String?
+
+  /// Snapshots at write time, so the log still reads true once the order moves
+  /// on. Not a foreign key: the driver may be swapped or deactivated later.
+  statusAtWrite     ConsignmentStatus
+  driverIdAtWrite   String?
+  driverNameAtWrite String?
+
+  /// Forced true for EXCEPTION, and for a CANCELLATION with a driver attached.
+  needsAction Boolean @default(false)
+
+  authorUserId String
+  authorName   String
+  /// operator | admin
+  authorRole   String
+  createdAt    DateTime @default(now())
+
+  // Close-out groups: each all-null or all-set, filled at most once.
+  resolvedAt       DateTime?
+  resolvedByUserId String?
+  resolvedByName   String?
+  resolution       String?
+
+  /// CANCELLATION only — the console's "Reinstate".
+  withdrawnAt       DateTime?
+  withdrawnByUserId String?
+  withdrawnByName   String?
+  withdrawReason    String?
+
+  /// A retracted note stays listed (struck through) but never counts.
+  retractedAt       DateTime?
+  retractedByUserId String?
+  retractedByName   String?
+  retractReason     String?
+
+  @@index([consignmentId, createdAt])
+  @@map("consignment_notes")
 }

@@ -58,6 +58,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports (admin-only; quoting itself is operator+) |
 | Discounts | One discount % (0–100, 2 dp) off the **total, after tax**, never a single row (`utils/discount.ts`). On a quote: operator-set with a reason, in `price_log`, locks with the quote. On an invoice: admin-only `PATCH { discountPct }` until approved; `grandTotal` is the amount payable. A quote's discount is not carried into the invoice |
 | Operator alerts (Phase 1) | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
+| Ops Log | Signed, timestamped, append-only internal notes per order (Note, Customer contact, Exception, Cancellation) at `/api/consignments/:id/notes`, operator+ only (drivers 403); resolve / withdraw ("Reinstate") / retract with a reason, nothing else; a standing customer cancellation refuses assignment (409 `CANCELLATION_ON_FILE`) and is skipped by the alerts sweep, without changing the status; list rows carry an `opsLog` summary and filter by `opsFlag` |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -190,8 +191,8 @@ routes → controller → service → repository → Prisma
 - Routes wire middleware; controllers only read the request and send the response; services hold every
   rule; repositories hold every query.
 
-**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignments · drivers · locations · map · pod · quotes
-· reference · documents · routes · routing · serviceLevels · users`.
+**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · drivers · locations · map
+· pod · quotes · reference · documents · routes · routing · serviceLevels · users`.
 
 - **`routing`** owns the Google Routes client (`routing.google.ts`) and nothing else talks to the provider except
   `routes`, which imports that client. Its two endpoints live under `/api/consignments/:id/...` because the
@@ -204,8 +205,13 @@ routes → controller → service → repository → Prisma
   quote and an invoice line priced from one, so `invoices` / `pricing.service` import it, and
   `quotes.calculate` imports the card path (`zones.service`, `rateCards.service`, `routing.google`,
   `pricing.service`) rather than copying it.
-- **`alerts`** reads consignments, `driver_positions` and `tracking_events` through its own repository
-  (read-only) and writes only its three tables. `alerts.rules.ts` and `alerts.evaluate.ts` are pure;
+- **`consignmentNotes`** (the Ops Log) is mounted at `/api/consignments/:id/notes` with `mergeParams`,
+  **before** `/api/consignments`, operator+ on every route. `consignmentNotes.rules.ts` is pure (standing
+  cancellation, open action, `can.*`, DTOs). The consignments module reads `consignment_notes` through
+  its own repository (`findStandingCancellation`, `findOpsLogRows`) rather than importing the module.
+- **`alerts`** reads consignments, `driver_positions`, `tracking_events` and — only to skip orders with a
+  standing cancellation — `consignment_notes` through its own repository (read-only) and writes only
+  its three tables. `alerts.rules.ts` and `alerts.evaluate.ts` are pure;
   `alerts.checker.ts` is the 30 s sweep, **started from `server.ts` only** so importing the app in a
   test never starts a timer. No existing service calls into it.
 
@@ -351,8 +357,16 @@ logged.
   order's times or reassigning it is a new situation. Silence is measured on **server receive time**
   (`driver_positions.updatedAt`), never the phone's `recordedAt`. There is **no age cut-off**: an
   order stuck for days alerts (an abandoned one is silenced by dismissing it with a reason, since
-  there is no CANCELLED status). `ops:alerts` carries `{id, op}` only.
+  there is no CANCELLED status, or by a standing cancellation in the Ops Log, which the sweep skips).
+  `ops:alerts` carries `{id, op}` only.
   The alert tables have no FKs to consignments/drivers on purpose: seed and test cleanup clear those.
+- **The Ops Log is append-only and never changes a status** (`consignment_notes`, README §4.17). A
+  BEFORE UPDATE trigger allows only filling a close-out group (resolved / withdrawn / retracted) from
+  all-null to all-set; the FK cascades on delete only because seed and test cleanup delete orders. A
+  **standing cancellation** (CANCELLATION, not withdrawn, not retracted; one per order by a partial
+  unique index) makes `commitAssignment` refuse every assign — single, swap, bulk `failed[]` — with
+  409 `CANCELLATION_ON_FILE`; unassign stays allowed, and withdrawing it ("Reinstate") lifts the
+  guard. Drivers get 403 on every notes route; `GET /api/consignments/:id` never carries notes.
 
 ---
 
@@ -379,7 +393,7 @@ logged.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
   ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
-  → discounts.sql → routeDispatch.sql → routeLine.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
+  → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
   constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the
   Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code
