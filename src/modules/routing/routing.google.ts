@@ -348,8 +348,9 @@ export async function routeTo(from: LatLng, to: LatLng): Promise<RoadRoute | nul
  *
  * It avoids tolls. Innovo does not pay them, so the kilometres a customer is
  * charged for have to be the kilometres of a toll-free road — note that this
- * deliberately diverges from what dispatch routes a driver along, which still
- * takes the fastest road whatever it costs.
+ * deliberately diverges from `routeTo`, the driver-to-pickup line dispatch draws,
+ * which still takes the fastest road whatever it costs. (Planned routes —
+ * `routeThrough` and `optimiseTrip` — avoid tolls too.)
  *
  * And it asks for nothing but the distance. Google bills per field, and a
  * billing run prices a hundred jobs at once; a polyline nobody draws would be
@@ -448,7 +449,12 @@ export async function routeThrough(points: LatLng[]): Promise<RoadRoute | null> 
     const body = await post(
       ROUTES_URL,
       GEOMETRY_MASK,
-      routeBody(points[0]!, points[points.length - 1]!, points.slice(1, -1), POLYLINE),
+      // Toll-free, like billing: a planned run is driven on the roads the
+      // customer is charged for, and Innovo does not pay tolls.
+      routeBody(points[0]!, points[points.length - 1]!, points.slice(1, -1), {
+        ...POLYLINE,
+        routeModifiers: { avoidTolls: true },
+      }),
     );
     const route = firstRoute(body);
     return route ? toRoadRoute(route) : null;
@@ -466,9 +472,10 @@ export async function routeThrough(points: LatLng[]): Promise<RoadRoute | null> 
  * arbitrary final stop, which would be worse: it would silently decide that
  * whichever order the operator happened to select last is where the day ends.
  *
- * Deliberately asks for no geometry and no live traffic. Ordering is a one-off
- * decision that needs neither, both cost more, and the honest traffic-aware cost
- * comes from the `routeThrough` call that follows.
+ * Deliberately asks for no geometry: ordering is a one-off decision that does not
+ * need a line. It does ask for live traffic, because the best order at 5pm is not
+ * the best order at 6am, and it avoids tolls to match `routeThrough`, which draws
+ * and costs the saved order on the same toll-free roads.
  */
 export async function optimiseTrip(
   points: LatLng[],
@@ -500,7 +507,8 @@ export async function optimiseTrip(
         ORDER_MASK,
         routeBody(origin, destination, intermediates, {
           optimizeWaypointOrder: true,
-          routingPreference: 'TRAFFIC_UNAWARE',
+          routingPreference: 'TRAFFIC_AWARE',
+          routeModifiers: { avoidTolls: true },
         }),
       );
 

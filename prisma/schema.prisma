@@ -879,6 +879,12 @@ model Route {
   /// Idempotency: a double-tapped Save must not create two routes.
   clientKey   String?
 
+  /// Dispatch: when the plan was sent to the driver's app, by whom, and at which
+  /// `version`. Null means never sent (Draft). Applied by routeDispatch.sql.
+  sentAt      DateTime?
+  sentById    String?
+  sentVersion Int?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

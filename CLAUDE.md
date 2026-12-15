@@ -49,7 +49,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
-| Planned routes | One active plan per driver; sequence stored, line regenerated; reorder with optimistic locking; optimise preview |
+| Planned routes | One active plan per driver; sequence stored, line regenerated; reorder with optimistic locking; optimise preview; ordered one-way (no End → local NN + 2-opt picks the last stop, then one Google call with `fixedEnd`), toll-free and traffic-aware; drop pins within 15 m merge into one stop and > 25 merged stops is a 400 before any Google call; remove one stop; Draft → **Sent** (`POST /:id/send`) with driver pushes; driver reads `GET /api/routes/me`. Console **Assign & route** bulk-assigns, then routes |
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
 | Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
@@ -323,6 +323,10 @@ logged.
 - **A planned route is a plan.** It records an intended visiting order and gates nothing. The
   **sequence is stored; the line never is** — geometry comes from the engine on every read, now behind a TTL cache because the engine is metered. **The computer
   suggests, the operator decides**: optimise is a preview until the operator saves the order.
+  A route is a **Draft** until sent (`routes.sentAt` / `sentById` / `sentVersion`, `routeDispatch.sql`;
+  old routes read as Draft). Only a **Sent** ACTIVE route reaches the driver, via `GET /api/routes/me`
+  (`requireDriver`, mounted before the operator gate; no Google call because the phone polls it; only
+  stops still assigned to them). Sending still enforces no order on the server.
 - **Realtime is an invalidation, never data.** `dispatch:tasks` carries `{ id, op }` only. Realtime caches
   channel authorization for the life of a socket, so nothing worth stealing may ever ride a shared topic.
   The one exception is `dispatch:drivers`, which carries the full position because a refetch per ping
@@ -365,7 +369,7 @@ logged.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
   ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
-  → discounts.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
+  → discounts.sql → routeDispatch.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
   constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the
   Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code

@@ -175,7 +175,8 @@ describe('creating a route', () => {
     expect(res.body.sequenceSource).toBe('OPTIMISED');
     expect(res.body.points.length).toBeGreaterThan(1);
     expect(res.body.distanceM).toBeGreaterThan(0);
-    expect(res.body.trafficAware).toBe(false);
+    // Google Routes runs TRAFFIC_AWARE, so the totals account for live traffic.
+    expect(res.body.trafficAware).toBe(true);
   });
 
   it('changes nothing about the orders themselves', async () => {

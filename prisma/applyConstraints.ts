@@ -42,6 +42,8 @@ const SQL_FILES = [
   'alerts.sql',
   // Discount % on the total (after tax) for quotes and invoices; additive only.
   'discounts.sql',
+  // Route dispatch: when a planned route was sent to the driver; additive, nullable.
+  'routeDispatch.sql',
 ];
 
 /**

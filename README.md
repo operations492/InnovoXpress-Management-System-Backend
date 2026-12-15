@@ -566,12 +566,14 @@ the two services calling it did not change. "No road" answers return `null`; eve
 `RoutingUnavailableError`. **GeoJSON is `lon,lat`; the flip to `[lat, lng]` happens here, once** — the
 client requests `GEO_JSON_LINESTRING` so there is no encoded polyline to decode. It **is** traffic aware
 (`GOOGLE_ROUTES_TRAFFIC`, default `TRAFFIC_AWARE`), so the clock is as trustworthy as the ordering.
+`optimiseTrip` is `TRAFFIC_AWARE` with `avoidTolls`, and `routeThrough` avoids tolls too, so a planned
+run is ordered and drawn on the roads it will be driven on; `routeTo` is unchanged.
 
 Three things exist only because the engine is now metered:
 
 - **Field masks.** `X-Goog-FieldMask` decides the price as well as the payload, so each call names the
-  narrowest set that answers it — the matrix asks for no geometry, and `optimiseTrip` asks for no
-  geometry and no live traffic, since ordering needs neither and both cost more.
+  narrowest set that answers it — the matrix and `optimiseTrip` ask for no geometry, since neither
+  needs it and it costs more.
 - **A TTL cache and in-flight coalescing.** Geometry was regenerated on every read when that was free;
   identical requests now answer from memory for `GOOGLE_ROUTES_CACHE_TTL_MS` (1 h) and the driver matrix
   for `GOOGLE_MATRIX_CACHE_TTL_MS` (1 min), and concurrent duplicates share one request.
@@ -581,36 +583,51 @@ Three things exist only because the engine is now metered:
   the one failure nobody notices until the month ends.
 
 `optimiseTrip` is the one place Google is not a drop-in: `optimizeWaypointOrder` only moves
-intermediates and always needs a destination, so a route with no stated end is sent as a closed tour
-from the start and the drive home is ignored. Pinning whichever stop the operator happened to select
-last would be worse. The cap is `GOOGLE_ROUTES_MAX_WAYPOINTS` (**25**), against OSRM's 100.
+intermediates and always needs a destination. **Stops are ordered one-way, never as a round trip**: with
+no stated end, a local nearest-neighbour + 2-opt over straight-line distance (`chooseOpenEnd`,
+`routes.plan.ts`) picks the best last stop, and one Google call orders the rest with it as `fixedEnd`.
+(The old closed tour from the start counted the drive home — 17.2 km against the real 10.4 km on a
+four-stop Toronto run.) The cap is `GOOGLE_ROUTES_MAX_WAYPOINTS` (**25**), against OSRM's 100, counted
+in **merged** stops (§4.10). `createRoute` and `reorder` write `plannedDistanceM`/`plannedDurationS`
+from the line actually drawn through the saved order; the stored total is never the optimiser's quote.
 
-Because that tour is closed, its **distance and duration include the return leg** — measured at 17.2 km
-against the real 10.4 km on a four-stop Toronto run. So `optimiseTrip` reports zero totals when the end
-is open, and `createRoute` now writes `plannedDistanceM`/`plannedDurationS` from the line actually drawn
-through the saved order, the same way `reorder` does. The stored total is never the optimiser's quote.
-
-### 4.10 Planned routes — `/routes` (operator+)
+### 4.10 Planned routes — `/routes` (operator+; `/me` is driver-only)
 
 A route is a **plan**: one active per driver, recording an intended visiting order and start/end points.
-It gates nothing; deleting it changes no consignment.
+It gates nothing — the server never enforces the order and the lifecycle is unchanged; deleting it
+changes no consignment. A route is a **Draft** until an operator **sends** it to the driver
+(`sentAt`, `sentById` — plain text, no FK — and `sentVersion`, from `prisma/sql/routeDispatch.sql`;
+routes from before that file read as Draft). The console's Map lasso **Assign & route** bulk-assigns the
+unassigned orders first (`POST /consignments/assign-bulk`) and creates no route if any assignment fails.
 
 | Method | Path | Body | Behaviour |
 |---|---|---|---|
-| POST | `/` | `{ driverId, consignmentIds (2–25), start: { lat, lng, label? }, end?: { lat, lng, label? }, clientKey? }` | Validates driver active and on shift (409), every order exists (400), is assigned to that driver (409), not delivered (409), has receiver coordinates (400), start/end plottable (400). Asks Google Routes for the order (**503 if the engine is down — there is no honest order to save**). Supersedes the driver's previous ACTIVE route in the same transaction. `clientKey` makes a double-tap return the first route |
+| POST | `/` | `{ driverId, consignmentIds, start: { lat, lng, label? }, end?: { lat, lng, label? }, clientKey? }` | Validates driver active and on shift (409), every order exists (400), is assigned to that driver (409), not delivered (409), has receiver coordinates (400), start/end plottable (400). Orders whose drop pins lie within **15 m** become one waypoint with consecutive seqs (`groupByPin`); more than **25 merged stops → 400 "split into two routes", before any Google call** (it used to surface as a misleading 503). Asks Google Routes for the order (**503 if the engine is down — there is no honest order to save**). Supersedes the driver's previous ACTIVE route in the same transaction. `clientKey` makes a double-tap return the first route |
+| GET | `/me` | | **Driver only** (`requireDriver`, registered before the file-wide operator gate; an operator gets 403). `{ data: null }`, or the driver's ACTIVE **Sent** route: `id`, `version`, `sentAt`, `start`, `end`, `progress { delivered, total }`, `nextSeq`, and stops (seq, consignmentId, orderNo, status, receiver name / line1 / city / province, lat/lng, pickup and deliver windows) — only stops still assigned to that driver. **No Google call**: the phone polls it |
 | GET | `/driver/:driverId` | | **200 with `{ route: null }`** when there is none; otherwise the route below with geometry regenerated from the engine (TTL-cached) |
 | DELETE | `/driver/:driverId` | | supersedes the active route (404 if none); assignments survive |
 | PATCH | `/:id/sequence` | `{ consignmentIds, version }` | `consignmentIds` must be an **exact permutation** of the current stops (400 otherwise). `version` mismatch → 409 (another dispatcher edited it). Sets `sequenceSource: MANUAL`, bumps `version`, recomputes planned totals. Uses a DEFERRABLE unique on `(routeId, seq)` so the shuffle can pass through duplicates |
+| DELETE | `/:id/stops/:consignmentId?version=N` | | removes one stop and renumbers. 409 on a stale `version` or if it is the only stop; 404 if the order is not on the route |
 | POST | `/:id/optimise` | | **preview only, saves nothing**: `{ consignmentIds, version, unchanged, current: { distanceM, durationS }, proposed: {…}, saves: {…} }`. 503 if the engine is down, 409 if no tour is possible |
+| POST | `/:id/send` | | stamps `sentAt` / `sentById` / `sentVersion` and pushes `route-assigned`. 409 if the route is not ACTIVE |
 
 Route DTO: `{ id, driver, status: 'ACTIVE' | 'SUPERSEDED', version, start, end, sequenceSource:
 'OPTIMISED' | 'MANUAL', stops: [{ seq, consignmentId, orderNo, status, plannedLat, plannedLng, issues[] }],
-points: [[lat, lng], …], distanceM, durationS, geometryError, needsReview, trafficAware: false }`.
-`points` is empty with `geometryError: true` when the engine is unreachable on read.
+points: [[lat, lng], …], distanceM, durationS, geometryError, needsReview, trafficAware: false,
+progress: { delivered, total }, nextSeq, sent: { at, version } | null, changedSinceSent }`.
+`points` is empty with `geometryError: true` when the engine is unreachable on read. `progress` and
+`nextSeq` come from `routeProgress` (`routes.plan.ts`, pure, with `groupByPin`, `chooseOpenEnd` and
+`collapseConsecutive`; `tests/routesPlan.test.ts`).
 
 **Stop issues** are derived on every read, never stored: `delivered` (status DELIVERED), `reassigned`
 (order now on another driver), `unassigned` (no driver), `address-moved` (receiver coordinate differs
-from the planned snapshot by more than 50 m). Any issue sets `needsReview`.
+from the planned snapshot by more than 50 m), `out-of-order` (delivered while an earlier stop of this
+driver is not). Any issue except `delivered` and `out-of-order` sets `needsReview`.
+
+**Pushes** (`routes.notify.ts`, fire-and-forget, the `jobs` channel of the shared `utils/push.ts`):
+`{ kind: 'route-assigned', routeId }` on send; `route-updated` on a reorder or stop removal of a Sent
+route; `route-cancelled` when a Sent route is cleared or replaced by a new one. The current driver app
+opens home for a kind it does not know; a route card read from `/routes/me` comes later.
 
 Two rules carry the design: **the sequence is stored and the line never is** (geometry from the engine on every
 read, so nothing can go stale), and **the computer suggests, the operator decides** (`/trip` picks an
@@ -995,7 +1012,7 @@ decision.
   `totalBeforeDiscount`; the PDF prints a "Discount (x%)" row between Tax and Grand total, and the
   email's amount is the discounted grand total.
 - **Deploy.** `discounts.sql` is additive only (`ADD COLUMN IF NOT EXISTS … DEFAULT 0` plus 0–100
-  CHECKs), so existing quotes and invoices are unchanged, and runs last, after `alerts.sql`. **Run
+  CHECKs), so existing quotes and invoices are unchanged, and runs after `alerts.sql`. **Run
   `npm run db:constraints` before deploying the backend that reads these columns** — the same rule as
   `quotes.sql`.
 
@@ -1354,7 +1371,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
@@ -1405,6 +1422,8 @@ src/
                             quotes.repository · quotes.dto · quotes.routes + consignmentQuotes.routes ·
                             quoteReports.{routes,controller,service,repository,rules}
   modules/clients/clientCode.ts   pure: generated codes for operator quick-create, reserved codes
+  modules/routes/           routes.plan (pure: groupByPin, chooseOpenEnd, collapseConsecutive,
+                            routeProgress) · routes.notify (fire-and-forget driver pushes, `jobs` channel)
   schemas/quote.schema.ts, quoteReports.schema.ts
 prisma/
   schema.prisma             16 models, 10 enums, documented inline
@@ -1425,7 +1444,9 @@ prisma/
                             zoneListId, the Generic card (seeded, guarded), revision-bump triggers,
                             invoice_lines card revision + per-side terms
   sql/discounts.sql         quotes/invoices discountPct + discountAmount (DEFAULT 0, 0–100 CHECKs);
-                            additive, last in the order (after alerts.sql)
+                            additive, after alerts.sql
+  sql/routeDispatch.sql     routes.sentAt, sentById (text, no FK), sentVersion — Draft → Sent;
+                            additive (old routes read as Draft), last in the order (after discounts.sql)
   sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
                             (`npm run db:removeWalkIn`), after the code that stops using it is deployed
   sql/dropDriverLocations.sql  drops driver_locations (the removed GPS trail); opt-in
@@ -1547,6 +1568,10 @@ credentials for the user's and break every later Storage upload.
 | Delete a service level in use | 409 |
 | Demote or deactivate yourself, or the last active admin | 400 |
 | Create a planned route while the routing engine is down | 503 |
+| Create a planned route with more than 25 merged stops | 400 (before any Google call) |
+| Send a route that is not ACTIVE | 409 |
+| Remove a route's only stop, or with a stale `version` | 409 |
+| Operator token on `GET /routes/me` | 403 |
 | Reorder a route with a stale `version` | 409 |
 | Reorder with a stop added or missing | 400 |
 | Driver opens a chat conversation | 403 |

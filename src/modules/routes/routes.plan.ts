@@ -1,0 +1,139 @@
+/**
+ * Pure planning helpers for planned routes.
+ *
+ * No database, no network, no clock: every function here takes plain values and
+ * returns plain values, so the rules can be unit-tested on their own and reused
+ * by the service without dragging Prisma or Google Routes along.
+ *
+ * Distances are straight-line metres. That is fine for what these helpers decide
+ * (is this the same doorstep? which end of the run is the far end?), and the
+ * honest road cost of the chosen order still comes from the routing engine.
+ */
+import { haversineMetres } from '../../utils/geo.js';
+
+/** Two stops within this many metres are treated as the same pin. */
+export const STOP_MERGE_M = 15;
+
+export interface LatLng {
+  lat: number;
+  lng: number;
+}
+
+/**
+ * Indices grouped so that every point within tolM metres of a group's FIRST point
+ * joins that group. Groups are ordered by first appearance; indices inside a group
+ * keep input order.
+ *
+ * Anchored on the first point on purpose: comparing against any member would let
+ * a chain of near neighbours creep a "single pin" down a whole street.
+ */
+export function groupByPin(points: LatLng[], tolM: number = STOP_MERGE_M): number[][] {
+  const groups: number[][] = [];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i]!;
+    const home = groups.find((g) => haversineMetres(points[g[0]!]!, p) <= tolM);
+    if (home) home.push(i);
+    else groups.push([i]);
+  }
+  return groups;
+}
+
+/**
+ * For a one-way run from `start`, the index into `pts` of the best LAST stop:
+ * nearest-neighbour from start, then 2-opt on an open path (straight-line metres).
+ * pts.length >= 1; returns 0 when length is 1.
+ */
+export function chooseOpenEnd(start: LatLng, pts: LatLng[]): number {
+  if (pts.length <= 1) return 0;
+
+  // Nearest neighbour from the start.
+  const order: number[] = [];
+  const used = new Array<boolean>(pts.length).fill(false);
+  let cur = start;
+  for (let step = 0; step < pts.length; step++) {
+    let best = -1;
+    let bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      if (used[i]) continue;
+      const d = haversineMetres(cur, pts[i]!);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    used[best] = true;
+    order.push(best);
+    cur = pts[best]!;
+  }
+
+  // 2-opt on an open path. The start is fixed; the end is free, so reversing a
+  // tail segment (j = last) only changes the one edge going into it.
+  const at = (k: number): LatLng => (k < 0 ? start : pts[order[k]!]!);
+  const n = order.length;
+  const EPS = 1e-6;
+  let improved = true;
+  for (let pass = 0; improved && pass < 100; pass++) {
+    improved = false;
+    for (let i = 0; i < n - 1; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const before =
+          haversineMetres(at(i - 1), at(i)) + (j + 1 < n ? haversineMetres(at(j), at(j + 1)) : 0);
+        const after =
+          haversineMetres(at(i - 1), at(j)) + (j + 1 < n ? haversineMetres(at(i), at(j + 1)) : 0);
+        if (after < before - EPS) {
+          order.splice(i, j - i + 1, ...order.slice(i, j + 1).reverse());
+          improved = true;
+        }
+      }
+    }
+  }
+
+  return order[n - 1]!;
+}
+
+/** Drops each point that is within tolM metres of the previously KEPT point. Keeps the first. */
+export function collapseConsecutive<T extends LatLng>(
+  points: T[],
+  tolM: number = STOP_MERGE_M,
+): T[] {
+  const out: T[] = [];
+  for (const p of points) {
+    const last = out[out.length - 1];
+    if (last && haversineMetres(last, p) <= tolM) continue;
+    out.push(p);
+  }
+  return out;
+}
+
+/**
+ * Progress along a planned route. stops in seq order. mine = still assigned to
+ * this route's driver.
+ *
+ * - `delivered` counts every DELIVERED stop; `total` is every stop.
+ * - `nextSeq` is the first stop the driver still owes (mine and not delivered).
+ * - `outOfOrder` holds delivered stops that jumped the queue: some earlier stop
+ *   the driver still owes is not yet delivered. A stop reassigned away
+ *   (`mine: false`) is no longer owed, so it never makes later ones out of order.
+ */
+export function routeProgress(stops: { seq: number; status: string; mine: boolean }[]): {
+  delivered: number;
+  total: number;
+  nextSeq: number | null;
+  outOfOrder: Set<number>;
+} {
+  const sorted = [...stops].sort((a, b) => a.seq - b.seq);
+  let delivered = 0;
+  let nextSeq: number | null = null;
+  const outOfOrder = new Set<number>();
+
+  for (const s of sorted) {
+    if (s.status === 'DELIVERED') {
+      delivered++;
+      if (nextSeq !== null) outOfOrder.add(s.seq);
+    } else if (s.mine && nextSeq === null) {
+      nextSeq = s.seq;
+    }
+  }
+
+  return { delivered, total: stops.length, nextSeq, outOfOrder };
+}
