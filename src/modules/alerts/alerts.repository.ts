@@ -2,6 +2,10 @@
  * Operator alerts — every query. The sweep runs inside one transaction holding
  * a transaction-scoped advisory lock: session locks do not survive the pooler,
  * and a transaction lock releases itself however the sweep ends.
+ *
+ * The snapshot reads consignments, consignment_notes (only to skip orders with
+ * a standing customer cancellation), driver_positions and tracking_events; it
+ * writes only alerts, alert_events and alert_engine_state.
  */
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
@@ -38,12 +42,26 @@ export async function withSweepLock<T>(fn: (db: Db) => Promise<T>): Promise<T | 
 // Snapshot (read-only)
 // ---------------------------------------------------------------------------
 
-/** Orders a rule could care about: not delivered, pickup opening within the lead (however old). */
+/**
+ * A customer cancellation that stands (not withdrawn, not retracted) in the
+ * order's Ops Log. Such an order is out of the sweep's world: it drops from
+ * the candidate sets below, so its open alerts auto-resolve on the next sweep,
+ * and it comes back on its own once the cancellation is reinstated.
+ */
+const NO_STANDING_CANCELLATION = {
+  opsNotes: { none: { kind: 'CANCELLATION', withdrawnAt: null, retractedAt: null } },
+} satisfies Prisma.ConsignmentWhereInput;
+
+/**
+ * Orders a rule could care about: not delivered, pickup opening within the
+ * lead (however old), and not cancelled by the customer in the Ops Log.
+ */
 export function loadOrderCandidates(db: Db, soon: Date) {
   return db.consignment.findMany({
     where: {
       status: { not: 'DELIVERED' },
       pickupAfter: { lte: soon },
+      ...NO_STANDING_CANCELLATION,
     },
     select: {
       id: true,
@@ -56,10 +74,14 @@ export function loadOrderCandidates(db: Db, soon: Date) {
   });
 }
 
-/** Every started job with its driver, most urgent first. */
+/** Every started job with its driver, most urgent first (customer-cancelled ones excluded). */
 export function loadStartedJobs(db: Db) {
   return db.consignment.findMany({
-    where: { status: { in: [...STARTED_STATUSES] }, driverId: { not: null } },
+    where: {
+      status: { in: [...STARTED_STATUSES] },
+      driverId: { not: null },
+      ...NO_STANDING_CANCELLATION,
+    },
     select: { id: true, driverId: true },
     orderBy: [{ deliverBefore: 'asc' }, { id: 'asc' }],
   });

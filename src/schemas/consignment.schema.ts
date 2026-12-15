@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { Priority, TaskType } from '@prisma/client';
+import { MAX_BULK_ASSIGN } from './bulkAssign.schema.js';
 
 /**
  * Every object here is `.strict()`: unknown keys are a 400, not a silent drop.
@@ -221,3 +222,18 @@ const pin = z
 export const distancePreviewSchema = z.object({ from: pin, to: pin }).strict();
 
 export type DistancePreviewInput = z.infer<typeof distancePreviewSchema>;
+
+/**
+ * Bulk unassign: the same bound as bulk assign, for the same reason, and no
+ * driver id, because each order already says whose it was.
+ */
+export const bulkUnassignSchema = z
+  .object({
+    consignmentIds: z
+      .array(z.string().min(1))
+      .min(1, 'Select at least one order')
+      .max(MAX_BULK_ASSIGN, `At most ${MAX_BULK_ASSIGN} orders at a time`),
+  })
+  .strict();
+
+export type BulkUnassignInput = z.infer<typeof bulkUnassignSchema>;

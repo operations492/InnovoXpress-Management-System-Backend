@@ -6,6 +6,7 @@ import { allowOperatorOrAssignedDriver } from '../../middleware/ownership.js';
 import { assignDriverSchema } from '../../schemas/assignment.schema.js';
 import { bulkAssignSchema } from '../../schemas/bulkAssign.schema.js';
 import {
+  bulkUnassignSchema,
   changeStatusSchema,
   consignmentIdParamSchema,
   createConsignmentSchema,
@@ -132,6 +133,14 @@ router.post(
   requireMinRole('operator'),
   validate(bulkAssignSchema),
   controller.assignBulk,
+);
+
+// Bulk unassign — same shape and the same reason to sit before '/:id/...'.
+router.post(
+  '/unassign-bulk',
+  requireMinRole('operator'),
+  validate(bulkUnassignSchema),
+  controller.unassignBulk,
 );
 
 // Feature 2 — driver assignment.

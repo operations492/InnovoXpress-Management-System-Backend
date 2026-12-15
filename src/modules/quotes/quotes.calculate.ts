@@ -15,6 +15,7 @@ import {
 } from './quote.engine.js';
 import * as repo from './quotes.repository.js';
 import {
+  DISCOUNT_KEY,
   NO_MATCH_PREFIX,
   PRECISION,
   SERVICE_PREFIX,
@@ -30,6 +31,7 @@ import {
   sameMoney,
   sameValue,
   waitingTermsText,
+  type ChangeRow,
 } from './quotes.rules.js';
 import {
   SOURCE_DETAIL,
@@ -319,12 +321,59 @@ export interface QuoteCalcResult {
   save: QuoteSaveData;
 }
 
+/** The final side: `total` is the engine's discounted total. */
 const toTotals = (r: PriceQuoteResult): QuoteTotalsDto => ({
   lines: r.lines.map(toCalcLineDto),
   subTotal: r.subTotal,
   taxAmount: r.taxAmount,
+  totalBeforeDiscount: r.totalBeforeDiscount,
+  discountPct: r.discountPct,
+  discountAmount: r.discountAmount,
   total: r.total,
 });
+
+/** The card side is never discounted. */
+const toCardTotals = (r: PriceQuoteResult): QuoteTotalsDto => ({
+  lines: r.lines.map(toCalcLineDto),
+  subTotal: r.subTotal,
+  taxAmount: r.taxAmount,
+  totalBeforeDiscount: r.total,
+  discountPct: 0,
+  discountAmount: 0,
+  total: r.total,
+});
+
+/** Label for the discount's reason and change row (its key is DISCOUNT_KEY). */
+export const DISCOUNT_LABEL = 'Discount %';
+
+/**
+ * Appends the discount's change row to `buildChanges`' list when the quote
+ * carries one: from 0 to the percentage, with the operator's reason, and an
+ * impact of the money it takes off the total (negative, like any change that
+ * makes the job cheaper). A no-op without a discount, or if the row is
+ * already there.
+ */
+export function withDiscountChange(
+  changes: ChangeRow[],
+  calc: QuoteCalcDto,
+  reasons: Record<string, string>,
+): ChangeRow[] {
+  const { discountPct, discountAmount } = calc.final;
+  if (!(discountPct > 0) || changes.some((c) => c.field === 'discountPct')) return changes;
+  return [
+    ...changes,
+    {
+      field: 'discountPct',
+      label: DISCOUNT_LABEL,
+      fromValue: '0',
+      toValue: String(discountPct),
+      reason: (reasons[DISCOUNT_KEY] ?? '').trim(),
+      automatic: false,
+      impact: discountAmount === 0 ? 0 : -discountAmount,
+      sortOrder: changes.length,
+    },
+  ];
+}
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
@@ -523,7 +572,15 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
   const services = [...priced.map(finalEngine), ...(ahPriced && included ? [finalEngine(ahPriced)] : [])];
   const cardServices = [...priced.map(cardEngine), ...(ahPriced && cardIncluded ? [cardEngine(ahPriced)] : [])];
   const finalZeroed = Object.fromEntries(VALUE_FIELDS.map((f) => [f, finalValues[f] ?? 0])) as unknown as QuoteValues;
-  const finalRes = priceQuote({ values: finalZeroed, distanceKm: km, waitMinutes: null, services, taxPct });
+  // The discount comes off the final side only; the card side is never discounted.
+  const finalRes = priceQuote({
+    values: finalZeroed,
+    distanceKm: km,
+    waitMinutes: null,
+    services,
+    taxPct,
+    discountPct: input.discountPct,
+  });
   const cardRes = cardValues
     ? priceQuote({ values: cardValues, distanceKm: km, waitMinutes: null, services: cardServices, taxPct })
     : null;
@@ -596,6 +653,7 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
     taxPct,
     finalTotal: finalRes.total,
     cardTotal: cardRes ? cardRes.total : null,
+    discountPct: finalRes.discountPct,
   });
 
   // 16. Waiting terms
@@ -640,7 +698,7 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
     needsReason: [],
     taxPct,
     currency,
-    card: cardRes ? toTotals(cardRes) : null,
+    card: cardRes ? toCardTotals(cardRes) : null,
     final: toTotals(finalRes),
     waitingTerms,
     blockers,
@@ -648,6 +706,9 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
     warnings,
   };
   dto.needsReason = requiredReasons(dto);
+  if (finalRes.discountPct > 0 && !dto.needsReason.some((r) => r.key === DISCOUNT_KEY)) {
+    dto.needsReason.push({ key: DISCOUNT_KEY, label: DISCOUNT_LABEL });
+  }
 
   const header: QuoteSaveHeader = {
     clientId: client.id,
@@ -717,6 +778,8 @@ export async function calculateQuote(input: CalculateQuoteInput): Promise<QuoteC
     levyAmount: finalRes.levyAmount,
     subTotal: finalRes.subTotal,
     taxAmount: finalRes.taxAmount,
+    discountPct: finalRes.discountPct,
+    discountAmount: finalRes.discountAmount,
     total: finalRes.total,
     inputsKey,
     calcHash,

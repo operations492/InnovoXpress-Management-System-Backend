@@ -1,14 +1,20 @@
 /**
  * The quote pricing engine — pure.
  *
- * This file imports nothing, not even from the app. It is the single formula source for quotes (`priceQuote`,
+ * This file imports only the shared, pure discount helper — nothing that does I/O. It is the single formula source for quotes (`priceQuote`,
  * `changeImpacts`) and for invoice lines priced from a quote (`priceQuotedJob`, `switchSource`, `reapplySources`).
  * Hashing and value-field rules live in `quotes.rules.ts`; everything that reads the database lives elsewhere.
  *
  * Parity: for the same card values, distance, waiting, services and tax, `priceQuote` returns the same amounts as
  * the rate-card path (`quoteRateCard` in rateCards.service.ts) — same `round2`, levy on base + distance + waiting,
  * tax on everything above it, total = round2(sum of lines). Labels and details differ on purpose.
+ *
+ * Discount: a quote may carry a discount % on its TOTAL, taken AFTER tax (`applyDiscount`). It is not a line —
+ * `lines`, `subTotal` and `taxAmount` are exactly what they were without it; only `total` drops, and
+ * `totalBeforeDiscount` keeps the old figure. The card side is never discounted.
  */
+
+import { applyDiscount } from '../../utils/discount.js';
 
 /** Identical to rateCards.service.ts — the card path's rounding. */
 export const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 100) / 100;
@@ -43,6 +49,8 @@ export interface PriceQuoteInput {
   /** display order; After Hour row last when included */
   services: EngineService[];
   taxPct: number;
+  /** % off the total after tax, 0–100; absent / null / 0 = no discount */
+  discountPct?: number | null;
 }
 
 export interface EngineLine {
@@ -62,6 +70,13 @@ export interface PriceQuoteResult {
   levyAmount: number;
   subTotal: number;
   taxAmount: number;
+  /** round2(sum of lines), tax included — what `total` was before discounts existed */
+  totalBeforeDiscount: number;
+  /** the % applied (clamped 0–100), 0 when none */
+  discountPct: number;
+  /** taken off `totalBeforeDiscount`, 2dp */
+  discountAmount: number;
+  /** after the discount */
   total: number;
 }
 
@@ -142,7 +157,23 @@ export function priceQuote(i: PriceQuoteInput): PriceQuoteResult {
   const serviceAmount = round2(sumAmounts(lines.filter((l) => l.kind === 'SERVICE')));
   const total = round2(sumAmounts(lines));
 
-  return { lines, baseAmount, distanceAmount, waitingAmount, serviceAmount, levyAmount, subTotal, taxAmount, total };
+  // 9. Discount — off the total after tax; never a line.
+  const d = applyDiscount(total, i.discountPct);
+
+  return {
+    lines,
+    baseAmount,
+    distanceAmount,
+    waitingAmount,
+    serviceAmount,
+    levyAmount,
+    subTotal,
+    taxAmount,
+    totalBeforeDiscount: total,
+    discountPct: d.discountPct,
+    discountAmount: d.discountAmount,
+    total: d.total,
+  };
 }
 
 // ── Change impacts ───────────────────────────────────────────────────────────

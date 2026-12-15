@@ -44,6 +44,14 @@ const SQL_FILES = [
   'clientSignatureTemplates.sql',
   // Operator alerts (Phase 1). Needs is_ops_user() from map.sql; additive only.
   'alerts.sql',
+  // Discount % on the total (after tax) for quotes and invoices; additive only.
+  'discounts.sql',
+  // Route dispatch: when a planned route was sent to the driver; additive, nullable.
+  'routeDispatch.sql',
+  // Saved route line, last-calculation totals and the sent stop order; additive, nullable.
+  'routeLine.sql',
+  // Ops Log: append-only internal notes per order; needs map_broadcast_task_items() from map.sql; additive only.
+  'consignmentNotes.sql',
 ];
 
 /**

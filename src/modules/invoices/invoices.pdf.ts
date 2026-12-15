@@ -72,8 +72,26 @@ const col = (key: string) => COLS.find((c) => c.key === key)!;
 const money = (n: number) =>
   `$${n.toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-type Invoice = Awaited<ReturnType<typeof service.getInvoice>>;
+/*
+ * The invoice-level discount comes off after tax. `discountAmount` is the money
+ * taken off and `grandTotal` is already the discounted amount payable. Both are
+ * numbers on the service DTO (converted there, like taxTotal); declared here too
+ * so the PDF is typed against them — once the DTO carries them this is a no-op.
+ */
+type Invoice = Awaited<ReturnType<typeof service.getInvoice>> & {
+  discountPct?: number;
+  discountAmount?: number;
+};
 type Line = NonNullable<Invoice['lines']>[number];
+
+/** 10 → "10", 12.5 → "12.5": a percentage with no trailing zeros. */
+const pctText = (n: number) => String(Number(n.toFixed(4)));
+
+/** The discount to print, or null when the invoice has none. */
+function discountOf(inv: Invoice): { pct: number; amount: number } | null {
+  const amount = inv.discountAmount ?? 0;
+  return amount > 0 ? { pct: inv.discountPct ?? 0, amount } : null;
+}
 
 /* ------------------------------------------------------------- helpers */
 
@@ -373,9 +391,11 @@ function totals(doc: PDFKit.PDFDocument, inv: Invoice, y: number): number {
 
   /*
    * The same buckets as the columns, in the same order, so the reader can add
-   * down the page: Base + Services + Levy = Sub total; Sub total + Tax =
-   * Grand total. Levies stay one line per rate, because jobs priced on cards
-   * with different levies cannot share one percentage. Tax is one line, and
+   * down the page: Base + Services + Levy = Sub total; Sub total + Tax −
+   * Discount = Grand total (the discount comes off after tax, and its row is
+   * printed only when there is one). Levies stay one line per rate, because
+   * jobs priced on cards with different levies cannot share one percentage.
+   * Tax is one line, and
    * carries a % only when every job was taxed at the same rate — a job can
    * have its own tax % typed, and printing the invoice's rate beside a total
    * that mixes rates would be false. Each job's breakdown names its own rate.
@@ -392,6 +412,8 @@ function totals(doc: PDFKit.PDFDocument, inv: Invoice, y: number): number {
   rule(doc, lx, cy - 3, RIGHT, 0.5);
   row('Sub total', money(inv.baseTotal + inv.serviceTotal + inv.levyTotal), true);
   row(taxPct === null ? 'Tax' : taxPct > 0 ? `Tax ${taxPct}%` : 'Tax (exempt)', money(inv.taxTotal));
+  const discount = discountOf(inv);
+  if (discount) row(`Discount (${pctText(discount.pct)}%)`, `-${money(discount.amount)}`);
 
   cy += 3;
   rule(doc, lx, cy - 3, RIGHT, 1);
@@ -428,6 +450,10 @@ function remittance(doc: PDFKit.PDFDocument, y: number): number {
 /** Height the remittance block needs, so it is never split across pages. */
 const REMITTANCE_H = 150;
 const TOTALS_H = 130;
+/** One 9pt totals row (size + 5, as `row` in `totals` advances). */
+const TOTALS_ROW_H = 14;
+/** The totals block's height, with room for the Discount row when it prints. */
+const totalsHeight = (inv: Invoice) => TOTALS_H + (discountOf(inv) ? TOTALS_ROW_H : 0);
 
 export function drawInvoice(doc: PDFKit.PDFDocument, inv: Invoice) {
   const rows = inv.lines ?? [];
@@ -455,7 +481,7 @@ export function drawInvoice(doc: PDFKit.PDFDocument, inv: Invoice) {
   // Totals and remittance each stay whole: a Grand total stranded alone at the
   // top of a page, or bank details split over two, is how a payment goes wrong.
   y += 8;
-  if (y + TOTALS_H > PAGE_BOTTOM) y = newPage() + 8;
+  if (y + totalsHeight(inv) > PAGE_BOTTOM) y = newPage() + 8;
   y = totals(doc, inv, y) + 18;
 
   if (y + REMITTANCE_H > PAGE_BOTTOM) {

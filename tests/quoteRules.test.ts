@@ -75,7 +75,7 @@ function calc(over: Partial<QuoteCalcDto> = {}): QuoteCalcDto {
     taxPct: 13,
     currency: 'CAD',
     card: null,
-    final: { lines: [], subTotal: 0, taxAmount: 0, total: 0 },
+    final: { lines: [], subTotal: 0, taxAmount: 0, totalBeforeDiscount: 0, discountPct: 0, discountAmount: 0, total: 0 },
     waitingTerms: { freeMinutes: 50, ratePerMinute: 0.75, text: '' },
     blockers: [],
     complete: true,

@@ -27,6 +27,12 @@ export const listConsignmentsQuerySchema = z
     /** Free text across order no, client ref, sender/receiver name and city. */
     q: z.string().trim().min(1).max(120).optional(),
 
+    /**
+     * Ops Log flag: `open` — an unresolved, unretracted needs-action note;
+     * `cancelled` — a customer cancellation that stands (not withdrawn, not retracted).
+     */
+    opsFlag: z.enum(['open', 'cancelled']).optional(),
+
     page: z.coerce.number().int().min(1).default(1),
     pageSize: z.coerce.number().int().min(1).max(100).default(20),
 

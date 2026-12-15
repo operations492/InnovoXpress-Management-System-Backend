@@ -349,6 +349,8 @@ function toLineDto(
           version: row.quote.version,
           createdAt: row.quote.createdAt,
           createdBy: row.quote.createdByName ?? row.quote.createdByEmail,
+          /** Display only: the quote's own discount never prices the invoice. */
+          discountPct: Number(row.quote.discountPct),
         }
       : null,
     /** Why the saved quote was not used (another customer or service level). */
@@ -473,7 +475,13 @@ function toInvoiceDto(
     serviceTotal: Number(row.serviceTotal),
     levyTotal: Number(row.levyTotal),
     taxTotal: Number(row.taxTotal),
+    /** Net of the invoice discount: what the customer pays. */
     grandTotal: Number(row.grandTotal),
+    /** Invoice-level discount, % off the total after tax. */
+    discountPct: Number(row.discountPct),
+    discountAmount: Number(row.discountAmount),
+    /** The total after tax before the discount: the sum of the lines. */
+    totalBeforeDiscount: round2(Number(row.grandTotal) + Number(row.discountAmount)),
     notes: row.notes,
     createdAt: row.createdAt,
     createdBy: row.createdBy,
@@ -993,10 +1001,14 @@ export async function updateInvoice(id: string, input: UpdateInvoiceInput) {
   const row = await invoiceOr404(id);
   mustBeEditable(row);
   const { billTo, ...rest } = input;
-  await repo.updateInvoice(id, {
+  const data = {
     ...rest,
     ...(billTo !== undefined ? billToColumns(billTo) : {}),
-  });
+  };
+  // A new discount moves the headline total: save it and recompute grandTotal
+  // and discountAmount in one transaction, so the two never disagree.
+  if (input.discountPct !== undefined) await repo.updateInvoiceAndRefreshTotals(id, data);
+  else await repo.updateInvoice(id, data);
   return detailDto(id);
 }
 

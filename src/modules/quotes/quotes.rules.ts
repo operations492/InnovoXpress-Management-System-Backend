@@ -39,6 +39,9 @@ export const VALUE_LABELS: Record<QuoteValueField, string> = {
 
 export const AFTER_HOURS_KEY = 'afterHours';
 export const AFTER_HOURS_LABEL = 'After Hour Charge';
+/** The reason key for a discount % on the quote's total (after tax). */
+export const DISCOUNT_KEY = 'discount';
+export const DISCOUNT_LABEL = 'Discount %';
 export const NO_MATCH_PREFIX = 'No matching rate card — ';
 export const SERVICE_PREFIX = 'service:';
 
@@ -186,41 +189,49 @@ export interface CalcHashParts {
   taxPct: number;
   finalTotal: number;
   cardTotal: number | null;
+  /** Discount % off the final total. Hashed only when > 0, so a hash without one is unchanged. */
+  discountPct?: number | null;
 }
 
 export function calcHashOf(p: CalcHashParts): string {
-  return sha256(
-    JSON.stringify([
-      'c1',
-      p.inputsKey,
-      p.afterHoursIncluded,
-      p.distanceKm,
-      p.distanceSource,
-      p.matchStatus,
-      p.matchReason,
-      p.rateCardId,
-      p.routeRateId,
-      p.zoneId,
-      p.card,
-      p.final,
-      p.services,
-      p.taxPct,
-      p.finalTotal,
-      p.cardTotal,
-    ]),
-  );
+  const parts: unknown[] = [
+    'c1',
+    p.inputsKey,
+    p.afterHoursIncluded,
+    p.distanceKm,
+    p.distanceSource,
+    p.matchStatus,
+    p.matchReason,
+    p.rateCardId,
+    p.routeRateId,
+    p.zoneId,
+    p.card,
+    p.final,
+    p.services,
+    p.taxPct,
+    p.finalTotal,
+    p.cardTotal,
+  ];
+  // Appended last and only when set, so every hash minted before discounts existed still matches.
+  const discountPct = p.discountPct ?? 0;
+  if (discountPct > 0) parts.push(`d:${discountPct.toFixed(2)}`);
+  return sha256(JSON.stringify(parts));
 }
 
 /* -------------------------------------------------------------- reasons */
 
 const serviceKey = (id: string | null): string => `${SERVICE_PREFIX}${id ?? ''}`;
 
+/** The discount % off the final total (after tax); the card side never has one. */
+const discountOf = (calc: QuoteCalcDto): number => calc.final.discountPct ?? 0;
+
 /**
  * Changes needing a typed reason: MATCHED value fields that differ; any
  * service whose price ≠ cardPrice; 'afterHours' when !lockedOn && suggested
  * !== null && included !== suggested (a charge ticked on the order is the card
- * rule, not the operator's deviation, and the switch is disabled). NO_MATCH
- * carriage values + levy are NOT in it.
+ * rule, not the operator's deviation, and the switch is disabled); 'discount'
+ * whenever a discount > 0 is given, MATCHED or not (the card never discounts).
+ * NO_MATCH carriage values + levy are NOT in it.
  */
 export function requiredReasons(calc: QuoteCalcDto): { key: string; label: string }[] {
   const out: { key: string; label: string }[] = [];
@@ -236,6 +247,7 @@ export function requiredReasons(calc: QuoteCalcDto): { key: string; label: strin
   if (!ah.lockedOn && ah.suggested !== null && ah.included !== ah.suggested) {
     out.push({ key: AFTER_HOURS_KEY, label: AFTER_HOURS_LABEL });
   }
+  if (discountOf(calc) > 0) out.push({ key: DISCOUNT_KEY, label: DISCOUNT_LABEL });
   return out;
 }
 
@@ -310,7 +322,8 @@ function typedChange(
  * impact from changeImpacts). NO_MATCH: base, freeKm, ratePerKm,
  * freeWaitMinutes, waitRatePerMinute always + levyPct when > 0, each
  * { fromValue: null, automatic: true, reason: autoReason, impact: null };
- * plus typed rows for services/afterHours.
+ * plus typed rows for services/afterHours. The discount's row is NOT built
+ * here: `withDiscountChange` (quotes.calculate.ts) appends it.
  */
 export function buildChanges(
   calc: QuoteCalcDto,
@@ -335,6 +348,7 @@ export function buildChanges(
     }
   }
   for (const r of requiredReasons(calc)) {
+    if (r.key === DISCOUNT_KEY) continue; // withDiscountChange owns this row
     const impact = calc.match.status === 'MATCHED' ? (impacts[r.key] ?? null) : null;
     rows.push(typedChange(calc, r.key, r.label, (reasons[r.key] ?? '').trim(), impact));
   }

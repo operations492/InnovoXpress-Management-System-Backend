@@ -26,6 +26,7 @@ import alertRoutes from './modules/alerts/alerts.routes.js';
 import quoteRoutes from './modules/quotes/quotes.routes.js';
 import consignmentQuoteRoutes from './modules/quotes/consignmentQuotes.routes.js';
 import quoteReportRoutes from './modules/quotes/quoteReports.routes.js';
+import consignmentNoteRoutes from './modules/consignmentNotes/consignmentNotes.routes.js';
 
 const app = express();
 
@@ -59,6 +60,7 @@ app.use('/api/rate-cards', rateCardRoutes);
 app.use('/api/invoices', invoiceRoutes);
 app.use('/api/quotes', quoteRoutes);
 app.use('/api/quote-reports', quoteReportRoutes);
+app.use('/api/consignments/:id/notes', consignmentNoteRoutes); // before /api/consignments
 app.use('/api/consignments/:id/quotes', consignmentQuoteRoutes); // before /api/consignments
 app.use('/api/consignments', consignmentRoutes);
 app.use('/api/drivers', driverRoutes);
