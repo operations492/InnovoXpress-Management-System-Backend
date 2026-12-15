@@ -871,9 +871,16 @@ model Route {
   sequenceSource SequenceSource @default(OPTIMISED)
   optimisedAt    DateTime?
 
-  /// Totals as computed when the sequence was last saved. Recomputed on read.
+  /// Totals of the last calculation (see calculatedVersion).
   plannedDistanceM Float?
   plannedDurationS Float?
+
+  /// The `version` the stored line and totals were calculated for, and when.
+  /// Applied by routeLine.sql.
+  calculatedVersion Int?
+  calculatedAt      DateTime?
+  /// `[[lat,lng],...]` of the last calculation.
+  plannedLine       Json?
 
   createdById String?
   /// Idempotency: a double-tapped Save must not create two routes.
@@ -884,6 +891,8 @@ model Route {
   sentAt      DateTime?
   sentById    String?
   sentVersion Int?
+  /// `[{consignmentId,lat,lng}]` in the order last sent.
+  sentStops   Json?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

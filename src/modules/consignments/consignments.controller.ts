@@ -72,6 +72,11 @@ export const assignBulk = asyncHandler(async (req, res) => {
   res.status(200).json(await service.assignDriverBulk(req.body, actorOf(req)));
 });
 
+export const unassignBulk = asyncHandler(async (req, res) => {
+  // 200 for the same reason as assignBulk: partial success is a body to read.
+  res.status(200).json(await service.unassignDriverBulk(req.body, actorOf(req)));
+});
+
 export const assign = asyncHandler(async (req, res) => {
   const updated = await service.assignDriver(idOf(req), req.body, actorOf(req));
   res.status(200).json(updated);

@@ -39,7 +39,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Area | What exists |
 |---|---|
 | Orders | Create, list, read, edit (while not yet moving), change client, change service level, keyed item editing |
-| Assignment | Assign, swap, unassign, bulk assign with partial success; off-shift drivers refused |
+| Assignment | Assign, swap, unassign (`ASSIGNED` only), bulk assign and bulk unassign (`POST /unassign-bulk`) with partial success; off-shift drivers refused; the previous driver gets a `task-removed` push (grouped per driver in bulk) and the order auto-drops from their planned route |
 | Lifecycle | Eight states, forward only; the two "goods changed hands" states reachable only by uploading proof |
 | Proof of delivery | Photo + signature per leg, magic-byte checked, in private Supabase Storage, idempotent retries, admin replace |
 | Release letter | Optional document per order (PDF or image), uploaded by operators, readable by the assigned driver on a signed link |
@@ -49,7 +49,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
-| Planned routes | One active plan per driver; sequence stored, line regenerated; reorder with optimistic locking; optimise preview; ordered one-way (no End → local NN + 2-opt picks the last stop, then one Google call with `fixedEnd`), toll-free and traffic-aware; drop pins within 15 m merge into one stop and > 25 merged stops is a 400 before any Google call; remove one stop; Draft → **Sent** (`POST /:id/send`) with driver pushes; driver reads `GET /api/routes/me`. Console **Assign & route** bulk-assigns, then routes |
+| Planned routes | One active plan per driver; sequence and line saved, reads never call Google (`POST /:id/recalculate` redraws); reorder with optimistic locking; optimise preview; ordered one-way (no End → local NN + 2-opt picks the last stop, then one Google call with `fixedEnd`), toll-free and traffic-aware; drop pins within 15 m merge into one stop and > 25 merged stops is a 400 before any Google call; remove one stop; Draft → **Sent** (`POST /:id/send`, again to **Resend** after changes) with driver pushes; driver reads the last-sent order from `GET /api/routes/me`; unassigned or swapped orders auto-drop. Console **Assign & route** bulk-assigns, then routes |
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
 | Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
@@ -213,8 +213,9 @@ Cross-module imports that exist and are tolerated: `locations.service → driver
 `routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
 order's billable distance is measured once, when it is logged),
 `documents.service → pod.storage` (the POD report embeds proof files; a second Supabase download
-helper aimed at the same bucket would be worse), `consignments.repository` has its own
-`findDriverById`. Do not add more.
+helper aimed at the same bucket would be worse), `consignments.service → routes.service`
+(`dropStopsForOrders`, so an unassigned or swapped order leaves its old driver's plan),
+`consignments.repository` has its own `findDriverById`. Do not add more.
 
 **Request pipeline** (`src/app.ts`): CORS allowlist from `CORS_ORIGINS` (open in test) → JSON body limit
 1 MB → `GET /health` (runs `SELECT 1`) → the nine routers → `notFound` → `errorHandler`. Every error leaves
@@ -320,13 +321,22 @@ logged.
   "where now" from that history once made liveness depend on movement — a parked courier vanished.)
   `reset_driver_shifts()` takes its last fix from `driver_positions`, and the POD coordinate snapshot
   is copied from the same live row, so neither lost anything.
-- **A planned route is a plan.** It records an intended visiting order and gates nothing. The
-  **sequence is stored; the line never is** — geometry comes from the engine on every read, now behind a TTL cache because the engine is metered. **The computer
-  suggests, the operator decides**: optimise is a preview until the operator saves the order.
+- **A planned route is a plan.** It records an intended visiting order and gates nothing. **The line
+  is saved and reads never call Google** (`routes.calculatedVersion` / `calculatedAt` / `plannedLine`,
+  `routeLine.sql`): only create, `POST /:id/recalculate { version }` (409 stale, 503 engine down) and a
+  reorder with `recalculate: true` (the optimise Apply) draw it. Once `version` moves past
+  `calculatedVersion` — a reorder, a × remove, an auto-drop — the read shows straight segments,
+  `accurate: false` and the last calculated km/time. **The computer suggests, the operator decides**:
+  optimise is a preview until the operator saves the order. **Auto-drop**: after any unassign or driver
+  swap, `routes.service.dropStopsForOrders` takes the stop off the old driver's ACTIVE route (renumber,
+  `version` +1, SUPERSEDED if empty; no push, no Google call, never throws).
   A route is a **Draft** until sent (`routes.sentAt` / `sentById` / `sentVersion`, `routeDispatch.sql`;
-  old routes read as Draft). Only a **Sent** ACTIVE route reaches the driver, via `GET /api/routes/me`
-  (`requireDriver`, mounted before the operator gate; no Google call because the phone polls it; only
-  stops still assigned to them). Sending still enforces no order on the server.
+  old routes read as Draft). **Resending is manual**: reorders and removals push nothing; `POST /:id/send`
+  stores the `sentStops` snapshot and pushes `route-assigned` the first time, `route-updated` on a
+  resend. The driver reads only the last sent order via `GET /api/routes/me` (`requireDriver`, mounted
+  before the operator gate; no Google call because the phone polls it): the snapshot minus orders no
+  longer assigned to them, renumbered, `version = sentVersion`. Sending still enforces no order on the
+  server.
 - **Realtime is an invalidation, never data.** `dispatch:tasks` carries `{ id, op }` only. Realtime caches
   channel authorization for the life of a socket, so nothing worth stealing may ever ride a shared topic.
   The one exception is `dispatch:drivers`, which carries the full position because a refetch per ping
@@ -369,7 +379,7 @@ logged.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
   ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
-  → discounts.sql → routeDispatch.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
+  → discounts.sql → routeDispatch.sql → routeLine.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
   constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the
   Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code

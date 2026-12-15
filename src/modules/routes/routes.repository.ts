@@ -3,31 +3,32 @@ import { prisma } from '../../config/prisma.js';
 
 /** All Prisma access for planned routes. */
 
+/** What a stop shows about its order — shared by the console's stops and the phone's snapshot. */
+const stopConsignmentSelect = {
+  id: true,
+  orderNo: true,
+  status: true,
+  driverId: true,
+  priority: true,
+  receiverName: true,
+  receiverLine1: true,
+  receiverProvince: true,
+  receiverCity: true,
+  receiverLat: true,
+  receiverLng: true,
+  pickupAfter: true,
+  pickupBefore: true,
+  deliverAfter: true,
+  deliverBefore: true,
+} satisfies Prisma.ConsignmentSelect;
+
 const stopSelect = {
   id: true,
   consignmentId: true,
   seq: true,
   plannedLat: true,
   plannedLng: true,
-  consignment: {
-    select: {
-      id: true,
-      orderNo: true,
-      status: true,
-      driverId: true,
-      priority: true,
-      receiverName: true,
-      receiverLine1: true,
-      receiverProvince: true,
-      receiverCity: true,
-      receiverLat: true,
-      receiverLng: true,
-      pickupAfter: true,
-      pickupBefore: true,
-      deliverAfter: true,
-      deliverBefore: true,
-    },
-  },
+  consignment: { select: stopConsignmentSelect },
 } satisfies Prisma.RouteStopSelect;
 
 const routeSelect = {
@@ -45,12 +46,16 @@ const routeSelect = {
   optimisedAt: true,
   plannedDistanceM: true,
   plannedDurationS: true,
+  calculatedVersion: true,
+  calculatedAt: true,
+  plannedLine: true,
   createdById: true,
   createdAt: true,
   updatedAt: true,
   sentAt: true,
   sentById: true,
   sentVersion: true,
+  sentStops: true,
   driver: { select: { id: true, name: true, code: true, mapColorIndex: true } },
   stops: { select: stopSelect, orderBy: { seq: 'asc' } },
 } satisfies Prisma.RouteSelect;
@@ -85,8 +90,11 @@ export function findById(routeId: string) {
  * Null when the route is missing or no longer ACTIVE.
  *
  * The guarded UPDATE comes first because it both checks ACTIVE and takes the row
- * lock, so a reorder racing this Send waits for it — the version read next is
- * exactly the version that was sent.
+ * lock, so a reorder racing this Send waits for it — the version and stops read
+ * next are exactly what was sent.
+ *
+ * `sentStops` is the order the phone keeps until the next Send: the stops in seq
+ * order with the pins the plan put them at. Later edits change the live stops only.
  */
 export async function markSent(routeId: string, userId: string) {
   return prisma.$transaction(async (tx) => {
@@ -100,11 +108,34 @@ export async function markSent(routeId: string, userId: string) {
       where: { id: routeId },
       select: { version: true },
     });
+    const stops = await tx.routeStop.findMany({
+      where: { routeId },
+      orderBy: { seq: 'asc' },
+      select: { consignmentId: true, plannedLat: true, plannedLng: true },
+    });
     return tx.route.update({
       where: { id: routeId },
-      data: { sentVersion: version },
+      data: {
+        sentVersion: version,
+        sentStops: stops.map((s) => ({
+          consignmentId: s.consignmentId,
+          lat: s.plannedLat,
+          lng: s.plannedLng,
+        })),
+      },
       select: routeSelect,
     });
+  });
+}
+
+/**
+ * The orders behind a Sent snapshot, with the same fields a stop carries, so the
+ * phone sees each order's status and owner as they are now.
+ */
+export function findConsignmentsForSnapshot(ids: string[]) {
+  return prisma.consignment.findMany({
+    where: { id: { in: ids } },
+    select: stopConsignmentSelect,
   });
 }
 
@@ -294,13 +325,121 @@ export async function removeStop(
   }
 }
 
-/** Store recomputed totals. Cosmetic — the read path recomputes them anyway. */
-export function setPlannedTotals(routeId: string, distanceM: number, durationS: number) {
-  return prisma.route.update({
-    where: { id: routeId },
-    data: { plannedDistanceM: distanceM, plannedDurationS: durationS },
-    select: { id: true },
+/**
+ * Store a road calculation: the line, its totals, and the version they belong to.
+ *
+ * Guarded on the version it was calculated for, so a calculation that finishes
+ * after someone reordered the stops is thrown away instead of stamping a line
+ * through the old order onto the new one. Returns the rows written (0 or 1).
+ */
+export async function saveCalculation(
+  routeId: string,
+  version: number,
+  line: [number, number][],
+  distanceM: number | null,
+  durationS: number | null,
+): Promise<number> {
+  const res = await prisma.route.updateMany({
+    where: { id: routeId, version, status: 'ACTIVE' },
+    data: {
+      plannedLine: line,
+      plannedDistanceM: distanceM,
+      plannedDurationS: durationS,
+      calculatedVersion: version,
+      calculatedAt: new Date(),
+    },
   });
+  return res.count;
+}
+
+/** Thrown inside a drop transaction purely to roll back its version bump. */
+class NothingToDrop extends Error {}
+
+/**
+ * Take orders off the ACTIVE plans they no longer belong to — called after an
+ * unassign or a re-assign. A stop goes only when its order's current driver is not
+ * the route's driver; an order still with the same driver keeps its place.
+ *
+ * One transaction per route: bump the version (which takes the row lock and checks
+ * ACTIVE), re-check which stops still qualify under that lock, delete them, close
+ * the numbering 1..n as `removeStop` does, and retire the plan if nothing is left
+ * on it. Returns the ids of the routes that changed.
+ */
+export async function dropStopsForOrders(ids: string[]): Promise<string[]> {
+  if (ids.length === 0) return [];
+
+  const candidates = await prisma.routeStop.findMany({
+    where: { consignmentId: { in: ids }, route: { status: 'ACTIVE' } },
+    select: {
+      routeId: true,
+      consignmentId: true,
+      route: { select: { driverId: true } },
+      consignment: { select: { driverId: true } },
+    },
+  });
+
+  const byRoute = new Map<string, string[]>();
+  for (const s of candidates) {
+    // Unassigned (null) never equals the route's driver, so it is dropped too.
+    if (s.consignment.driverId === s.route.driverId) continue;
+    const list = byRoute.get(s.routeId);
+    if (list) list.push(s.consignmentId);
+    else byRoute.set(s.routeId, [s.consignmentId]);
+  }
+
+  const affected: string[] = [];
+  for (const [routeId, consignmentIds] of byRoute) {
+    try {
+      const changed = await prisma.$transaction(async (tx) => {
+        const bumped = await tx.route.updateMany({
+          where: { id: routeId, status: 'ACTIVE' },
+          data: { version: { increment: 1 } },
+        });
+        if (bumped.count === 0) return false;
+
+        const { driverId } = await tx.route.findUniqueOrThrow({
+          where: { id: routeId },
+          select: { driverId: true },
+        });
+        const still = await tx.routeStop.findMany({
+          where: { routeId, consignmentId: { in: consignmentIds } },
+          select: { consignmentId: true, consignment: { select: { driverId: true } } },
+        });
+        const drop = still
+          .filter((s) => s.consignment.driverId !== driverId)
+          .map((s) => s.consignmentId);
+        if (drop.length === 0) throw new NothingToDrop();
+
+        await tx.routeStop.deleteMany({ where: { routeId, consignmentId: { in: drop } } });
+
+        const remaining = await tx.routeStop.findMany({
+          where: { routeId },
+          orderBy: { seq: 'asc' },
+          select: { consignmentId: true, seq: true },
+        });
+        for (let i = 0; i < remaining.length; i += 1) {
+          if (remaining[i].seq === i + 1) continue;
+          await tx.routeStop.updateMany({
+            where: { routeId, consignmentId: remaining[i].consignmentId },
+            data: { seq: i + 1 },
+          });
+        }
+
+        // An empty plan is no plan: retire it as clearing a route does.
+        if (remaining.length === 0) {
+          await tx.route.update({ where: { id: routeId }, data: { status: 'SUPERSEDED' } });
+        }
+        return true;
+      });
+      if (changed) affected.push(routeId);
+    } catch (err) {
+      if (err instanceof NothingToDrop) continue;
+      // One route failing (its own transaction rolled back) must not strand the rest.
+      console.warn(`[routes] Could not drop stops from route ${routeId}:`, err);
+      continue;
+    }
+  }
+  return affected;
 }
 
 export function closeActiveForDriver(driverId: string) {

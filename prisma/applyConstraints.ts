@@ -44,6 +44,8 @@ const SQL_FILES = [
   'discounts.sql',
   // Route dispatch: when a planned route was sent to the driver; additive, nullable.
   'routeDispatch.sql',
+  // Saved route line, last-calculation totals and the sent stop order; additive, nullable.
+  'routeLine.sql',
 ];
 
 /**

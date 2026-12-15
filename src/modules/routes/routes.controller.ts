@@ -2,7 +2,11 @@ import type { Request } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/httpError.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
-import type { CreateRouteInput, ReorderRouteInput } from '../../schemas/route.schema.js';
+import type {
+  CreateRouteInput,
+  RecalculateInput,
+  ReorderRouteInput,
+} from '../../schemas/route.schema.js';
 import * as service from './routes.service.js';
 
 function actorId(req: Request): string {
@@ -35,6 +39,12 @@ export const forDriver = asyncHandler(async (req, res) => {
 
 export const reorder = asyncHandler(async (req, res) => {
   res.status(200).json(await service.reorder(routeIdOf(req), req.body as ReorderRouteInput));
+});
+
+/** The explicit, billed re-ask of Google for the saved order. Bare DTO, like `reorder`. */
+export const recalculate = asyncHandler(async (req, res) => {
+  const { version } = req.body as RecalculateInput;
+  res.status(200).json(await service.recalculate(routeIdOf(req), version));
 });
 
 export const optimise = asyncHandler(async (req, res) => {

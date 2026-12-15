@@ -137,3 +137,34 @@ export function routeProgress(stops: { seq: number; status: string; mine: boolea
 
   return { delivered, total: stops.length, nextSeq, outOfOrder };
 }
+
+/**
+ * The stand-in line drawn when no road calculation matches the current order:
+ * start, the stops (one point per doorstep, as the engine would be sent them),
+ * then the end when there is one. `[lat, lng]` pairs, like the engine's line.
+ */
+export function straightLine(
+  start: LatLng,
+  stops: LatLng[],
+  end?: LatLng | null,
+): [number, number][] {
+  return [
+    [start.lat, start.lng],
+    ...collapseConsecutive(stops).map((p): [number, number] => [p.lat, p.lng]),
+    ...(end ? [[end.lat, end.lng] as [number, number]] : []),
+  ];
+}
+
+/**
+ * Whether the saved line and totals were calculated for the order as it stands:
+ * the calculation's version is the route's version, and there is a line to draw.
+ */
+export function isAccurate(r: {
+  version: number;
+  calculatedVersion: number | null;
+  plannedLine: unknown;
+}): boolean {
+  return (
+    r.calculatedVersion === r.version && Array.isArray(r.plannedLine) && r.plannedLine.length > 0
+  );
+}

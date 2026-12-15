@@ -50,6 +50,19 @@ export const reorderRouteSchema = z
     consignmentIds: z.array(z.string().min(1)).min(2),
     /** The version the client was looking at. Mismatch is a 409, not a silent win. */
     version: z.coerce.number().int().min(1),
+    /** Also re-ask Google for the line and timings of the new order. Absent = keep the stored ones. */
+    recalculate: z.boolean().optional(),
+  })
+  .strict();
+
+/**
+ * POST /api/routes/:id/recalculate — the one explicit, billed call to Google for a
+ * saved route. Reads never call the engine; this does, on the operator's say-so.
+ */
+export const recalculateSchema = z
+  .object({
+    /** The version the client was looking at; a mismatch is a 409, as for a reorder. */
+    version: z.number().int().min(1),
   })
   .strict();
 
@@ -68,3 +81,4 @@ export const removeStopQuerySchema = z
 
 export type CreateRouteInput = z.infer<typeof createRouteSchema>;
 export type ReorderRouteInput = z.infer<typeof reorderRouteSchema>;
+export type RecalculateInput = z.infer<typeof recalculateSchema>;

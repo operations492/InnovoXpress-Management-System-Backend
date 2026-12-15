@@ -7,6 +7,7 @@ import { canTransition, isEditable } from '../../constants/statusFlow.js';
 import type { AssignDriverInput } from '../../schemas/assignment.schema.js';
 import type { BulkAssignInput } from '../../schemas/bulkAssign.schema.js';
 import type {
+  BulkUnassignInput,
   ChangeStatusInput,
   CreateConsignmentInput,
   ItemInput,
@@ -17,6 +18,9 @@ import { sendPush } from '../../utils/push.js';
 import { businessToday } from '../../utils/businessTime.js';
 import * as repo from './consignments.repository.js';
 import { refreshBillableDistance } from './consignments.distance.js';
+// The one link into `routes`: an order that leaves a driver must leave their
+// planned route too. It never throws, so it cannot fail an (un)assignment.
+import { dropStopsForOrders } from '../routes/routes.service.js';
 
 export interface Actor {
   id: string;
@@ -461,10 +465,11 @@ export async function changeStatus(
  * fine. An all-or-nothing transaction here would mean an operator repeatedly
  * deselecting one offender to get anything done.
  *
- * So each order goes through the SAME `assignDriver` path as a single assignment —
- * identical rules, identical tracking events, identical conflict handling — and its
- * failure is collected rather than thrown. The response then names every order that
- * did not make it and why, because "3 of 50 failed" is useless on its own.
+ * So each order goes through the SAME commit as a single assignment
+ * (`commitAssignment`) — identical rules, identical tracking events, identical
+ * conflict handling — and its failure is collected rather than thrown. The response
+ * then names every order that did not make it and why, because "3 of 50 failed" is
+ * useless on its own.
  *
  * Sequential on purpose. Fifty parallel transactions against the same driver row
  * would serialise in the database anyway, and would make the failure report
@@ -479,37 +484,52 @@ export async function assignDriverBulk(input: BulkAssignInput, actor: Actor) {
   const orderNoOf = new Map(known.map((c) => [c.id, c.orderNo]));
 
   const assigned: string[] = [];
-  const failed: { id: string; orderNo: string | null; code: string; message: string }[] = [];
+  const failed: BulkFailure[] = [];
+  // Swapped orders, grouped by the driver who lost them.
+  const removed = new Map<string, RemovedJobs>();
 
-  for (const id of ids) {
-    try {
-      // `false` — one summary is sent below instead of one buzz per order.
-      const updated = await assignDriver(
-        id,
-        { driverId: input.driverId, note: input.note },
-        actor,
-        false,
-      );
-      assigned.push(updated.id);
-    } catch (err) {
-      if (!(err instanceof AppError)) throw err;
-      failed.push({
-        id,
-        orderNo: orderNoOf.get(id) ?? null,
-        code: err.code,
-        message: err.message,
-      });
+  try {
+    for (const id of ids) {
+      try {
+        // The bare commit: pushes and route clean-up go out once, below, instead of
+        // once per order.
+        const { order, previousDriverId } = await commitAssignment(
+          id,
+          { driverId: input.driverId, note: input.note },
+          actor,
+        );
+        assigned.push(order.id);
+        if (previousDriverId && previousDriverId !== input.driverId) {
+          noteRemoved(removed, previousDriverId, order.orderNo, order.id);
+        }
+      } catch (err) {
+        if (!(err instanceof AppError)) throw err;
+        failed.push({
+          id,
+          orderNo: orderNoOf.get(id) ?? null,
+          code: err.code,
+          message: err.message,
+        });
+      }
     }
-  }
+  } finally {
+    // Each order above committed on its own, so even an unexpected error part-way
+    // must not leave the ones already moved on their old driver's planned route.
+    const swapped = [...removed.values()].flatMap((jobs) => jobs.ids);
+    if (swapped.length > 0) await dropStopsForOrders(swapped);
 
-  /*
-   * One notification for the whole batch, and only if something actually landed.
-   *
-   * A dispatcher assigning twelve orders is a single decision from the driver's
-   * point of view, and twelve buzzes in a row is how a driver learns to swipe
-   * the app's notifications away without reading them.
-   */
-  if (assigned.length > 0) void notifyAssignedBulk(input.driverId, assigned.length);
+    /*
+     * One notification for the whole batch, and only if something actually landed.
+     * In the finally too, so whatever committed before an unexpected error is told.
+     *
+     * A dispatcher assigning twelve orders is a single decision from the driver's
+     * point of view, and twelve buzzes in a row is how a driver learns to swipe
+     * the app's notifications away without reading them. The same goes for every
+     * driver whose orders this batch took away: one message each.
+     */
+    if (assigned.length > 0) void notifyAssignedBulk(input.driverId, assigned.length);
+    if (removed.size > 0) notifyRemovedJobs(removed);
+  }
 
   return {
     driverId: input.driverId,
@@ -553,21 +573,85 @@ async function notifyAssigned(driverId: string, orderNo: string, consignmentId: 
  * it is reassigned, so opening it answers 403 and the list simply shows one job
  * fewer, with nothing to say which.
  *
- * No `taskId`: there is no longer a record this driver may open, so the tap
- * lands on their work list rather than on a screen that would 403.
+ * `taskIds`, never `taskId`: there is no longer a record this driver may open, so
+ * the tap lands on their work list rather than on a screen that would 403. The ids
+ * only tell the app which rows to drop.
  */
-async function notifyUnassigned(driverId: string, orderNo: string) {
+function notifyUnassigned(driverId: string, orderNo: string, consignmentId: string) {
+  return notifyUnassignedBulk(driverId, [orderNo], [consignmentId]);
+}
+
+/**
+ * Serialised `taskIds` above this many bytes are left out of a push. Expo and APNs
+ * cap the whole message at 4KB, and a bulk unassign may take up to 200 orders off
+ * one driver; without the ids the app simply refetches its list.
+ */
+const PUSH_TASK_IDS_BUDGET = 2_500;
+
+/**
+ * The batch counterpart of `notifyUnassigned` — one message per driver, whatever
+ * the count, for the same reason as `notifyAssignedBulk`. Fire-and-forget.
+ */
+async function notifyUnassignedBulk(driverId: string, orderNos: string[], ids: string[]) {
+  if (ids.length === 0) return;
   const token = await repo.findDriverPushToken(driverId);
   if (!token) return;
+
+  const n = orderNos.length;
+  // `PushMessage.data` is typed string-to-string, but Expo delivers the JSON object
+  // exactly as sent, arrays included.
+  const data = {
+    kind: 'task-removed',
+    ...(JSON.stringify(ids).length <= PUSH_TASK_IDS_BUDGET ? { taskIds: ids } : {}),
+  } as unknown as Record<string, string>;
 
   await sendPush([
     {
       to: token,
-      title: 'Job removed from your run',
-      body: `${orderNo} is no longer yours. Check your jobs before you set off.`,
-      data: { kind: 'task-removed' },
+      title: n === 1 ? 'Job removed from your run' : `${n} jobs removed from your run`,
+      body:
+        n === 1
+          ? `${orderNos[0]} is no longer yours. Check your jobs before you set off.`
+          : 'Open the app to see your updated run.',
+      data,
     },
   ]);
+}
+
+/** One row of a bulk response that did not go through, and why. */
+interface BulkFailure {
+  id: string;
+  orderNo: string | null;
+  code: string;
+  message: string;
+}
+
+/** Orders a batch took off one driver's run, kept for a single push. */
+interface RemovedJobs {
+  orderNos: string[];
+  ids: string[];
+}
+
+function noteRemoved(
+  removed: Map<string, RemovedJobs>,
+  driverId: string,
+  orderNo: string,
+  id: string,
+) {
+  const jobs = removed.get(driverId);
+  if (jobs) {
+    jobs.orderNos.push(orderNo);
+    jobs.ids.push(id);
+  } else {
+    removed.set(driverId, { orderNos: [orderNo], ids: [id] });
+  }
+}
+
+/** One push per driver who lost work in a batch. */
+function notifyRemovedJobs(removed: Map<string, RemovedJobs>) {
+  for (const [driverId, jobs] of removed) {
+    void notifyUnassignedBulk(driverId, jobs.orderNos, jobs.ids);
+  }
 }
 
 export async function assignDriver(
@@ -575,14 +659,35 @@ export async function assignDriver(
   input: AssignDriverInput,
   actor: Actor,
   /**
-   * False when this is one row of a bulk assign.
+   * False when the caller sends its own summary instead.
    *
-   * `assignDriverBulk` calls straight through here in a loop, so notifying from
-   * inside would buzz a driver ten times for one action by a dispatcher. The
-   * bulk path silences these and sends a single summary instead.
+   * Notifying per order from a loop would buzz a driver ten times for one action
+   * by a dispatcher. (`assignDriverBulk` goes through `commitAssignment` directly,
+   * because it also needs to know whose run each order left.)
    */
   notify = true,
 ) {
+  const { order, previousDriverId } = await commitAssignment(consignmentId, input, actor);
+
+  if (notify) {
+    void notifyAssigned(input.driverId, order.orderNo, consignmentId);
+    // A swap is two events, not one. The driver losing the job needs telling at
+    // least as much as the one gaining it.
+    if (previousDriverId) void notifyUnassigned(previousDriverId, order.orderNo, consignmentId);
+  }
+
+  // Not a notification but state: a swapped order leaves the old driver's plan too.
+  if (previousDriverId) await dropStopsForOrders([consignmentId]);
+
+  return order;
+}
+
+/**
+ * Everything an assignment changes, up to and including the commit, and nothing
+ * that tells anyone about it. `previousDriverId` is set exactly when this was a
+ * swap.
+ */
+async function commitAssignment(consignmentId: string, input: AssignDriverInput, actor: Actor) {
   const existing = await repo.findForUpdate(consignmentId);
   if (!existing) throw AppError.notFound('Consignment not found');
 
@@ -651,20 +756,78 @@ export async function assignDriver(
     conflictMessage: 'The order changed while you were assigning it, please retry',
   });
 
-  const assigned = await getConsignment(consignmentId);
-
-  if (notify) {
-    void notifyAssigned(driver.id, assigned.orderNo, consignmentId);
-    // A swap is two events, not one. The driver losing the job needs telling at
-    // least as much as the one gaining it.
-    if (previousDriver) void notifyUnassigned(previousDriver.id, assigned.orderNo);
-  }
-
-  return assigned;
+  const order = await getConsignment(consignmentId);
+  return { order, previousDriverId: existing.driverId };
 }
 
 /** Detach the driver and return the order to the dispatcher's queue. */
-export async function unassignDriver(consignmentId: string, actor: Actor) {
+export async function unassignDriver(
+  consignmentId: string,
+  actor: Actor,
+  /** False when the caller sends its own summary instead, as the bulk path does. */
+  notify = true,
+) {
+  const { order, previousDriverId, orderNo } = await commitUnassignment(consignmentId, actor);
+
+  if (notify && previousDriverId) void notifyUnassigned(previousDriverId, orderNo, consignmentId);
+
+  // Always, notify or not: an order back in the queue is on nobody's planned route.
+  await dropStopsForOrders([consignmentId]);
+
+  return order;
+}
+
+/**
+ * Unassign many orders — the mirror of `assignDriverBulk`, with the same
+ * partial-success contract, the same sequential loop, and one push per driver
+ * who lost work rather than one per order.
+ */
+export async function unassignDriverBulk(input: BulkUnassignInput, actor: Actor) {
+  const ids = [...new Set(input.consignmentIds)];
+
+  const known = await repo.findOrderNumbers(ids);
+  const orderNoOf = new Map(known.map((c) => [c.id, c.orderNo]));
+
+  const unassigned: string[] = [];
+  const failed: BulkFailure[] = [];
+  const removed = new Map<string, RemovedJobs>();
+
+  try {
+    for (const id of ids) {
+      try {
+        const { order, previousDriverId, orderNo } = await commitUnassignment(id, actor);
+        unassigned.push(order.id);
+        if (previousDriverId) noteRemoved(removed, previousDriverId, orderNo, order.id);
+      } catch (err) {
+        if (!(err instanceof AppError)) throw err;
+        failed.push({
+          id,
+          orderNo: orderNoOf.get(id) ?? null,
+          code: err.code,
+          message: err.message,
+        });
+      }
+    }
+  } finally {
+    // One route clean-up for the batch, and in a finally for the same reason as
+    // in `assignDriverBulk`: every order above committed on its own.
+    if (unassigned.length > 0) await dropStopsForOrders(unassigned);
+    // Pushes for whatever committed, even if an unexpected error cut the loop short.
+    if (removed.size > 0) notifyRemovedJobs(removed);
+  }
+
+  return {
+    unassigned,
+    failed,
+    counts: { requested: ids.length, unassigned: unassigned.length, failed: failed.length },
+  };
+}
+
+/**
+ * Everything an unassignment changes, up to and including the commit, and nothing
+ * that tells anyone about it.
+ */
+async function commitUnassignment(consignmentId: string, actor: Actor) {
   const existing = await repo.findForUpdate(consignmentId);
   if (!existing) throw AppError.notFound('Consignment not found');
 
@@ -690,10 +853,8 @@ export async function unassignDriver(consignmentId: string, actor: Actor) {
     conflictMessage: 'The order changed while you were unassigning it, please retry',
   });
 
-  const unassigned = await getConsignment(consignmentId);
-  if (driver) void notifyUnassigned(driver.id, unassigned.orderNo);
-
-  return unassigned;
+  const order = await getConsignment(consignmentId);
+  return { order, previousDriverId: existing.driverId, orderNo: order.orderNo };
 }
 
 export async function updateConsignment(

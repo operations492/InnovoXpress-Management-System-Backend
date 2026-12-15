@@ -5,6 +5,8 @@ import {
   chooseOpenEnd,
   collapseConsecutive,
   routeProgress,
+  straightLine,
+  isAccurate,
   type LatLng,
 } from '../src/modules/routes/routes.plan.js';
 
@@ -167,5 +169,63 @@ describe('routeProgress', () => {
   it('handles an empty route', () => {
     const p = routeProgress([]);
     expect(p).toEqual({ delivered: 0, total: 0, nextSeq: null, outOfOrder: new Set() });
+  });
+});
+
+describe('straightLine', () => {
+  it('draws start, then the stops, then the end, as [lat, lng] pairs', () => {
+    const a = east(BASE, 1_000);
+    const b = north(BASE, 2_000);
+    const end = east(BASE, 5_000);
+    expect(straightLine(BASE, [a, b], end)).toEqual([
+      [BASE.lat, BASE.lng],
+      [a.lat, a.lng],
+      [b.lat, b.lng],
+      [end.lat, end.lng],
+    ]);
+  });
+
+  it('collapses consecutive stops at the same doorstep into one point', () => {
+    const a = east(BASE, 1_000);
+    const aAgain = north(a, 5); // within STOP_MERGE_M of a
+    const b = north(BASE, 2_000);
+    expect(straightLine(BASE, [a, aAgain, b])).toEqual([
+      [BASE.lat, BASE.lng],
+      [a.lat, a.lng],
+      [b.lat, b.lng],
+    ]);
+  });
+
+  it('ends on the last stop when there is no end', () => {
+    const a = east(BASE, 1_000);
+    expect(straightLine(BASE, [a])).toEqual([
+      [BASE.lat, BASE.lng],
+      [a.lat, a.lng],
+    ]);
+    expect(straightLine(BASE, [a], null)).toEqual([
+      [BASE.lat, BASE.lng],
+      [a.lat, a.lng],
+    ]);
+  });
+});
+
+describe('isAccurate', () => {
+  const line = [
+    [43.65, -79.38],
+    [43.66, -79.37],
+  ];
+
+  it('is true when the calculation matches the version and there is a line', () => {
+    expect(isAccurate({ version: 3, calculatedVersion: 3, plannedLine: line })).toBe(true);
+  });
+
+  it('is false when the calculation is for another version', () => {
+    expect(isAccurate({ version: 4, calculatedVersion: 3, plannedLine: line })).toBe(false);
+    expect(isAccurate({ version: 1, calculatedVersion: null, plannedLine: line })).toBe(false);
+  });
+
+  it('is false with no line or an empty line', () => {
+    expect(isAccurate({ version: 2, calculatedVersion: 2, plannedLine: null })).toBe(false);
+    expect(isAccurate({ version: 2, calculatedVersion: 2, plannedLine: [] })).toBe(false);
   });
 });

@@ -458,7 +458,9 @@ describe('reordering', () => {
       .set(auth())
       .send({ consignmentIds: reversed, version: created.body.version });
 
-    // Nothing was cached, so the geometry follows the saved order automatically.
+    // No engine call without `recalculate`: the line is straight segments through the
+    // new order, flagged not `accurate`, and the totals are the last calculation's.
+    expect(res.body.accurate).toBe(false);
     expect(res.body.points.length).toBeGreaterThan(1);
     expect(res.body.distanceM).toBeGreaterThan(0);
   });

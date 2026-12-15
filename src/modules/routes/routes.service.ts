@@ -4,7 +4,14 @@ import { haversineMetres, plottable, type LatLng } from '../../utils/geo.js';
 import type { CreateRouteInput, ReorderRouteInput } from '../../schemas/route.schema.js';
 import * as engine from '../routing/routing.google.js';
 import { notifyDriverRoute } from './routes.notify.js';
-import { chooseOpenEnd, collapseConsecutive, groupByPin, routeProgress } from './routes.plan.js';
+import {
+  chooseOpenEnd,
+  collapseConsecutive,
+  groupByPin,
+  isAccurate,
+  routeProgress,
+  straightLine,
+} from './routes.plan.js';
 import * as repo from './routes.repository.js';
 
 /**
@@ -15,27 +22,30 @@ import * as repo from './routes.repository.js';
  * lifecycle behaves exactly as it did before this module existed; delete both route
  * tables and the system carries on unchanged.
  *
- * Two rules carry the whole design:
+ * Three rules carry the whole design:
  *
- *  1. **The sequence is stored, the line never is.** "Visit this order seventh" is a
- *     decision, and nothing else in the database records it. Geometry is regenerated
- *     from the routing engine on every read (behind its TTL cache), so the drawing
- *     cannot disagree with the stops.
+ *  1. **Google is called only when someone asks for a calculation.** The routing
+ *     engine is metered, so no read and no edit calls it. The road line and its
+ *     km/time are calculated on create, on an explicit Recalculate, or on a reorder
+ *     that asks for it, and SAVED with the version they belong to. A route whose
+ *     order has moved on since is drawn as straight lines and reported not
+ *     `accurate`, until someone recalculates it.
  *
- *  2. **The computer suggests, the operator decides.** `/trip` picks an order only
- *     when explicitly asked. `/route` draws whatever order is currently saved and
+ *  2. **The computer suggests, the operator decides.** The optimiser picks an order
+ *     only when explicitly asked. A calculation follows whatever order is saved and
  *     reports its honest cost even when that is worse — a dispatcher may know about
  *     a gate that closes at five.
  *
- * A plan reaches the driver only when an operator presses Send (`sendRoute`). From
- * then on every change to it — reorder, a removed stop, a replacement, a clear — is
- * pushed to the driver's phone, which reads the Sent plan through `driverRoute`.
+ *  3. **The phone keeps the last order it was sent.** Send snapshots the stops
+ *     (`sentStops`); later edits change the console's plan only, until an operator
+ *     presses Send again. `driverRoute` reads the snapshot.
  */
 
 const unavailable = (message: string) => new AppError(503, 'SERVICE_UNAVAILABLE', message);
 
 const REPLACED = "This route was replaced — open the driver's current route";
 const STALE = 'This route changed while you were editing it — reload and try again';
+const ENGINE_DOWN = 'Routing engine unavailable — try again. The route is unchanged.';
 
 /** Why a stop no longer matches what the plan assumed. Derived on read, never stored. */
 export type StopIssue = 'delivered' | 'reassigned' | 'unassigned' | 'address-moved' | 'out-of-order';
@@ -91,14 +101,39 @@ function windowOf(c: StopConsignment) {
   };
 }
 
+function endOf(route: repo.RouteRow): LatLng | null {
+  return route.endLat !== null && route.endLng !== null
+    ? { lat: route.endLat, lng: route.endLng }
+    : null;
+}
+
+/** The saved line as `[lat, lng]` pairs; anything malformed in the JSON is skipped. */
+function savedLine(json: unknown): [number, number][] {
+  if (!Array.isArray(json)) return [];
+  const out: [number, number][] = [];
+  for (const p of json) {
+    if (
+      Array.isArray(p) &&
+      p.length >= 2 &&
+      typeof p[0] === 'number' &&
+      typeof p[1] === 'number' &&
+      Number.isFinite(p[0]) &&
+      Number.isFinite(p[1])
+    ) {
+      out.push([p[0], p[1]]);
+    }
+  }
+  return out;
+}
+
 /**
- * Turn a saved route into something drawable.
+ * Turn a saved route into something drawable. Makes NO routing-engine call.
  *
- * Geometry is fetched here, on every read. If the engine is unreachable the route
- * still comes back — stops, order and stored totals intact — with only the line
- * missing, so a dispatcher can read and reorder a plan while the engine is down.
+ * When the saved calculation belongs to this version the saved road line is drawn;
+ * otherwise straight lines through the saved order stand in and `accurate` is false.
+ * The totals are always the last calculation's, which may be stale or missing.
  */
-async function present(route: repo.RouteRow) {
+function present(route: repo.RouteRow) {
   const progress = progressOf(route);
 
   const stops = route.stops.map((s, i) => {
@@ -148,28 +183,14 @@ async function present(route: repo.RouteRow) {
     };
   });
 
-  /*
-   * The line follows the SAVED order — routeThrough, not optimiseTrip. Using the
-   * optimiser here would silently draw a different route than the one on screen.
-   * Orders at one address sit next to each other and are one waypoint to the
-   * engine; sending each would spend the waypoint cap on a building visited once.
-   */
-  const waypoints: LatLng[] = [
-    { lat: route.startLat, lng: route.startLng },
-    ...collapseConsecutive(stops.map((s) => ({ lat: s.lat, lng: s.lng }))),
-    ...(route.endLat !== null && route.endLng !== null
-      ? [{ lat: route.endLat, lng: route.endLng }]
-      : []),
-  ];
-
-  let line: engine.RoadRoute | null = null;
-  let geometryError: string | null = null;
-  try {
-    line = await engine.routeThrough(waypoints);
-  } catch (err) {
-    console.warn('[routes] Routing engine unavailable while drawing a route:', err);
-    geometryError = 'Routing engine unavailable — the order is shown without its line';
-  }
+  const accurate = isAccurate(route);
+  const points = accurate
+    ? savedLine(route.plannedLine)
+    : straightLine(
+        { lat: route.startLat, lng: route.startLng },
+        stops.map((s) => ({ lat: s.lat, lng: s.lng })),
+        endOf(route),
+      );
 
   return {
     id: route.id,
@@ -185,11 +206,17 @@ async function present(route: repo.RouteRow) {
     optimisedAt: route.optimisedAt,
     createdAt: route.createdAt,
     stops,
-    /** `[lat, lng]` pairs through the saved order. Empty when the engine is unreachable. */
-    points: line?.points ?? [],
-    distanceM: line?.distanceM ?? route.plannedDistanceM,
-    durationS: line?.durationS ?? route.plannedDurationS,
-    geometryError,
+    /** `[lat, lng]` pairs: the saved road line when accurate, else straight lines. */
+    points,
+    /** The last calculation's totals — stale when not accurate, null if never calculated. */
+    distanceM: route.plannedDistanceM,
+    durationS: route.plannedDurationS,
+    /** Kept for compatibility: reads never call the engine, so never fail on it. */
+    geometryError: null,
+    /** True when the saved line and totals were calculated for this exact order. */
+    accurate,
+    /** When the line and totals were last calculated. */
+    calculatedAt: route.calculatedAt,
     /** Stops that changed underneath the plan. A flag for a human, never an action. */
     needsReview: stops.some((s) =>
       s.issues.some((issue) => issue !== 'delivered' && issue !== 'out-of-order'),
@@ -199,20 +226,56 @@ async function present(route: repo.RouteRow) {
     nextSeq: progress.nextSeq,
     /** When an operator last pressed Send, and which version the driver was given. */
     sent: route.sentAt ? { at: route.sentAt, version: route.sentVersion } : null,
-    /** Edited since the last Send — the driver has been pushed, but it is worth a glance. */
+    /** Edited since the last Send — the phone still holds the old order until Resend. */
     changedSinceSent: !!route.sentAt && route.version > (route.sentVersion ?? 0),
     /** Whether these totals account for live traffic. Follows the engine. */
     trafficAware: engine.TRAFFIC_AWARE,
   };
 }
 
-/** Re-read a route after a write, present it, and keep its stored totals honest. */
+/** Re-read a route after a write and present it. Writes nothing. */
 async function presentSaved(routeId: string) {
-  const updated = await present((await repo.findById(routeId))!);
-  if (updated.distanceM !== null && updated.durationS !== null) {
-    await repo.setPlannedTotals(routeId, updated.distanceM, updated.durationS);
+  return present((await repo.findById(routeId))!);
+}
+
+/**
+ * Calculate the road line and km/time through the SAVED order and store them with
+ * the version they belong to. The one place a route spends a `routeThrough` call.
+ *
+ * Uses `version` when given (defaults to the route's current one) and saves only if
+ * the route is still at it; returns the rows written, so 0 means it moved on.
+ * Engine failure or no route back → 503, and nothing is written.
+ */
+async function calculate(routeId: string, version?: number): Promise<number> {
+  const route = await repo.findById(routeId);
+  if (!route || route.status !== 'ACTIVE') return 0;
+  const expected = version ?? route.version;
+  // Already moved on: do not pay for a line that could not be saved.
+  if (route.version !== expected) return 0;
+
+  /*
+   * The line follows the SAVED order — routeThrough, not optimiseTrip. Using the
+   * optimiser here would silently draw a different route than the one on screen.
+   * Orders at one address sit next to each other and are one waypoint to the
+   * engine; sending each would spend the waypoint cap on a building visited once.
+   */
+  const end = endOf(route);
+  const waypoints: LatLng[] = [
+    { lat: route.startLat, lng: route.startLng },
+    ...collapseConsecutive(route.stops.map((s) => ({ lat: s.plannedLat, lng: s.plannedLng }))),
+    ...(end ? [end] : []),
+  ];
+
+  let line: engine.RoadRoute | null;
+  try {
+    line = await engine.routeThrough(waypoints);
+  } catch (err) {
+    console.warn('[routes] Routing engine unavailable while calculating a route:', err);
+    throw unavailable(ENGINE_DOWN);
   }
-  return updated;
+  if (!line) throw unavailable(ENGINE_DOWN);
+
+  return repo.saveCalculation(routeId, expected, line.points, line.distanceM, line.durationS);
 }
 
 /* ------------------------------------------------------------------ */
@@ -289,8 +352,8 @@ async function orderStops(
   /*
    * At most one stop free to move: the order is already decided. The optimiser's
    * shortcut for that case answers 0 m / 0 s, which must never be stored or shown as
-   * the cost of a real run, so it is not asked — the totals stay unknown and the
-   * caller costs the order through its line, as it does a no-tour fallback.
+   * the cost of a real run, so it is not asked — the totals stay unknown until the
+   * order is calculated, as for a no-tour fallback.
    */
   const movable = end ? slots.length : slots.length - 1;
   if (movable <= 1) return { ids: expand(slots), plan: null, trivial: true };
@@ -426,15 +489,21 @@ export async function createRoute(input: CreateRouteInput, actorId: string) {
   if (previous?.sentAt) tellDriver('route-cancelled', previous);
 
   /*
-   * Store what the route really costs, not what the optimiser quoted. The line
-   * just drawn through the saved order is the honest figure, so it replaces the
-   * optimiser's totals — the same thing `reorder` does after a drag.
+   * Calculate and save the line through the saved order — the honest cost, which
+   * replaces the optimiser's totals. If the engine fails here the route still
+   * exists; it is simply not `accurate` until someone presses Recalculate.
    */
+  try {
+    await calculate(routeId);
+  } catch (err) {
+    console.warn('[routes] New route saved without its road line:', err);
+  }
+
   return presentSaved(routeId);
 }
 
 /* ------------------------------------------------------------------ */
-/* read, send, reorder, remove, optimise, clear                        */
+/* read, send, recalculate, reorder, remove, optimise, clear           */
 /* ------------------------------------------------------------------ */
 
 /** What the DRIVERS tab loads. Null when the driver has no live plan. */
@@ -444,20 +513,38 @@ export async function activeRoute(driverId: string) {
 }
 
 /**
- * Hand the plan to the driver. Until this, a route is the dispatcher's sketch and
- * the phone does not see it. Sending again re-stamps the version the driver holds.
+ * Hand the plan to the driver — or hand it again (Resend). Until the first Send a
+ * route is the dispatcher's sketch and the phone does not see it; every Send
+ * snapshots the current order, which the phone keeps until the next one.
  */
 export async function sendRoute(routeId: string, userId: string) {
   const route = await repo.findById(routeId);
   if (!route) throw AppError.notFound('Route not found');
   if (route.status !== 'ACTIVE') throw AppError.conflict(REPLACED);
+  const firstSend = route.sentAt === null;
 
   // Null when a newer plan superseded this one between the read and the write.
   const sent = await repo.markSent(routeId, userId);
   if (!sent) throw AppError.conflict(REPLACED);
 
-  tellDriver('route-assigned', sent);
+  tellDriver(firstSend ? 'route-assigned' : 'route-updated', sent);
   return present(sent);
+}
+
+/**
+ * Calculate the road line and km/time for the order as it stands, on request.
+ * Returns the same presented route as a reorder.
+ */
+export async function recalculate(routeId: string, version: number) {
+  const route = await repo.findById(routeId);
+  if (!route) throw AppError.notFound('Route not found');
+  if (route.status !== 'ACTIVE') throw AppError.conflict(REPLACED);
+  if (route.version !== version) throw AppError.conflict(STALE);
+
+  const saved = await calculate(routeId, version);
+  if (saved === 0) throw AppError.conflict(STALE);
+
+  return presentSaved(routeId);
 }
 
 export interface DriverRouteStopDto {
@@ -469,7 +556,7 @@ export interface DriverRouteStopDto {
   receiverLine1: StopConsignment['receiverLine1'];
   receiverCity: StopConsignment['receiverCity'];
   receiverProvince: StopConsignment['receiverProvince'];
-  /** Where the plan put this stop — the same point the console draws. */
+  /** Where the plan put this stop when it was Sent. */
   lat: number;
   lng: number;
   pickupAfter: Date | null;
@@ -489,24 +576,56 @@ export interface DriverRouteDto {
   stops: DriverRouteStopDto[];
 }
 
+interface SentStop {
+  consignmentId: string;
+  lat: number;
+  lng: number;
+}
+
+/** The order the driver was last Sent; the live stops for a route Sent before snapshots existed. */
+function sentOrderOf(route: repo.RouteRow): SentStop[] {
+  const raw: unknown = route.sentStops;
+  if (!Array.isArray(raw)) {
+    return route.stops.map((s) => ({
+      consignmentId: s.consignmentId,
+      lat: s.plannedLat,
+      lng: s.plannedLng,
+    }));
+  }
+  const out: SentStop[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const { consignmentId, lat, lng } = item as Record<string, unknown>;
+    if (typeof consignmentId === 'string' && typeof lat === 'number' && typeof lng === 'number') {
+      out.push({ consignmentId, lat, lng });
+    }
+  }
+  return out;
+}
+
 /**
  * The Sent plan as the driver's phone reads it.
  *
- * The phone polls this, so it makes NO routing-engine call: no line, no totals,
- * only the stored order. Stops whose order has since gone to someone else (or back
- * to the pool) are left out, but the rest keep their seq so "stop 4" means the same
- * thing on the phone as on the console.
+ * The phone polls this, so it makes NO routing-engine call: no line, no totals.
+ * The order is the one last Sent (`sentStops`), not the console's live plan, so a
+ * reorder does not move the driver's list until an operator presses Resend. Orders
+ * that have since gone to someone else (or back to the pool) are left out and the
+ * rest are numbered 1..n.
  */
 export async function driverRoute(driverId: string): Promise<{ data: DriverRouteDto | null }> {
   const route = await repo.findSentActiveRouteForDriver(driverId);
   if (!route) return { data: null };
 
+  const order = sentOrderOf(route);
+  const consignments = await repo.findConsignmentsForSnapshot(order.map((s) => s.consignmentId));
+  const byId = new Map(consignments.map((c) => [c.id, c]));
+
   const stops: DriverRouteStopDto[] = [];
-  route.stops.forEach((s, i) => {
-    const c = s.consignment;
-    if (c.driverId !== route.driverId) return;
+  for (const snap of order) {
+    const c = byId.get(snap.consignmentId);
+    if (!c || c.driverId !== route.driverId) continue;
     stops.push({
-      seq: i + 1,
+      seq: stops.length + 1,
       consignmentId: c.id,
       orderNo: c.orderNo,
       status: c.status,
@@ -514,11 +633,11 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
       receiverLine1: c.receiverLine1,
       receiverCity: c.receiverCity,
       receiverProvince: c.receiverProvince,
-      lat: s.plannedLat,
-      lng: s.plannedLng,
+      lat: snap.lat,
+      lng: snap.lng,
       ...windowOf(c),
     });
-  });
+  }
 
   // From the driver's own stops only — the list returned below — so the count the
   // phone shows never includes an order that has gone to someone else.
@@ -527,7 +646,7 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
   return {
     data: {
       id: route.id,
-      version: route.version,
+      version: route.sentVersion ?? route.version,
       sentAt: route.sentAt,
       start: { lat: route.startLat, lng: route.startLng, label: route.startLabel },
       end:
@@ -547,11 +666,19 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
  * Strictly a permutation: the submitted list must be exactly the current stops,
  * rearranged. Allowing additions or removals here would change what the driver is
  * carrying under the guise of dragging a row.
+ *
+ * No engine call unless `recalculate` is asked for, and no push: the phone keeps
+ * the order it was Sent until the operator presses Resend.
  */
-export async function reorder(routeId: string, input: ReorderRouteInput) {
+export async function reorder(
+  routeId: string,
+  input: ReorderRouteInput & { recalculate?: boolean },
+) {
   const route = await repo.findById(routeId);
   if (!route) throw AppError.notFound('Route not found');
   if (route.status !== 'ACTIVE') throw AppError.conflict('That route is no longer active');
+  // A stale screen must hear "reload", not that its list is wrong.
+  if (route.version !== input.version) throw AppError.conflict(STALE);
 
   const current = new Set(route.stops.map((s) => s.consignmentId));
   const submitted = new Set(input.consignmentIds);
@@ -569,28 +696,50 @@ export async function reorder(routeId: string, input: ReorderRouteInput) {
   const ok = await repo.reorderStops(routeId, input.version, input.consignmentIds, true);
   if (!ok) throw AppError.conflict(STALE);
 
-  const updated = await presentSaved(routeId);
-  if (route.sentAt) tellDriver('route-updated', route);
-  return updated;
+  if (input.recalculate) {
+    // The reorder already stands; a failed calculation leaves it not `accurate`.
+    try {
+      await calculate(routeId, input.version + 1);
+    } catch (err) {
+      console.warn('[routes] Reordered route saved without recalculating:', err);
+    }
+  }
+
+  return presentSaved(routeId);
 }
 
 /**
  * Take one order off a live plan. The order keeps its assignment — only its place
  * in the run goes, exactly as clearing a route leaves every order assigned.
+ * No engine call and no push: the route reads not `accurate` until recalculated.
  */
 export async function removeStop(routeId: string, consignmentId: string, version: number) {
   const route = await repo.findById(routeId);
   if (!route) throw AppError.notFound('Route not found');
   if (route.status !== 'ACTIVE') throw AppError.conflict('That route is no longer active');
+  if (route.version !== version) throw AppError.conflict(STALE);
   if (route.stops.length <= 1) throw AppError.conflict('Clear the route instead');
 
   const res = await repo.removeStop(routeId, consignmentId, version);
   if (res === 'stale') throw AppError.conflict(STALE);
   if (res === 'not-found') throw AppError.notFound('That order is not on this route');
 
-  const updated = await presentSaved(routeId);
-  if (route.sentAt) tellDriver('route-updated', route, updated.stops.length);
-  return updated;
+  return presentSaved(routeId);
+}
+
+/**
+ * Take orders that were unassigned or re-assigned off the plans they were on.
+ * Called by the consignments module after the write it reports on has committed,
+ * so it NEVER throws: a failure here is logged and the plan merely shows the stop
+ * as reassigned. No engine call and no push.
+ */
+export async function dropStopsForOrders(consignmentIds: string[]): Promise<void> {
+  try {
+    if (consignmentIds.length === 0) return;
+    await repo.dropStopsForOrders([...new Set(consignmentIds)]);
+  } catch (err) {
+    console.warn('[routes] Could not take reassigned orders off their routes:', err);
+  }
 }
 
 /**
@@ -599,55 +748,37 @@ export async function removeStop(routeId: string, consignmentId: string, version
  * Silently re-optimising a hand-made order is how a driver ends up doubling back and
  * stops trusting the plan, so this returns the proposal and the difference and
  * changes nothing. Accepting it is a normal reorder.
+ *
+ * One optimise call and nothing else: `current` is the stored totals, `proposed`
+ * the tour's totals when there is a tour. Any total either side lacks is null, and
+ * so is the saving that depends on it.
  */
 export async function optimisePreview(routeId: string) {
   const route = await repo.findById(routeId);
   if (!route) throw AppError.notFound('Route not found');
   if (route.status !== 'ACTIVE') throw AppError.conflict('That route is no longer active');
 
-  // Ordered first: the stop cap must refuse before present() spends an engine call.
   const order = await orderStops(
     { lat: route.startLat, lng: route.startLng },
     route.stops.map((s) => ({ id: s.consignmentId, lat: s.plannedLat, lng: s.plannedLng })),
-    route.endLat !== null && route.endLng !== null
-      ? { lat: route.endLat, lng: route.endLng }
-      : null,
+    endOf(route),
     { log: 'previewing an optimisation', unavailable: 'The routing engine is unavailable right now' },
   );
   if (!order.plan && !order.trivial) {
     throw AppError.conflict('No order could be worked out for these stops');
   }
 
-  const current = await present(route);
   const proposed = order.ids;
-
   const unchanged =
     proposed.length === route.stops.length &&
     proposed.every((id, i) => id === route.stops[i].consignmentId);
 
-  /*
-   * No tour (the order was fixed without the optimiser): an unchanged order costs
-   * what the plan costs; a changed one is costed through its own line, as present()
-   * costs a saved order — never the optimiser's 0 m shortcut.
-   */
-  let proposedTotals: { distanceM: number | null; durationS: number | null };
-  if (order.plan) {
-    proposedTotals = { distanceM: order.plan.distanceM, durationS: order.plan.durationS };
-  } else if (unchanged) {
-    proposedTotals = { distanceM: current.distanceM, durationS: current.durationS };
-  } else {
-    const byId = new Map(route.stops.map((s) => [s.consignmentId, s]));
-    const costed = await present({
-      ...route,
-      stops: proposed.map((id) => byId.get(id)!),
-      plannedDistanceM: null,
-      plannedDurationS: null,
-    });
-    if (costed.distanceM === null || costed.durationS === null) {
-      throw unavailable('The routing engine is unavailable right now');
-    }
-    proposedTotals = { distanceM: costed.distanceM, durationS: costed.durationS };
-  }
+  const currentTotals = { distanceM: route.plannedDistanceM, durationS: route.plannedDurationS };
+  const proposedTotals = {
+    distanceM: order.plan ? order.plan.distanceM : null,
+    durationS: order.plan ? order.plan.durationS : null,
+  };
+  const diff = (a: number | null, b: number | null) => (a !== null && b !== null ? a - b : null);
 
   return {
     routeId,
@@ -655,11 +786,11 @@ export async function optimisePreview(routeId: string) {
     consignmentIds: proposed,
     version: route.version,
     unchanged,
-    current: { distanceM: current.distanceM, durationS: current.durationS },
+    current: currentTotals,
     proposed: proposedTotals,
     saves: {
-      distanceM: (current.distanceM ?? 0) - (proposedTotals.distanceM ?? 0),
-      durationS: (current.durationS ?? 0) - (proposedTotals.durationS ?? 0),
+      distanceM: diff(currentTotals.distanceM, proposedTotals.distanceM),
+      durationS: diff(currentTotals.durationS, proposedTotals.durationS),
     },
   };
 }
