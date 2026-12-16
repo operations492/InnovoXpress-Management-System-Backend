@@ -9,14 +9,38 @@
  * (is this the same doorstep? which end of the run is the far end?), and the
  * honest road cost of the chosen order still comes from the routing engine.
  */
-import { haversineMetres } from '../../utils/geo.js';
+import { haversineMetres, plottable } from '../../utils/geo.js';
 
 /** Two stops within this many metres are treated as the same pin. */
 export const STOP_MERGE_M = 15;
 
+/**
+ * A sender within this many metres of the route's start is collected at the start —
+ * the same tolerance the console uses to prefill Start from the most common sender pin.
+ */
+export const SAME_PICKUP_M = 200;
+
 export interface LatLng {
   lat: number;
   lng: number;
+}
+
+/**
+ * Where a routed order is collected, as the driver's phone groups it:
+ * - `START` — at the route's start, part of the one shared pickup;
+ * - `ELSEWHERE` — at some other address, collected on its own;
+ * - `UNKNOWN` — the sender has no usable pin, so nobody can say.
+ */
+export type PickupMode = 'START' | 'ELSEWHERE' | 'UNKNOWN';
+
+export function pickupModeFor(
+  sender: { lat: number | null | undefined; lng: number | null | undefined },
+  start: { lat: number; lng: number },
+): PickupMode {
+  const lat = sender.lat ?? null;
+  const lng = sender.lng ?? null;
+  if (lat === null || lng === null || !plottable(lat, lng)) return 'UNKNOWN';
+  return haversineMetres({ lat, lng }, start) <= SAME_PICKUP_M ? 'START' : 'ELSEWHERE';
 }
 
 /**
@@ -105,11 +129,16 @@ export function collapseConsecutive<T extends LatLng>(
   return out;
 }
 
+/** Statuses in which the goods have been collected (on board or handed over). */
+const COLLECTED = new Set(['PICKED_UP', 'EN_ROUTE_TO_DELIVERY', 'AT_DELIVERY', 'DELIVERED']);
+
 /**
  * Progress along a planned route. stops in seq order. mine = still assigned to
  * this route's driver.
  *
  * - `delivered` counts every DELIVERED stop; `total` is every stop.
+ * - `pickedUp` counts every stop whose goods are on board or already handed over
+ *   (PICKED_UP onwards, DELIVERED included).
  * - `nextSeq` is the first stop the driver still owes (mine and not delivered).
  * - `outOfOrder` holds delivered stops that jumped the queue: some earlier stop
  *   the driver still owes is not yet delivered. A stop reassigned away
@@ -118,15 +147,18 @@ export function collapseConsecutive<T extends LatLng>(
 export function routeProgress(stops: { seq: number; status: string; mine: boolean }[]): {
   delivered: number;
   total: number;
+  pickedUp: number;
   nextSeq: number | null;
   outOfOrder: Set<number>;
 } {
   const sorted = [...stops].sort((a, b) => a.seq - b.seq);
   let delivered = 0;
+  let pickedUp = 0;
   let nextSeq: number | null = null;
   const outOfOrder = new Set<number>();
 
   for (const s of sorted) {
+    if (COLLECTED.has(s.status)) pickedUp++;
     if (s.status === 'DELIVERED') {
       delivered++;
       if (nextSeq !== null) outOfOrder.add(s.seq);
@@ -135,7 +167,7 @@ export function routeProgress(stops: { seq: number; status: string; mine: boolea
     }
   }
 
-  return { delivered, total: stops.length, nextSeq, outOfOrder };
+  return { delivered, total: stops.length, pickedUp, nextSeq, outOfOrder };
 }
 
 /**

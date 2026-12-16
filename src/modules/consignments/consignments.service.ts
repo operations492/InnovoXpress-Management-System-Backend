@@ -1,6 +1,8 @@
 import type { Prisma } from '@prisma/client';
 import { ConsignmentStatus } from '@prisma/client';
+import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
+import { arrivalVerdict, formatDistance, haversineMetres, plottable } from '../../utils/geo.js';
 import { buildPageMeta, paginate } from '../../utils/pagination.js';
 import { STATUS_LABELS } from '../../constants/enums.js';
 import { canTransition, isEditable } from '../../constants/statusFlow.js';
@@ -11,6 +13,7 @@ import type {
   ChangeStatusInput,
   CreateConsignmentInput,
   ItemInput,
+  StatusBulkInput,
   UpdateConsignmentInput,
 } from '../../schemas/consignment.schema.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
@@ -25,6 +28,8 @@ import { dropStopsForOrders } from '../routes/routes.service.js';
 export interface Actor {
   id: string;
   email: string;
+  /** Our role (`driver` / `operator` / `admin`); only the arrival geofence reads it. */
+  role?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +489,10 @@ export async function changeStatus(
     );
   }
 
+  const autoNote = await arrivalCheck(existing, target, actor);
+  const userNote = input.note?.trim() || null;
+  const note = autoNote && userNote ? `${autoNote} · ${userNote}` : (autoNote ?? userNote);
+
   await repo.changeStatusTx({
     id: consignmentId,
     expected: existing.status,
@@ -491,11 +500,172 @@ export async function changeStatus(
     actorId: actor.id,
     actorEmail: actor.email,
     driverId: existing.driverId,
-    note: input.note ?? null,
+    note,
     conflictMessage: 'The order changed while you were updating it, please retry',
   });
 
   return getConsignment(consignmentId);
+}
+
+/** Who is asking for a bulk status change: drivers may only move their own orders. */
+export interface BulkCaller {
+  actor: Actor;
+  role: string;
+  driverId: string | null;
+}
+
+/**
+ * Move many orders along the same manual step — a driver's route run ("Start
+ * route", "Arrived at pickup", "Start deliveries") or a dispatcher acting for one.
+ *
+ * Each order goes through the SAME `changeStatus` as `PATCH /:id/status`, so the
+ * transition rules, the compare-and-swap and the tracking event are identical;
+ * this only loops. Partial success, sequential, failures collected — the same
+ * contract as `unassignDriverBulk`.
+ *
+ * The route has no role gate, so ownership is checked here, per order, the way
+ * `allowOperatorOrAssignedDriver` checks it for the single call: a driver gets
+ * the same FORBIDDEN answer, with no order number, for "not yours" and "does not
+ * exist", so the bulk call cannot be used to probe which ids are real.
+ */
+export async function changeStatusBulk(input: StatusBulkInput, caller: BulkCaller) {
+  const ids = [...new Set(input.consignmentIds)];
+  const isDriver = caller.role === 'driver';
+
+  const known = await repo.findOrderNumbers(ids);
+  const orderNoOf = new Map(known.map((c) => [c.id, c.orderNo]));
+
+  const updated: { id: string; orderNo: string | null }[] = [];
+  const failed: BulkFailure[] = [];
+
+  for (const id of ids) {
+    if (isDriver) {
+      const row = caller.driverId ? await repo.findForUpdate(id) : null;
+      if (!row || row.driverId !== caller.driverId) {
+        failed.push({
+          id,
+          orderNo: null,
+          code: 'FORBIDDEN',
+          message: 'This consignment is not assigned to you',
+        });
+        continue;
+      }
+    }
+
+    try {
+      await changeStatus(id, { status: input.status, note: input.note }, caller.actor);
+      updated.push({ id, orderNo: orderNoOf.get(id) ?? null });
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      failed.push({
+        id,
+        orderNo: orderNoOf.get(id) ?? null,
+        code: err.code,
+        message: err.message,
+      });
+    }
+  }
+
+  return {
+    status: input.status,
+    updated,
+    failed,
+    counts: { requested: ids.length, updated: updated.length, failed: failed.length },
+  };
+}
+
+/**
+ * Arrival geofence for AT_PICKUP / AT_DELIVERY.
+ *
+ * A DRIVER must have a fresh fix (POSITION_LIVE_SECONDS) within ARRIVAL_RADIUS_M of
+ * the stop's pin, or the change is refused with 422. Operators and admins are never
+ * fenced — dispatch is the backup for a stuck driver — but the driver's distance at
+ * that moment is written to the audit note. Returns the auto note, or null when the
+ * target is not an arrival.
+ */
+async function arrivalCheck(
+  existing: {
+    driverId: string | null;
+    senderLat: number | null;
+    senderLng: number | null;
+    receiverLat: number | null;
+    receiverLng: number | null;
+  },
+  target: ConsignmentStatus,
+  actor: Actor,
+): Promise<string | null> {
+  if (target !== ConsignmentStatus.AT_PICKUP && target !== ConsignmentStatus.AT_DELIVERY) {
+    return null;
+  }
+
+  const isPickup = target === ConsignmentStatus.AT_PICKUP;
+  const stopWord = isPickup ? 'pickup' : 'delivery address';
+  const stop = isPickup
+    ? { lat: existing.senderLat, lng: existing.senderLng }
+    : { lat: existing.receiverLat, lng: existing.receiverLng };
+  const fix = existing.driverId ? await repo.findDriverFix(existing.driverId) : null;
+  const now = new Date();
+  const radiusM = env.ARRIVAL_RADIUS_M;
+
+  if (actor.role !== 'driver') {
+    let note = 'Marked by dispatch';
+    if (fix && plottable(stop.lat, stop.lng) && plottable(fix.lat, fix.lng)) {
+      const distanceM = haversineMetres(
+        { lat: stop.lat as number, lng: stop.lng as number },
+        { lat: fix.lat, lng: fix.lng },
+      );
+      const ageMin = Math.max(0, Math.round((now.getTime() - fix.recordedAt.getTime()) / 60_000));
+      note += ` — driver was ${formatDistance(distanceM)} away (fix ${ageMin} min old)`;
+    }
+    return note;
+  }
+
+  const verdict = arrivalVerdict({
+    stop,
+    fix,
+    now,
+    radiusM,
+    maxAgeS: env.POSITION_LIVE_SECONDS,
+  });
+
+  if (verdict.ok) {
+    const acc =
+      verdict.accuracyM !== null ? ` (±${Math.round(verdict.accuracyM)} m GPS)` : '';
+    return `Arrived ${formatDistance(verdict.distanceM)} from ${stopWord}${acc}`;
+  }
+
+  switch (verdict.reason) {
+    case 'TOO_FAR':
+      throw new AppError(
+        422,
+        'ARRIVAL_TOO_FAR',
+        `You are ${formatDistance(verdict.distanceM)} from the ${stopWord}. You can mark arrival within ${formatDistance(radiusM)} — if you are there, call dispatch to mark it.`,
+        { distanceM: Math.round(verdict.distanceM), allowedM: Math.round(verdict.allowedM) },
+      );
+    case 'NO_FIX': {
+      const window = liveWindowText(env.POSITION_LIVE_SECONDS);
+      throw new AppError(
+        422,
+        'ARRIVAL_NO_FIX',
+        `Your location has not reached the server in the last ${window}. Make sure location is on, wait a moment and try again, or call dispatch.`,
+      );
+    }
+    case 'NO_PIN':
+      throw new AppError(
+        422,
+        'ARRIVAL_NO_PIN',
+        'This stop has no map pin, so arrival cannot be checked. Call dispatch to mark your arrival.',
+      );
+  }
+}
+
+/** `2 minutes` for 120, `90 seconds` for 90, `1 minute` for 60. */
+function liveWindowText(seconds: number): string {
+  if (seconds % 60 === 0) {
+    const m = seconds / 60;
+    return m === 1 ? '1 minute' : `${m} minutes`;
+  }
+  return `${seconds} seconds`;
 }
 
 /**

@@ -48,6 +48,22 @@ export const docFlagsSchema = z
   })
   .strict();
 
+/**
+ * The text that rides alongside a signature: only the printed name of whoever
+ * signed. Multipart, so it arrives as a string or not at all; blank means "not
+ * given" and becomes null rather than an empty NAME box on the document.
+ */
+export const docSignBodySchema = z
+  .object({
+    signerName: z
+      .string()
+      .trim()
+      .max(120)
+      .optional()
+      .transform((v) => (v ? v : null)),
+  })
+  .strict();
+
 /** A driver asks only about the stop they are standing at. */
 export const docListQuerySchema = z
   .object({ leg: z.enum(PodLeg).optional() })
@@ -55,3 +71,4 @@ export const docListQuerySchema = z
 
 export type DocFlagsInput = z.infer<typeof docFlagsSchema>;
 export type DocListQuery = z.infer<typeof docListQuerySchema>;
+export type DocSignBody = z.infer<typeof docSignBodySchema>;

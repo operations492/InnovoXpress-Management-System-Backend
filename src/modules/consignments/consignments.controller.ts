@@ -11,7 +11,7 @@ import { previewBillableDistance } from './consignments.distance.js';
 
 function actorOf(req: Request): service.Actor {
   if (!req.user) throw AppError.unauthorized();
-  return { id: req.user.id, email: req.user.email };
+  return { id: req.user.id, email: req.user.email, role: req.user.role };
 }
 
 /**
@@ -75,6 +75,18 @@ export const assignBulk = asyncHandler(async (req, res) => {
 export const unassignBulk = asyncHandler(async (req, res) => {
   // 200 for the same reason as assignBulk: partial success is a body to read.
   res.status(200).json(await service.unassignDriverBulk(req.body, actorOf(req)));
+});
+
+export const statusBulk = asyncHandler(async (req, res) => {
+  // No role gate on the route: drivers use this like PATCH /:id/status, and the
+  // service checks ownership per order. 200 for the same reason as assignBulk.
+  const actor = actorOf(req);
+  const caller: service.BulkCaller = {
+    actor,
+    role: req.user!.role,
+    driverId: req.user!.driverId ?? null,
+  };
+  res.status(200).json(await service.changeStatusBulk(req.body, caller));
 });
 
 export const assign = asyncHandler(async (req, res) => {

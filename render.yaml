@@ -95,3 +95,8 @@ services:
       # RoutingUnavailableError and the rest of the API is unaffected.
       - key: GOOGLE_ROUTES_API_KEY
         sync: false
+
+      # Arrival geofence: metres a driver must be within to mark AT_PICKUP /
+      # AT_DELIVERY (max 500). Operators/admins are never fenced.
+      - key: ARRIVAL_RADIUS_M
+        value: "300"

@@ -3,7 +3,7 @@ import { PodLeg } from '@prisma/client';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/httpError.js';
 import { KIND_SLUGS } from '../../schemas/orderDoc.schema.js';
-import type { DocFlagsInput, DocListQuery } from '../../schemas/orderDoc.schema.js';
+import type { DocFlagsInput, DocListQuery, DocSignBody } from '../../schemas/orderDoc.schema.js';
 import * as service from './orderDocs.service.js';
 
 /**
@@ -61,7 +61,14 @@ export const remove = asyncHandler(async (req, res) => {
 export const sign = asyncHandler(async (req, res) => {
   send(
     res,
-    await service.sign(paramsOf(req).id, kindOf(req), legOf(req), req.file, actorOf(req)),
+    await service.sign(
+      paramsOf(req).id,
+      kindOf(req),
+      legOf(req),
+      req.file,
+      actorOf(req),
+      (req.body as DocSignBody).signerName,
+    ),
   );
 });
 

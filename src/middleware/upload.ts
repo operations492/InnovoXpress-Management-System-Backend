@@ -9,12 +9,18 @@ import { env } from '../config/env.js';
  * `fileSize` is the larger of the two limits because multer applies one limit
  * across all fields; the per-field limit is enforced afterwards in the service,
  * where we know which field is which.
+ *
+ * `fields` is one per key `podBodySchema` can carry (capturedByDriverId,
+ * signedByName, itemCount, note, scanCode, scanMethod) — keep it in step with
+ * that schema, or a valid capture is refused by multer before it is validated.
+ * The batch pickup shares this middleware and sends three (signedByName, note,
+ * orders).
  */
 export const uploadPodFiles = multer({
   storage: multer.memoryStorage(),
   limits: {
     files: 2,
-    fields: 4,
+    fields: 6,
     fileSize: Math.max(env.POD_MAX_PHOTO_BYTES, env.POD_MAX_SIGNATURE_BYTES),
   },
   fileFilter: (_req, file, cb) => {
@@ -80,10 +86,13 @@ export const uploadDriverDoc = multer({
  * PNG or JPEG only — NOT WebP, unlike POD. These are embedded into the signed
  * PDF copy and `pdf-lib` embeds neither WebP nor anything else, so accepting one
  * would mean storing a signature that could never appear on its own document.
+ *
+ * One text field is allowed, `signerName` (the printed name), kept small; the
+ * route's Zod schema rejects any other key.
  */
 export const uploadDocSignature = multer({
   storage: multer.memoryStorage(),
-  limits: { files: 1, fields: 0, fileSize: env.POD_MAX_SIGNATURE_BYTES },
+  limits: { files: 1, fields: 1, fieldSize: 1024, fileSize: env.POD_MAX_SIGNATURE_BYTES },
   fileFilter: (_req, file, cb) => {
     if (/^image\/(jpeg|png)$/.test(file.mimetype)) return cb(null, true);
     cb(null, false);

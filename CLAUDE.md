@@ -59,6 +59,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Discounts | One discount % (0–100, 2 dp) off the **total, after tax**, never a single row (`utils/discount.ts`). On a quote: operator-set with a reason, in `price_log`, locks with the quote. On an invoice: admin-only `PATCH { discountPct }` until approved; `grandTotal` is the amount payable. A quote's discount is not carried into the invoice |
 | Operator alerts (Phase 1) | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
 | Ops Log | Signed, timestamped, append-only internal notes per order (Note, Customer contact, Exception, Cancellation) at `/api/consignments/:id/notes`, operator+ only (drivers 403); resolve / withdraw ("Reinstate") / retract with a reason, nothing else; a standing customer cancellation refuses assignment (409 `CANCELLATION_ON_FILE`) and is skipped by the alerts sweep, without changing the status; list rows carry an `opsLog` summary and filter by `opsFlag` |
+| Route run | A driver works a Sent route from the app: bulk manual steps (`POST /api/consignments/status-bulk`, no role gate, a driver only for their own orders, partial success); load scan of our piece label / docket / the External ID / an item Reference (`utils/scanMatch.ts`, typed codes recorded `KEYED`); **one** signature + photo picks up every scanned order (`POST /api/consignments/pickup-batch`, `Idempotency-Key` required — each order still gets its own proof row and its own files, `batchId` shared); scan-to-deliver sends `scanCode` / `scanMethod` with the ordinary capture (409 `SCAN_MISMATCH`); `GET /api/consignments/labels.pdf?ids=` prints a route's labels in sequence; `/routes/me` gains the frozen `line`, `progress.pickedUp`, and per stop `pickupMode`, `sender`, `pieces`, `clientReference`, `itemCodes`. README §4.18 |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -116,6 +117,13 @@ travelling/arrived steps), or `POD` (uploading proof).
 
 - `PATCH /api/consignments/:id/status` accepts only the four manual targets. The Zod schema rejects
   `PICKED_UP` and `DELIVERED` outright, and the service checks the gate again.
+- **Arrival geofence.** A **driver** may set `AT_PICKUP` / `AT_DELIVERY` only when their
+  `driver_positions` fix is newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (300 m,
+  + up to 100 m of fix accuracy, never over 500 m) of the sender / receiver pin; otherwise **422**
+  `ARRIVAL_TOO_FAR` / `ARRIVAL_NO_FIX` / `ARRIVAL_NO_PIN` (checked after the 409 transition gate).
+  Operators and admins are never fenced — dispatch is the backup — and the tracking-event note
+  records either `Arrived 120 m from pickup (±15 m GPS)` or `Marked by dispatch — driver was … away`.
+  The pure rule is `arrivalVerdict` in `src/utils/geo.ts`.
 - `PICKED_UP` and `DELIVERED` happen only inside the proof-upload transaction, so the status and the
   stored proof can never disagree.
 - An order is **editable** only while `UNASSIGNED` or `ASSIGNED`. Once it has physically moved it is
@@ -219,6 +227,10 @@ Cross-module imports that exist and are tolerated: `locations.service → driver
 `routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
 order's billable distance is measured once, when it is logged),
 `documents.service → pod.storage` (the POD report embeds proof files; a second Supabase download
+helper aimed at the same bucket would be worse), `consignments.repository` has its own
+`findDriverById`, `signatureTemplates.service → orderDocs.storage` (template samples live in the order-docs
+bucket), `orderDocs.service → signatureTemplates.service` (`fieldsFor` / `templateSummary`: where a
+customer's signature boxes go on a signed copy). Do not add more.
 helper aimed at the same bucket would be worse), `consignments.service → routes.service`
 (`dropStopsForOrders`, so an unassigned or swapped order leaves its old driver's plan),
 `consignments.repository` has its own `findDriverById`. Do not add more.
@@ -367,6 +379,15 @@ logged.
   unique index) makes `commitAssignment` refuse every assign — single, swap, bulk `failed[]` — with
   409 `CANCELLATION_ON_FILE`; unassign stays allowed, and withdrawing it ("Reinstate") lifts the
   guard. Drivers get 403 on every notes route; `GET /api/consignments/:id` never carries notes.
+- **A route run changes no rule, only how many orders one tap reaches** (README §4.18).
+  `status-bulk` and `pickup-batch` call the ordinary `changeStatus` / `captureProof` once per order and
+  report `failed[]` rather than rolling back — never one transaction across orders. A batch pickup is N
+  proof rows, each with its own copy of the files, sharing a `batchId` derived from the
+  `Idempotency-Key`; waiting is still billed per order, and the sequence still gates nothing. A scan
+  matches the order number, a piece label `{orderNo}-NNN` (`pieceCount` / `pieceCode` now live in
+  `utils/scanMatch.ts`), the `clientReference` or an item `barcode` — **a client's own barcode only
+  matches if it was saved as the External ID or an item Reference**. A driver naming an order that is
+  missing or not theirs gets `FORBIDDEN` with `orderNo: null` for both, so ids cannot be probed.
 
 ---
 
@@ -393,7 +414,9 @@ logged.
 - **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
   ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
-  → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql` (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone). `sharedRateCards.sql` moves each
+  → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql`
+  (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone; `routeRun.sql` is additive — POD
+  `scanCode` / `scanMethod` / `batchId`, `routes.sentLine`). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
   constraint with the per-customer EXCLUDE (needs `btree_gist` from `financeGuards.sql`), and seeds the
   Generic card. **Deploy the backend that reads `rate_card_clients` together with it** — the old code

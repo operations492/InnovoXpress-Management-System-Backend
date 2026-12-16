@@ -237,3 +237,23 @@ export const bulkUnassignSchema = z
   .strict();
 
 export type BulkUnassignInput = z.infer<typeof bulkUnassignSchema>;
+
+/**
+ * Bulk status change — one manual step for many orders at once (a route run:
+ * "Start route", "Arrived at pickup", "Start deliveries"). The SAME status enum
+ * and note rule as `changeStatusSchema`, taken from its shape so the two can never
+ * drift: PICKED_UP and DELIVERED stay unreachable here too. Same bound as the
+ * other bulk endpoints.
+ */
+export const statusBulkSchema = z
+  .object({
+    consignmentIds: z
+      .array(z.string().min(1))
+      .min(1, 'Select at least one order')
+      .max(MAX_BULK_ASSIGN, `At most ${MAX_BULK_ASSIGN} orders at a time`),
+    status: changeStatusSchema.shape.status,
+    note: changeStatusSchema.shape.note,
+  })
+  .strict();
+
+export type StatusBulkInput = z.infer<typeof statusBulkSchema>;

@@ -38,6 +38,10 @@ const SQL_FILES = [
   // the Generic card and the revision triggers. Needs btree_gist from
   // financeGuards.sql and the invoice_lines table from invoices.sql.
   'sharedRateCards.sql',
+  // Per-customer e-signature positions + order_document_signatures."signerName".
+  // Needs clients and order_document_signatures (db:push) and the
+  // OrderDocumentKind enum.
+  'clientSignatureTemplates.sql',
   // Operator alerts (Phase 1). Needs is_ops_user() from map.sql; additive only.
   'alerts.sql',
   // Discount % on the total (after tax) for quotes and invoices; additive only.
@@ -48,6 +52,8 @@ const SQL_FILES = [
   'routeLine.sql',
   // Ops Log: append-only internal notes per order; needs map_broadcast_task_items() from map.sql; additive only.
   'consignmentNotes.sql',
+  // Route Run: proof scanCode / scanMethod / batchId and routes.sentLine; additive, nullable.
+  'routeRun.sql',
 ];
 
 /**

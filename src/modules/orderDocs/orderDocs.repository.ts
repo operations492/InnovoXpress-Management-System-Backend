@@ -15,7 +15,7 @@ export type DocumentWithSignatures = Prisma.OrderDocumentGetPayload<{
 export function consignmentExists(id: string) {
   return prisma.consignment.findUnique({
     where: { id },
-    select: { id: true, driverId: true, status: true },
+    select: { id: true, driverId: true, status: true, clientId: true },
   });
 }
 
@@ -70,9 +70,10 @@ export function createSignature(
   file: { signaturePath: string; signatureMime: string; signatureBytes: number },
   capturedByDriverId: string | null,
   capturedByUserId: string | null,
+  signerName: string | null = null,
 ) {
   return prisma.orderDocumentSignature.create({
-    data: { documentId, leg, ...file, capturedByDriverId, capturedByUserId },
+    data: { documentId, leg, ...file, capturedByDriverId, capturedByUserId, signerName },
   });
 }
 

@@ -1,5 +1,7 @@
 import type { Request, Response } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
+import { getValidatedQuery } from '../../middleware/validate.js';
+import type { LabelsQuery } from '../../schemas/documents.schema.js';
 import * as service from './documents.service.js';
 
 /**
@@ -30,6 +32,15 @@ function sendPdf(res: Response, pdf: service.RenderedPdf) {
 
 export const label = asyncHandler(async (req, res) => {
   sendPdf(res, await service.labelPdf(idOf(req)));
+});
+
+/**
+ * Labels for several orders at once, in the order the ids were given (a route's
+ * stops in sequence). The route validates `?ids=` with labelsQuerySchema first.
+ */
+export const labels = asyncHandler(async (req, res) => {
+  const { ids } = getValidatedQuery<LabelsQuery>(req);
+  sendPdf(res, { filename: 'route-labels.pdf', body: await service.labelsPdf(ids) });
 });
 
 export const docket = asyncHandler(async (req, res) => {

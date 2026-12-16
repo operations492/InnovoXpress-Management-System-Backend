@@ -132,6 +132,15 @@ const envSchema = z.object({
   /** Operator alerts checker (30 s sweep in the API process). 'false' turns it off. */
   ALERTS_ENABLED: z.enum(['true', 'false']).default('true'),
 
+  /**
+   * Arrival geofence: how close (metres) a DRIVER's latest fix must be to a stop
+   * before they may mark AT_PICKUP / AT_DELIVERY. A weak fix's accuracy (capped at
+   * 100 m) is added as benefit of the doubt, and the total never exceeds 500 m.
+   * Operators and admins are not fenced: dispatch is the backup for a stuck driver.
+   * Freshness reuses POSITION_LIVE_SECONDS.
+   */
+  ARRIVAL_RADIUS_M: z.coerce.number().int().positive().max(500).default(300),
+
   /*
    * Outgoing mail, for sending invoices. All optional so the API still starts
    * without them; sending then answers 503 "email is not configured" instead of

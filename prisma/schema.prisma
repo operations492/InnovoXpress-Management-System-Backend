@@ -118,6 +118,10 @@ model Client {
   rateCardLinks RateCardClient[]
   invoices      Invoice[]
 
+  /// Where this customer's own release letter / BOL wants its signature, name
+  /// and date stamped. One per document kind. See ClientSignatureTemplate.
+  signatureTemplates ClientSignatureTemplate[]
+
   @@map("clients")
 }
 
@@ -666,6 +670,20 @@ model ProofOfDelivery {
   idempotencyKey String?
   replacedAt     DateTime?
 
+  /// The code the driver scanned (or typed) to show this parcel belongs to this
+  /// order: a piece label `{orderNo}-{NNN}`, the docket `{orderNo}`, the client
+  /// reference or an item reference. Null means not scanned — every proof
+  /// before Route Run, and every proof from an app build that does not scan.
+  /// At most 200 characters (CHECK). Applied by routeRun.sql.
+  scanCode   String?
+  /// `SCANNED` (camera) or `KEYED` (typed in); never set without `scanCode`
+  /// (CHECKs in routeRun.sql).
+  scanMethod String?
+  /// Shared by every proof captured in one batch pickup — one signature and one
+  /// photo for many orders, each still with its own row and its own copy of the
+  /// files. The partial index on it lives in routeRun.sql only.
+  batchId    String? @db.Uuid
+
   @@unique([consignmentId, leg])
   @@index([consignmentId])
   @@map("proofs_of_delivery")
@@ -896,6 +914,10 @@ model Route {
   sentVersion Int?
   /// `[{consignmentId,lat,lng}]` in the order last sent.
   sentStops   Json?
+  /// `[[lat,lng],...]` road line as it stood when last sent — the
+  /// `plannedLine` if it was calculated for that `version`, else null. Applied
+  /// by routeRun.sql.
+  sentLine    Json?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1030,9 +1052,41 @@ model OrderDocumentSignature {
   capturedByDriver   Driver?  @relation(fields: [capturedByDriverId], references: [id], onDelete: SetNull)
   capturedByUserId   String?
 
+  /// The printed name of the person who signed this document at the stop.
+  /// Null on signatures captured before the name was asked for.
+  signerName String?
+
   @@unique([documentId, leg])
   @@index([documentId])
   @@map("order_document_signatures")
+}
+
+/// Per-customer positions for the e-signature on a consignment document.
+///
+/// A customer's release letter or BOL has its own signature, name and date
+/// boxes; this records where they sit so the signed copy is stamped in place.
+/// One row per customer per document kind. Added by
+/// prisma/sql/clientSignatureTemplates.sql, not by db:push.
+model ClientSignatureTemplate {
+  id       String            @id @default(cuid())
+  clientId String
+  client   Client            @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  kind     OrderDocumentKind
+
+  /// SignatureField[]: { leg: 'PICKUP'|'DELIVERY', field: 'SIGNATURE'|'NAME'|'DATE', page: int (0-based), x, y, w, h: fractions 0..1 of the page, measured from the TOP-LEFT }
+  fields Json @default("[]")
+
+  /// Sample copy of the client's document, kept so the positions can be edited later. Lives in the order-docs bucket.
+  samplePath String?
+  sampleMime String?
+
+  updatedByUserId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([clientId, kind])
+  @@map("client_signature_templates")
 }
 
 /// Where a postal code came from. The distinction exists so redrawing a shape can
