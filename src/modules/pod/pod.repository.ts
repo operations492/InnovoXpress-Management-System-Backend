@@ -29,6 +29,31 @@ export function listProofs(consignmentId: string) {
   });
 }
 
+/** What a scanned code may match on this order: see `utils/scanMatch.ts`. */
+export function findScanKeys(consignmentId: string) {
+  return prisma.consignment.findUnique({
+    where: { id: consignmentId },
+    select: {
+      orderNo: true,
+      clientReference: true,
+      items: { select: { barcode: true, qty: true } },
+    },
+  });
+}
+
+/** How many proofs share each batch id — one signature covering N orders. */
+export async function countProofsByBatch(batchIds: string[]): Promise<Map<string, number>> {
+  if (!batchIds.length) return new Map();
+  const rows = await prisma.proofOfDelivery.groupBy({
+    by: ['batchId'],
+    where: { batchId: { in: batchIds } },
+    _count: { _all: true },
+  });
+  const sizes = new Map<string, number>();
+  for (const r of rows) if (r.batchId) sizes.set(r.batchId, r._count._all);
+  return sizes;
+}
+
 export interface CaptureInput {
   consignmentId: string;
   leg: PodLeg;
@@ -46,6 +71,11 @@ export interface CaptureInput {
   itemCount?: number;
   note: string;
   idempotencyKey?: string;
+  /** The barcode read at the handover, and how ('SCANNED' / 'KEYED'). */
+  scanCode?: string | null;
+  scanMethod?: string | null;
+  /** Shared by every proof one batch pickup wrote. */
+  batchId?: string | null;
 }
 
 /**
@@ -108,6 +138,9 @@ export function captureProofTx(input: CaptureInput) {
           podAccuracyM: fix?.accuracyM ?? null,
           podFixAt: fix?.recordedAt ?? null,
           idempotencyKey: input.idempotencyKey ?? null,
+          scanCode: input.scanCode ?? null,
+          scanMethod: input.scanMethod ?? null,
+          batchId: input.batchId ?? null,
         },
       });
 

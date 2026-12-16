@@ -9,12 +9,18 @@ import { env } from '../config/env.js';
  * `fileSize` is the larger of the two limits because multer applies one limit
  * across all fields; the per-field limit is enforced afterwards in the service,
  * where we know which field is which.
+ *
+ * `fields` is one per key `podBodySchema` can carry (capturedByDriverId,
+ * signedByName, itemCount, note, scanCode, scanMethod) — keep it in step with
+ * that schema, or a valid capture is refused by multer before it is validated.
+ * The batch pickup shares this middleware and sends three (signedByName, note,
+ * orders).
  */
 export const uploadPodFiles = multer({
   storage: multer.memoryStorage(),
   limits: {
     files: 2,
-    fields: 4,
+    fields: 6,
     fileSize: Math.max(env.POD_MAX_PHOTO_BYTES, env.POD_MAX_SIGNATURE_BYTES),
   },
   fileFilter: (_req, file, cb) => {

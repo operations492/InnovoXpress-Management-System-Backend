@@ -1,6 +1,7 @@
 import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
 import { haversineMetres, plottable, type LatLng } from '../../utils/geo.js';
+import { pieceCount } from '../../utils/scanMatch.js';
 import type { CreateRouteInput, ReorderRouteInput } from '../../schemas/route.schema.js';
 import * as engine from '../routing/routing.google.js';
 import { notifyDriverRoute } from './routes.notify.js';
@@ -9,8 +10,10 @@ import {
   collapseConsecutive,
   groupByPin,
   isAccurate,
+  pickupModeFor,
   routeProgress,
   straightLine,
+  type PickupMode,
 } from './routes.plan.js';
 import * as repo from './routes.repository.js';
 
@@ -221,7 +224,11 @@ function present(route: repo.RouteRow) {
     needsReview: stops.some((s) =>
       s.issues.some((issue) => issue !== 'delivered' && issue !== 'out-of-order'),
     ),
-    progress: { delivered: progress.delivered, total: progress.total },
+    progress: {
+      delivered: progress.delivered,
+      total: progress.total,
+      pickedUp: progress.pickedUp,
+    },
     /** The first of the driver's stops still to deliver, in the saved order. */
     nextSeq: progress.nextSeq,
     /** When an operator last pressed Send, and which version the driver was given. */
@@ -556,6 +563,7 @@ export interface DriverRouteStopDto {
   receiverLine1: StopConsignment['receiverLine1'];
   receiverCity: StopConsignment['receiverCity'];
   receiverProvince: StopConsignment['receiverProvince'];
+  receiverPhone: SnapshotConsignment['receiverPhone'];
   /** Where the plan put this stop when it was Sent. */
   lat: number;
   lng: number;
@@ -563,6 +571,20 @@ export interface DriverRouteStopDto {
   pickupBefore: Date | null;
   deliverAfter: Date | null;
   deliverBefore: Date | null;
+  /** Whether this order is collected at the route's start (the shared pickup). */
+  pickupMode: PickupMode;
+  sender: {
+    name: SnapshotConsignment['senderName'];
+    line1: SnapshotConsignment['senderLine1'];
+    city: SnapshotConsignment['senderCity'];
+    lat: number | null;
+    lng: number | null;
+  };
+  /** Labels printed for the order — piece codes run `{orderNo}-001` … this many. */
+  pieces: number;
+  clientReference: SnapshotConsignment['clientReference'];
+  /** The order's non-empty item references, each a code a parcel can be scanned by. */
+  itemCodes: string[];
 }
 
 export interface DriverRouteDto {
@@ -571,9 +593,25 @@ export interface DriverRouteDto {
   sentAt: Date | null;
   start: { lat: number; lng: number; label: string | null };
   end: { lat: number; lng: number; label: string | null } | null;
-  progress: { delivered: number; total: number };
+  progress: { delivered: number; total: number; pickedUp: number };
   nextSeq: number | null;
+  /** The saved road line for the Sent order as `[lat, lng]` pairs, or null when there is none. */
+  line: [number, number][] | null;
   stops: DriverRouteStopDto[];
+}
+
+type SnapshotConsignment = repo.SnapshotConsignmentRow;
+
+/**
+ * The line the phone draws: the one stored with the Send, else — for a route Sent
+ * before that was stored — the saved calculation when it belongs to the Sent version.
+ */
+function sentLineOf(route: repo.RouteRow): [number, number][] | null {
+  const stored = savedLine(route.sentLine);
+  if (stored.length > 0) return stored;
+  if (route.sentVersion === null || route.calculatedVersion !== route.sentVersion) return null;
+  const planned = savedLine(route.plannedLine);
+  return planned.length > 0 ? planned : null;
 }
 
 interface SentStop {
@@ -606,7 +644,8 @@ function sentOrderOf(route: repo.RouteRow): SentStop[] {
 /**
  * The Sent plan as the driver's phone reads it.
  *
- * The phone polls this, so it makes NO routing-engine call: no line, no totals.
+ * The phone polls this, so it makes NO routing-engine call and no totals: the line
+ * is the one saved at Send (`sentLineOf`), or null.
  * The order is the one last Sent (`sentStops`), not the console's live plan, so a
  * reorder does not move the driver's list until an operator presses Resend. Orders
  * that have since gone to someone else (or back to the pool) are left out and the
@@ -619,6 +658,7 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
   const order = sentOrderOf(route);
   const consignments = await repo.findConsignmentsForSnapshot(order.map((s) => s.consignmentId));
   const byId = new Map(consignments.map((c) => [c.id, c]));
+  const start = { lat: route.startLat, lng: route.startLng };
 
   const stops: DriverRouteStopDto[] = [];
   for (const snap of order) {
@@ -633,9 +673,23 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
       receiverLine1: c.receiverLine1,
       receiverCity: c.receiverCity,
       receiverProvince: c.receiverProvince,
+      receiverPhone: c.receiverPhone,
       lat: snap.lat,
       lng: snap.lng,
       ...windowOf(c),
+      pickupMode: pickupModeFor({ lat: c.senderLat, lng: c.senderLng }, start),
+      sender: {
+        name: c.senderName,
+        line1: c.senderLine1,
+        city: c.senderCity,
+        lat: c.senderLat,
+        lng: c.senderLng,
+      },
+      pieces: pieceCount(c),
+      clientReference: c.clientReference,
+      itemCodes: c.items
+        .map((i) => i.barcode)
+        .filter((b): b is string => typeof b === 'string' && b.trim() !== ''),
     });
   }
 
@@ -653,8 +707,13 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
         route.endLat !== null && route.endLng !== null
           ? { lat: route.endLat, lng: route.endLng, label: route.endLabel }
           : null,
-      progress: { delivered: progress.delivered, total: progress.total },
+      progress: {
+        delivered: progress.delivered,
+        total: progress.total,
+        pickedUp: progress.pickedUp,
+      },
       nextSeq: progress.nextSeq,
+      line: sentLineOf(route),
       stops,
     },
   };

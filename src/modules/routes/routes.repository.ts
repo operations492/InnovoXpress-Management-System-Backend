@@ -3,7 +3,7 @@ import { prisma } from '../../config/prisma.js';
 
 /** All Prisma access for planned routes. */
 
-/** What a stop shows about its order — shared by the console's stops and the phone's snapshot. */
+/** What a stop shows about its order — the console's stops; the phone's snapshot extends it. */
 const stopConsignmentSelect = {
   id: true,
   orderNo: true,
@@ -21,6 +21,28 @@ const stopConsignmentSelect = {
   deliverAfter: true,
   deliverBefore: true,
 } satisfies Prisma.ConsignmentSelect;
+
+/**
+ * What the driver's phone needs on top of a stop to run the route: who to call at
+ * the door, where the goods are collected, and every code a parcel of the order can
+ * be scanned by. Used only by `findConsignmentsForSnapshot`, so console reads stay
+ * as narrow as they were.
+ */
+const snapshotConsignmentSelect = {
+  ...stopConsignmentSelect,
+  receiverPhone: true,
+  clientReference: true,
+  senderName: true,
+  senderLine1: true,
+  senderCity: true,
+  senderLat: true,
+  senderLng: true,
+  items: { select: { barcode: true, qty: true } },
+} satisfies Prisma.ConsignmentSelect;
+
+export type SnapshotConsignmentRow = Prisma.ConsignmentGetPayload<{
+  select: typeof snapshotConsignmentSelect;
+}>;
 
 const stopSelect = {
   id: true,
@@ -56,6 +78,7 @@ const routeSelect = {
   sentById: true,
   sentVersion: true,
   sentStops: true,
+  sentLine: true,
   driver: { select: { id: true, name: true, code: true, mapColorIndex: true } },
   stops: { select: stopSelect, orderBy: { seq: 'asc' } },
 } satisfies Prisma.RouteSelect;
@@ -95,6 +118,10 @@ export function findById(routeId: string) {
  *
  * `sentStops` is the order the phone keeps until the next Send: the stops in seq
  * order with the pins the plan put them at. Later edits change the live stops only.
+ *
+ * `sentLine` is the road line that goes with that order — copied only when the saved
+ * calculation belongs to exactly the version being sent, else cleared, so the phone
+ * never draws a line through an order it was not given.
  */
 export async function markSent(routeId: string, userId: string) {
   return prisma.$transaction(async (tx) => {
@@ -104,15 +131,19 @@ export async function markSent(routeId: string, userId: string) {
     });
     if (marked.count === 0) return null;
 
-    const { version } = await tx.route.findUniqueOrThrow({
+    const { version, calculatedVersion, plannedLine } = await tx.route.findUniqueOrThrow({
       where: { id: routeId },
-      select: { version: true },
+      select: { version: true, calculatedVersion: true, plannedLine: true },
     });
     const stops = await tx.routeStop.findMany({
       where: { routeId },
       orderBy: { seq: 'asc' },
       select: { consignmentId: true, plannedLat: true, plannedLng: true },
     });
+    const sentLine =
+      calculatedVersion === version && Array.isArray(plannedLine) && plannedLine.length > 0
+        ? (plannedLine as Prisma.InputJsonValue)
+        : Prisma.DbNull;
     return tx.route.update({
       where: { id: routeId },
       data: {
@@ -122,6 +153,7 @@ export async function markSent(routeId: string, userId: string) {
           lat: s.plannedLat,
           lng: s.plannedLng,
         })),
+        sentLine,
       },
       select: routeSelect,
     });
@@ -129,13 +161,14 @@ export async function markSent(routeId: string, userId: string) {
 }
 
 /**
- * The orders behind a Sent snapshot, with the same fields a stop carries, so the
- * phone sees each order's status and owner as they are now.
+ * The orders behind a Sent snapshot, with the fields a stop carries plus what the
+ * phone needs to run the route, so it sees each order's status and owner as they
+ * are now.
  */
-export function findConsignmentsForSnapshot(ids: string[]) {
+export function findConsignmentsForSnapshot(ids: string[]): Promise<SnapshotConsignmentRow[]> {
   return prisma.consignment.findMany({
     where: { id: { in: ids } },
-    select: stopConsignmentSelect,
+    select: snapshotConsignmentSelect,
   });
 }
 

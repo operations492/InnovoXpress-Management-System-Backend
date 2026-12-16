@@ -13,6 +13,7 @@ import type {
   ChangeStatusInput,
   CreateConsignmentInput,
   ItemInput,
+  StatusBulkInput,
   UpdateConsignmentInput,
 } from '../../schemas/consignment.schema.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
@@ -504,6 +505,73 @@ export async function changeStatus(
   });
 
   return getConsignment(consignmentId);
+}
+
+/** Who is asking for a bulk status change: drivers may only move their own orders. */
+export interface BulkCaller {
+  actor: Actor;
+  role: string;
+  driverId: string | null;
+}
+
+/**
+ * Move many orders along the same manual step — a driver's route run ("Start
+ * route", "Arrived at pickup", "Start deliveries") or a dispatcher acting for one.
+ *
+ * Each order goes through the SAME `changeStatus` as `PATCH /:id/status`, so the
+ * transition rules, the compare-and-swap and the tracking event are identical;
+ * this only loops. Partial success, sequential, failures collected — the same
+ * contract as `unassignDriverBulk`.
+ *
+ * The route has no role gate, so ownership is checked here, per order, the way
+ * `allowOperatorOrAssignedDriver` checks it for the single call: a driver gets
+ * the same FORBIDDEN answer, with no order number, for "not yours" and "does not
+ * exist", so the bulk call cannot be used to probe which ids are real.
+ */
+export async function changeStatusBulk(input: StatusBulkInput, caller: BulkCaller) {
+  const ids = [...new Set(input.consignmentIds)];
+  const isDriver = caller.role === 'driver';
+
+  const known = await repo.findOrderNumbers(ids);
+  const orderNoOf = new Map(known.map((c) => [c.id, c.orderNo]));
+
+  const updated: { id: string; orderNo: string | null }[] = [];
+  const failed: BulkFailure[] = [];
+
+  for (const id of ids) {
+    if (isDriver) {
+      const row = caller.driverId ? await repo.findForUpdate(id) : null;
+      if (!row || row.driverId !== caller.driverId) {
+        failed.push({
+          id,
+          orderNo: null,
+          code: 'FORBIDDEN',
+          message: 'This consignment is not assigned to you',
+        });
+        continue;
+      }
+    }
+
+    try {
+      await changeStatus(id, { status: input.status, note: input.note }, caller.actor);
+      updated.push({ id, orderNo: orderNoOf.get(id) ?? null });
+    } catch (err) {
+      if (!(err instanceof AppError)) throw err;
+      failed.push({
+        id,
+        orderNo: orderNoOf.get(id) ?? null,
+        code: err.code,
+        message: err.message,
+      });
+    }
+  }
+
+  return {
+    status: input.status,
+    updated,
+    failed,
+    counts: { requested: ids.length, updated: updated.length, failed: failed.length },
+  };
 }
 
 /**

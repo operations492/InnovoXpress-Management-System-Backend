@@ -273,6 +273,9 @@ gets 403 on every request because it has no profile.
 | DELETE | `/:id/assign` | operator+ | unassign |
 | POST | `/assign-bulk` | operator+ | assign many, partial success |
 | POST | `/unassign-bulk` | operator+ | unassign many, partial success |
+| POST | `/status-bulk` | operator, or the assigned driver (per id) | many manual steps, partial success — §4.18 |
+| POST | `/pickup-batch` | operator, or the assigned driver (per order) | one signature + photo picks up many orders — §4.18 |
+| GET | `/labels.pdf?ids=` | operator+ | labels for many orders in one PDF — §4.18 |
 | GET | `/:id/nearest-drivers` | operator+ | §4.9 |
 | GET | `/:id/driver-route` | operator+ | §4.9 |
 | GET | `/:id/release-letter` | operator, or the assigned driver | §4.14 |
@@ -422,9 +425,11 @@ route (`routes.service.dropStopsForOrders`, §4.10).
 | PUT | `/:leg/files` | admin | replace the two files of an existing proof; no status change |
 
 **Capture request**: `multipart/form-data` with file fields `photo` and `signature` (both required),
-body fields `capturedByDriverId?`, `signedByName?` (1–120), `note?` (≤500), optional header
-`Idempotency-Key`. Middleware order is deliberate: params → ownership → multer → body schema, so an
-unauthorised request never reads the upload off the wire.
+body fields `capturedByDriverId?`, `signedByName?` (1–120), `note?` (≤500), `scanCode?` (1–200) and
+`scanMethod?` (`SCANNED | KEYED`, requires `scanCode`; a code that is not this order's is 409
+`SCAN_MISMATCH` before any upload — §4.18), optional header `Idempotency-Key`. Middleware order is
+deliberate: params → ownership → multer → body schema, so an unauthorised request never reads the
+upload off the wire.
 
 Rules, in the order they are checked:
 
@@ -451,6 +456,8 @@ Rules, in the order they are checked:
 { "leg": "PICKUP", "capturedAt": "…", "signedByName": "…" | null, "itemCount": 3 | null,
   "capturedByDriver": { "id", "name" } | null,
   "gps": { "lat", "lng", "accuracyM": 12 | null, "fixAt": "…" | null } | null,  // pod* columns; fixAt = device fix time, not capture
+  "scanCode": "…" | null, "scanMethod": "SCANNED" | "KEYED" | null,
+  "batch": { "id", "size": 25 } | null,          // a batch pickup (§4.18); size = proofs sharing batchId
   "photo":     { "mime", "bytes", "url" },      // url is a signed link
   "signature": { "mime", "bytes", "url" },
   "replacedAt": null, "expiresInSeconds": 300 }  // POD_SIGNED_URL_TTL
@@ -625,14 +632,14 @@ no route if any assignment fails.
 | Method | Path | Body | Behaviour |
 |---|---|---|---|
 | POST | `/` | `{ driverId, consignmentIds, start: { lat, lng, label? }, end?: { lat, lng, label? }, clientKey? }` | Validates driver active and on shift (409), every order exists (400), is assigned to that driver (409), not delivered (409), has receiver coordinates (400), start/end plottable (400). Orders whose drop pins lie within **15 m** become one waypoint with consecutive seqs (`groupByPin`); more than **25 merged stops → 400 "split into two routes", before any Google call** (it used to surface as a misleading 503). Asks Google Routes for the order (**503 if the engine is down — there is no honest order to save**). Supersedes the driver's previous ACTIVE route in the same transaction. `clientKey` makes a double-tap return the first route |
-| GET | `/me` | | **Driver only** (`requireDriver`, registered before the file-wide operator gate; an operator gets 403). `{ data: null }`, or the driver's ACTIVE **Sent** route as it was **last sent** — the `sentStops` snapshot minus orders no longer assigned to that driver, renumbered, with `version` = `sentVersion`: `id`, `version`, `sentAt`, `start`, `end`, `progress { delivered, total }`, `nextSeq`, and stops (seq, consignmentId, orderNo, status, receiver name / line1 / city / province, lat/lng, pickup and deliver windows). Unsent edits never reach the phone. **No Google call**: the phone polls it |
+| GET | `/me` | | **Driver only** (`requireDriver`, registered before the file-wide operator gate; an operator gets 403). `{ data: null }`, or the driver's ACTIVE **Sent** route as it was **last sent** — the `sentStops` snapshot minus orders no longer assigned to that driver, renumbered, with `version` = `sentVersion`: `id`, `version`, `sentAt`, `start`, `end`, `progress { delivered, total, pickedUp }`, `nextSeq`, `line`, and stops (seq, consignmentId, orderNo, status, receiver name / line1 / city / province / phone, lat/lng, pickup and deliver windows, plus the route-run fields `pickupMode`, `sender`, `pieces`, `clientReference`, `itemCodes` — §4.18). Unsent edits never reach the phone. **No Google call**: the phone polls it |
 | GET | `/driver/:driverId` | | **200 with `{ route: null }`** when there is none; otherwise the route below, from the saved line. **No Google call** |
 | DELETE | `/driver/:driverId` | | supersedes the active route (404 if none); assignments survive |
 | PATCH | `/:id/sequence` | `{ consignmentIds, version, recalculate? }` | `consignmentIds` must be an **exact permutation** of the current stops (400 otherwise). `version` mismatch → 409 (another dispatcher edited it). Sets `sequenceSource: MANUAL`, bumps `version`. **No Google call** — the route reads not accurate until recalculated — unless `recalculate: true` (the optimise **Apply**), which redraws and saves the line and totals. Uses a DEFERRABLE unique on `(routeId, seq)` so the shuffle can pass through duplicates |
 | DELETE | `/:id/stops/:consignmentId?version=N` | | removes one stop and renumbers; **no Google call**, so the route reads not accurate. 409 on a stale `version` or if it is the only stop; 404 if the order is not on the route |
 | POST | `/:id/recalculate` | `{ version }` | draws the saved order through Google and saves `plannedLine`, the totals, `calculatedVersion` and `calculatedAt`. 409 on a stale `version`, 503 if the engine is down |
 | POST | `/:id/optimise` | | **preview only, saves nothing**: `{ consignmentIds, version, unchanged, current: { distanceM, durationS }, proposed: {…}, saves: {…} }`. 503 if the engine is down, 409 if no tour is possible |
-| POST | `/:id/send` | | stamps `sentAt` / `sentById` / `sentVersion` and stores the `sentStops` snapshot. The first send pushes `route-assigned`; a **resend** after changes pushes `route-updated`. 409 if the route is not ACTIVE |
+| POST | `/:id/send` | | stamps `sentAt` / `sentById` / `sentVersion` and stores the `sentStops` snapshot, plus `sentLine` — the saved `plannedLine` when it was drawn for the version being sent, else null (`routeRun.sql`, §4.18). The first send pushes `route-assigned`; a **resend** after changes pushes `route-updated`. 409 if the route is not ACTIVE |
 
 Route DTO: `{ id, driver, status: 'ACTIVE' | 'SUPERSEDED', version, start, end, sequenceSource:
 'OPTIMISED' | 'MANUAL', stops: [{ seq, consignmentId, orderNo, status, plannedLat, plannedLng, issues[] }],
@@ -653,8 +660,8 @@ driver is not). Any issue except `delivered` and `out-of-order` sets `needsRevie
 **Pushes** (`routes.notify.ts`, fire-and-forget, the `jobs` channel of the shared `utils/push.ts`):
 `{ kind: 'route-assigned', routeId }` on the first send; `route-updated` on a resend; `route-cancelled`
 when a Sent route is cleared or replaced by a new one. Reorders, stop removals and auto-drops push
-nothing — the driver keeps the sent order until an operator resends. The current driver app opens home
-for a kind it does not know; a route card read from `/routes/me` comes later.
+nothing — the driver keeps the sent order until an operator resends. The driver app answers all three
+by refreshing its route from `/routes/me` (the Route section of Tasks, §4.18).
 
 **Auto-drop.** After any unassign or driver swap (single or bulk, §4.5), `consignments.service` calls
 `routes.service.dropStopsForOrders(ids)`: each order's stop leaves its old driver's ACTIVE route, the rest
@@ -871,6 +878,7 @@ no template or it is unreadable.
 | GET | `/:id/label.pdf` | operator+ | one 4x6 label per piece, `inline` PDF |
 | GET | `/:id/docket.pdf` | operator+ | one A4 sheet, receiver's copy over sender's, each barcoded |
 | GET | `/:id/pod-report.pdf` | operator+ | the proof report; **409 unless the order is `DELIVERED`** |
+| GET | `/labels.pdf?ids=a,b,c` | operator+ | the same labels for up to 95 orders (`MAX_ROUTE_STOPS`), in the given order (route Print labels — §4.18) |
 
 **Three documents, never one combined PDF.** Labels go on a thermal roll and the docket on office
 paper — usually different printers — so a combined file would be split by hand every single time.
@@ -1134,6 +1142,105 @@ byName } | null, lastAt, lastByName }` — retracted notes excluded, one batched
 ids folded in the service, zeros/nulls when none. The list query takes `opsFlag=open|cancelled` (some
 open action / a standing cancellation).
 
+### 4.18 Route run — `/consignments/status-bulk`, `/consignments/pickup-batch`, `/consignments/labels.pdf`
+
+How a driver works a **Sent** planned route (§4.10) — typically ~25 orders sharing one pickup at
+`route.start` and many drops. The driver app's Tasks screen is split: ordinary jobs on top, a **Route**
+section below in route sequence. The run:
+
+1. **Start route** — `POST /consignments/status-bulk` → `EN_ROUTE_TO_PICKUP` for the pickup list.
+2. **Arrived at pickup** — bulk → `AT_PICKUP`. **Waiting is still billed per order, exactly as
+   today**: each order's own "arrived" event to its own proof (`waitsOf`, "Rating"). Nothing about
+   rating knows a batch exists.
+3. **Load scan** — each parcel is scanned on the phone: our 4x6 piece label `{orderNo}-{NNN}`, our
+   docket `{orderNo}`, the client's reference (External ID) or an item reference. Typing the code is
+   allowed and recorded as `KEYED`. The scan list lives on the phone until the batch is sent.
+4. **Finish & sign** — shipper name + **one** signature + **one** photo → **one**
+   `POST /consignments/pickup-batch`. Every scanned order becomes `PICKED_UP`, each with its own proof
+   row and its own copy of the two files.
+5. **Start deliveries** — bulk → `EN_ROUTE_TO_DELIVERY`.
+6. **Each stop**, in sequence: Navigate (Google Maps app) → Arrived (`PATCH /:id/status` `AT_DELIVERY`,
+   unchanged) → **Scan to deliver** (must match that order; a parcel of another loaded route order asks
+   "deliver it here instead?") → the existing delivery capture (§4.6), now also sending `scanCode` /
+   `scanMethod`.
+
+**Still a plan.** The sequence never blocks anything; statuses, the lifecycle, the proof transaction and
+invoicing are unchanged. Everything here is additive, and old app builds keep working — they simply
+never send the new fields.
+
+| Method | Path | Who | Body | Result / errors |
+|---|---|---|---|---|
+| POST | `/consignments/status-bulk` | any signed-in caller — **no role gate**; drivers use it like `PATCH /:id/status` | `{ consignmentIds: 1..MAX_BULK_ASSIGN, status: EN_ROUTE_TO_PICKUP \| AT_PICKUP \| EN_ROUTE_TO_DELIVERY \| AT_DELIVERY, note? }` (`statusBulkSchema`, strict; `note` as in `PATCH /status`) | 200 `{ status, updated: [{ id, orderNo }], failed: [{ id, orderNo, code, message }], counts: { requested, updated, failed } }`. Ids are deduped, then each runs the ordinary `changeStatus` one by one, so every rule of `PATCH /:id/status` holds per order; an `AppError` becomes a `failed[]` entry with its code, anything else is a 500. **A driver:** an id that is missing **or** not assigned to them fails `FORBIDDEN` "This consignment is not assigned to you" with `orderNo: null` — the same answer for both, so ids cannot be probed; a driver login with no linked driver fails every id. Operators and admins skip the ownership check |
+| POST | `/consignments/pickup-batch` | operator, or a driver for their own orders | multipart: files `photo` + `signature` (the §4.6 multer and limits), text fields `signedByName`, `note?`, `orders` (a JSON string); header **`Idempotency-Key` required** (400 "Idempotency-Key header is required") | 200 `{ batchId, pickedUp: [{ id, orderNo, replayed }], failed: [{ id, orderNo, code, message }], counts: { requested, pickedUp, failed } }` |
+| GET | `/consignments/labels.pdf?ids=a,b,c` | operator+ | — | one `inline` PDF: the §4.15 4x6 labels for every piece of every order, in the **given** order (`labelsQuerySchema`: 1–95 unique non-empty ids (`MAX_LABEL_ORDERS` = `MAX_ROUTE_STOPS`), strict). 404 if any id is missing. Registered before `/:id` |
+
+**`orders`** (`pickupBatchSchema`, parsed from the text field) is `[{ consignmentId, itemCount, scanCode
+(1–200), scanMethod: 'SCANNED' | 'KEYED', note? }]`, 1..MAX_BULK_ASSIGN, each object strict, ids
+unique. `signedByName`, `itemCount` and `note` follow the single-capture rules (§4.6).
+
+**Pickup batch rules** (`pod.service.captureBatchPickup`):
+
+- `batchId` is a UUID formatted from sha256 of the `Idempotency-Key`, so a retry keeps the same batch.
+- Missing photo or signature → 400, like a single capture; magic bytes decide the type as usual.
+- Each order in turn: a driver's order that is missing or not theirs → `FORBIDDEN` (`orderNo: null`);
+  the scan does not match the order (below) → `SCAN_MISMATCH`; a PICKUP proof already stored under
+  another key → `ALREADY_PICKED_UP`; not `AT_PICKUP` and not a replay → `WRONG_STATUS`. Otherwise it is
+  the **ordinary** `captureProof(id, 'PICKUP', …)` with idempotency key `{Idempotency-Key}:{consignmentId}`
+  and the `batchId` — so each order gets its own proof row, its own files at its own deterministic path,
+  its own status compare-and-swap, tracking event and POD coordinate. The paperwork gate still applies
+  per order; its refusal is reported as `DOCUMENTS_UNSIGNED` where it can be told apart. An `AppError` is
+  a `failed[]` entry; anything else is a 500.
+- **Not one transaction across orders, on purpose**: one bad order must not hold back 24 good ones. A
+  retry with the same key replays what was done (`replayed: true`) and finishes the rest.
+
+**Scan matching** (`src/utils/scanMatch.ts`, pure; mirrored in the driver app's
+`features/route/scanMatch.ts`). `normaliseScan` trims, removes all whitespace and upper-cases; an empty
+code matches nothing. `matchScan(code, { orderNo, pieces, clientReference, itemCodes })` →
+`{ via, piece } | null`, compared normalised:
+
+| `via` | Matches | Printed by |
+|---|---|---|
+| `ORDER` | the order number | our docket |
+| `PIECE` | `{orderNo}-NNN`, exactly three digits, 1 ≤ NNN ≤ pieces | our 4x6 label |
+| `CLIENT_REF` | `clientReference`, when non-empty and not equal to the order number | the client |
+| `ITEM_REF` | any non-empty item `barcode` (shown as "Reference") | the client |
+
+`pieceCount` and `pieceCode` moved here from `documents.render.ts` (which re-exports them), so a label
+and a scan can never disagree about what NNN means. **A client's own barcode matches only when it was
+saved on the order** — as the External ID or an item Reference. A carton carrying a client code we
+never recorded is a `SCAN_MISMATCH`; the driver types our order number instead (recorded `KEYED`).
+
+**Single capture** (`POST /:id/pod/:leg`, §4.6) gains optional `scanCode` (trimmed, 1–200) and
+`scanMethod` (`SCANNED | KEYED`, requires `scanCode`). When `scanCode` is sent it is matched **before
+any upload**; no match → **409 `SCAN_MISMATCH`** "That barcode does not belong to {orderNo}". Absent →
+exactly as before. The per-leg read DTO gains `scanCode`, `scanMethod` and `batch: { id, size } | null`
+(`size` = proofs sharing the `batchId`); the console's POD panel prints "Scanned {code}" / "Typed in:
+{code}" / "Not scanned", and "Batch pickup · one signature for N orders" when `size > 1`.
+
+**`GET /routes/me` additions** (§4.10, still no Google call): `line: [[lat, lng], …] | null` — the
+`sentLine` frozen by `POST /:id/send` when the saved line was drawn for the version being sent, else
+`plannedLine` when `calculatedVersion === sentVersion`, else null; `progress.pickedUp` (orders at
+`PICKED_UP` or later, `routeProgress`); and per stop `receiverPhone`, `pickupMode`, `sender { name,
+line1, city, lat, lng }`, `pieces`, `clientReference`, `itemCodes` (non-empty item barcodes) — what the
+phone needs to scan offline. `pickupMode` (`routes.plan.pickupModeFor`) is `START` when the sender pin
+lies within `SAME_PICKUP_M` (200 m) of `route.start`, `ELSEWHERE` beyond it, `UNKNOWN` when the pin is
+not plottable. The app's shared pickup list is the `START` and `UNKNOWN` stops; `ELSEWHERE` orders are
+not part of it and are collected on their own, with the ordinary single capture.
+
+**Columns** (`prisma/sql/routeRun.sql`, additive and nullable, last in the applier's order):
+`proofs_of_delivery."scanCode"` text (CHECK length ≤ 200), `"scanMethod"` text (CHECK `SCANNED` |
+`KEYED`), `"batchId"` uuid with a partial index where not null; `routes."sentLine"` jsonb. Prisma:
+`ProofOfDelivery.scanCode / scanMethod / batchId (@db.Uuid)`, `Route.sentLine Json?`. Apply it with
+`npm run db:constraints` before deploying the backend that writes them.
+
+**Console.** The route panel gains **Print labels** (`labels.pdf` with the stop ids in sequence) and
+"Picked up X of N · Delivered Y of N"; `dispatch:tasks` invalidations also refresh `['routes']`.
+
+**Driver app.** Scanning uses `expo-camera` (`CameraView`; Code 128, QR, EAN-13, Code 39), so it needs
+the package and **a new native build** — an over-the-air JS update is not enough. A batch pickup sits in
+the offline proof outbox as its own entry kind (`batch-pickup`) and is never dropped by the outbox cap;
+the `route-assigned` / `route-updated` / `route-cancelled` pushes now open the route.
+
 ---
 
 ## 5. Data model
@@ -1148,14 +1255,14 @@ open action / a standing cancellation).
 | `users` | profile for a Supabase login | `id` **is** `auth.users.id`; `email` unique; `role`; `active`; `driverId` unique |
 | `consignments` | the job | snapshots of sender and receiver (never references); `orderNo` unique; `(clientId, clientReference)` unique; `serviceLevelId` FK **Restrict**; `clientId`/`driverId` FK **Restrict**; four NOT NULL windows; `assignedAt`/`pickedUpAt`/`deliveredAt`; indexes on `(clientId,status)`, `(driverId,status)`, `serviceLevelId`, `status`, `createdAt`, `deliverBefore` |
 | `items` | lines on a job | `barcode` (the "Reference"), `description`, `qty`, `weightLb` Decimal(10,3), `lengthIn`/`widthIn`/`heightIn` Decimal(8,2); **no cubic column** |
-| `proofs_of_delivery` | photo + signature per leg | `(consignmentId, leg)` unique; file paths, mimes, byte counts; `signedByName`; `capturedByDriverId` (SetNull), `capturedByUserId`, `idempotencyKey`, `replacedAt` |
+| `proofs_of_delivery` | photo + signature per leg | `(consignmentId, leg)` unique; file paths, mimes, byte counts; `signedByName`; `capturedByDriverId` (SetNull), `capturedByUserId`, `idempotencyKey`, `replacedAt`; nullable `scanCode` / `scanMethod` / `batchId` (§4.18) |
 | `tracking_events` | audit trail | `fromStatus?` → `toStatus`, `driverId` (SetNull), `actorUserId`, `actorEmail` (plain columns so history survives account deletion), `note`, `recordedAt` |
 | `order_counters` | order-number sequence | PK `(clientId, dateKey)`, `lastSeq`; one atomic upsert per create |
 | `driver_positions` | live position, one row per driver | PK `driverId`, overwritten forever; `consignmentId` has **no FK** on purpose (a stale job id is better than losing the position); `recordedAt` is device time |
 | `chat_conversations` | DM or space | `type`; `directKey` unique for DIRECT (sorted member ids), NULL for spaces; `lastMessageAt` |
 | `chat_members` | membership + read state | PK `(conversationId, userId)`; `role` OWNER \| MEMBER; `lastReadAt` |
 | `chat_messages` | messages | `senderId` is a plain column (history survives deletion); `type` TEXT \| SYSTEM; attachment columns; `attachmentIsImage` set only by magic bytes; `(conversationId, clientMessageId)` unique; `deletedAt` exists for future use, no delete endpoint yet |
-| `routes` | a plan per driver | `status` ACTIVE \| SUPERSEDED (partial unique index: one ACTIVE per driver); `version` for optimistic locking; start/end coordinates and labels; `sequenceSource`; `plannedDistanceM`/`plannedDurationS` (cosmetic, recomputed); `(driverId, clientKey)` unique |
+| `routes` | a plan per driver | `status` ACTIVE \| SUPERSEDED (partial unique index: one ACTIVE per driver); `version` for optimistic locking; start/end coordinates and labels; `sequenceSource`; `plannedDistanceM`/`plannedDurationS` (cosmetic, recomputed); `(driverId, clientKey)` unique; nullable `sentLine` jsonb, the line frozen at send (§4.18) |
 | `route_stops` | one stop | `seq` ≥ 1, unique per route **DEFERRABLE**; `plannedLat`/`plannedLng` snapshot for detecting moved addresses; `(routeId, consignmentId)` unique |
 | `rate_cards` · `rate_card_clients` | price books; which customers use each (`sharedRateCards.sql`, §6 Rating) | no `clientId` on a card: the link table (PK `(rateCardId, clientId)`, card Cascade, client Restrict) joins it to any number of customers and holds a trigger-kept copy of the card's `validFrom`/`validTo`/`active`, under an EXCLUDE constraint — one active card per customer per date; `zoneListId` nullable; `isGeneric` (one card, never flipped, never deleted); `revision` bumped by triggers |
 | `quotes` | one saved quote version (`quotes.sql`, §4.16) | `ref` `Q-000123` + `version` unique; one `isCurrent` per ref and per order (partial unique indexes); `consignmentId` null for a quick quote; snapshots of client, level, addresses, card values and final values, totals (`total` after `discountPct` / `discountAmount`, `discounts.sql`), `match`/`matchReason`, `inputsKey`, `calcHash`, creator name + email |
@@ -1486,7 +1593,7 @@ There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is 
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Skips** the opt-in `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `seed` | `tsx prisma/seed.ts` (destructive) |
@@ -1525,6 +1632,8 @@ src/
   utils/orderNo.ts          atomic order-number allocation
   utils/imageSniff.ts       PNG/JPEG/WebP by magic bytes
   utils/discount.ts         applyDiscount(totalBefore, pct) — discount % off a total, quotes and invoices
+  utils/scanMatch.ts        pure: normaliseScan, matchScan (ORDER / PIECE / CLIENT_REF / ITEM_REF),
+                            pieceCount, pieceCode (moved from documents.render, re-exported there) — §4.18
   utils/geo.ts              haversineMetres, plottable (fallback only; the engine for anything an operator acts on)
   utils/pagination.ts       paginate, buildPageMeta { total, page, pageSize, totalPages }
   utils/httpError.ts        AppError factories; utils/asyncHandler.ts
@@ -1538,11 +1647,13 @@ src/
                             quoteReports.{routes,controller,service,repository,rules}
   modules/clients/clientCode.ts   pure: generated codes for operator quick-create, reserved codes
   modules/routes/           routes.plan (pure: groupByPin, chooseOpenEnd, collapseConsecutive,
-                            routeProgress) · routes.notify (fire-and-forget driver pushes, `jobs` channel) ·
+                            routeProgress, pickupModeFor / SAME_PICKUP_M) · routes.notify
+                            (fire-and-forget driver pushes, `jobs` channel) ·
                             routes.service also exports dropStopsForOrders (auto-drop, called by consignments)
   modules/consignmentNotes/ the Ops Log (§4.17): consignmentNotes.rules (pure: standing / open / can,
                             DTOs, summary, filter) · routes · controller · service · repository
-  schemas/quote.schema.ts, quoteReports.schema.ts, consignmentNote.schema.ts
+  schemas/quote.schema.ts, quoteReports.schema.ts, consignmentNote.schema.ts,
+          documents.schema.ts (labelsQuerySchema)
 prisma/
   schema.prisma             16 models, 10 enums, documented inline
   sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, manual reset_driver_shifts(); no pg_cron jobs
@@ -1569,8 +1680,11 @@ prisma/
                             (jsonb) — the saved line and the last-sent order; additive, nullable,
                             after routeDispatch.sql
   sql/consignmentNotes.sql  consignment_notes (the Ops Log): CHECKs, append-only UPDATE trigger,
-                            partial indexes, RLS lockdown, dispatch:tasks trigger; additive, last
-                            in the order (after routeLine.sql)
+                            partial indexes, RLS lockdown, dispatch:tasks trigger; additive, after
+                            routeLine.sql
+  sql/routeRun.sql          route run (§4.18): proofs_of_delivery.scanCode / scanMethod (CHECKs),
+                            batchId (uuid, partial index), routes.sentLine (jsonb); additive,
+                            nullable, last in the order (after consignmentNotes.sql)
   sql/removeWalkIn.sql      drops consignments."customerName" (no walk-in); schema only, opt-in
                             (`npm run db:removeWalkIn`), after the code that stops using it is deployed
   sql/dropDriverLocations.sql  drops driver_locations (the removed GPS trail); opt-in
@@ -1697,6 +1811,11 @@ credentials for the user's and break every later Storage upload.
 | Send a route that is not ACTIVE | 409 |
 | Remove a route's only stop, or with a stale `version` | 409 |
 | Operator token on `GET /routes/me` | 403 |
+| Capture proof with a `scanCode` that is not that order's | 409 `SCAN_MISMATCH` (before any upload) |
+| `scanMethod` without `scanCode` | 400 |
+| `POST /pickup-batch` with no `Idempotency-Key` | 400 |
+| Driver `status-bulk` / `pickup-batch` naming an order that is not theirs, or does not exist | 200, that id in `failed[]` as `FORBIDDEN` with `orderNo: null` |
+| `GET /labels.pdf` with an unknown id | 404 |
 | Reorder a route with a stale `version` | 409 |
 | Reorder with a stop added or missing | 400 |
 | Driver opens a chat conversation | 403 |

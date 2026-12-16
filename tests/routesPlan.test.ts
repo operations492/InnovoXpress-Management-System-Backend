@@ -7,6 +7,8 @@ import {
   routeProgress,
   straightLine,
   isAccurate,
+  SAME_PICKUP_M,
+  pickupModeFor,
   type LatLng,
 } from '../src/modules/routes/routes.plan.js';
 
@@ -168,7 +170,73 @@ describe('routeProgress', () => {
 
   it('handles an empty route', () => {
     const p = routeProgress([]);
-    expect(p).toEqual({ delivered: 0, total: 0, nextSeq: null, outOfOrder: new Set() });
+    expect(p).toEqual({
+      delivered: 0,
+      pickedUp: 0,
+      total: 0,
+      nextSeq: null,
+      outOfOrder: new Set(),
+    });
+  });
+
+  it('counts everything from picked up onwards as picked up', () => {
+    const p = routeProgress([
+      stop(1, 'DELIVERED'),
+      stop(2, 'AT_DELIVERY'),
+      stop(3, 'EN_ROUTE_TO_DELIVERY'),
+      stop(4, 'PICKED_UP'),
+      stop(5, 'AT_PICKUP'),
+      stop(6, 'EN_ROUTE_TO_PICKUP'),
+      stop(7, 'ASSIGNED'),
+    ]);
+    expect(p.pickedUp).toBe(4);
+    expect(p.delivered).toBe(1);
+    expect(p.total).toBe(7);
+  });
+
+  it('reports nothing picked up before the pickup proof', () => {
+    const p = routeProgress([stop(1, 'AT_PICKUP'), stop(2, 'EN_ROUTE_TO_PICKUP'), stop(3, 'ASSIGNED')]);
+    expect(p.pickedUp).toBe(0);
+  });
+
+  it('counts every stop once the run is delivered', () => {
+    const p = routeProgress([stop(1, 'DELIVERED'), stop(2, 'DELIVERED')]);
+    expect(p.pickedUp).toBe(2);
+    expect(p.delivered).toBe(2);
+  });
+});
+
+describe('pickupModeFor', () => {
+  it('is 200 metres', () => {
+    expect(SAME_PICKUP_M).toBe(200);
+  });
+
+  it('is UNKNOWN when the sender has no pin', () => {
+    expect(pickupModeFor({ lat: null, lng: null }, BASE)).toBe('UNKNOWN');
+    expect(pickupModeFor({ lat: undefined, lng: undefined }, BASE)).toBe('UNKNOWN');
+    expect(pickupModeFor({ lat: BASE.lat, lng: null }, BASE)).toBe('UNKNOWN');
+  });
+
+  it('is UNKNOWN for a pin that cannot be plotted (0,0)', () => {
+    expect(pickupModeFor({ lat: 0, lng: 0 }, BASE)).toBe('UNKNOWN');
+  });
+
+  it('is START when the sender is on the route start', () => {
+    expect(pickupModeFor({ ...BASE }, BASE)).toBe('START');
+  });
+
+  it('is START 199 m from the route start', () => {
+    expect(pickupModeFor(north(BASE, 199), BASE)).toBe('START');
+    expect(pickupModeFor(east(BASE, 199), BASE)).toBe('START');
+  });
+
+  it('is ELSEWHERE 250 m from the route start', () => {
+    expect(pickupModeFor(north(BASE, 250), BASE)).toBe('ELSEWHERE');
+    expect(pickupModeFor(east(BASE, 250), BASE)).toBe('ELSEWHERE');
+  });
+
+  it('is ELSEWHERE for a sender across town', () => {
+    expect(pickupModeFor(east(BASE, 12_000), BASE)).toBe('ELSEWHERE');
   });
 });
 

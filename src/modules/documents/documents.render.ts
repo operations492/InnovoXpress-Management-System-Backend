@@ -350,21 +350,11 @@ export function drawDocket(doc: PDFKit.PDFDocument, o: PrintableConsignment, cod
 }
 
 /**
- * How many labels an order gets: one per unit of quantity, the way the reference
- * printed eight labels for a Total Qty of eight. An order with no items still
- * gets one, because something has to go on the carton.
+ * `pieceCount` (labels per order) and `pieceCode` (`{orderNo}-{NNN}`) moved to
+ * `utils/scanMatch.ts`, so the label printer and the driver's scanner share one
+ * definition of a piece. Re-exported here so existing importers are untouched.
  */
-export function pieceCount(o: PrintableConsignment): number {
-  const qty = o.items.reduce((n, it) => n + it.qty, 0);
-  // shortcut: capped at 100 pages, a pallet's worth. Raise it when someone ships
-  // more than that in one consignment and actually wants 100+ labels.
-  return Math.min(Math.max(qty, 1), 100);
-}
-
-/** The scannable id for one carton: the order number plus a piece suffix. */
-export function pieceCode(orderNo: string, piece: number): string {
-  return `${orderNo}-${String(piece).padStart(3, '0')}`;
-}
+export { pieceCount, pieceCode } from '../../utils/scanMatch.js';
 
 /* --------------------------------------------------------------- pod report */
 

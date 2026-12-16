@@ -68,6 +68,27 @@ export async function labelPdf(id: string): Promise<RenderedPdf> {
   return { filename: `${o.orderNo}-labels.pdf`, body: await collect(doc) };
 }
 
+/**
+ * Labels for several orders in one PDF — a planned route's stops, so the roll
+ * comes off the printer in the order given. Each order's pieces are drawn
+ * exactly as `labelPdf` draws them. Every order is loaded before anything is
+ * drawn, so one missing id is a 404 for the whole set rather than a roll that
+ * silently skips a stop.
+ */
+export async function labelsPdf(ids: string[]): Promise<Buffer> {
+  const orders = await Promise.all(ids.map((id) => load(id)));
+
+  const doc = new PDFDocument({ autoFirstPage: false, info: { Title: 'Route labels' } });
+  for (const o of orders) {
+    const pieces = pieceCount(o);
+    const texts = Array.from({ length: pieces }, (_, i) => pieceCode(o.orderNo, i + 1));
+    const codes = await Promise.all(texts.map((t) => barcode(t, 2, 10)));
+    codes.forEach((code, i) => drawLabel(doc, o, code, texts[i]!, i + 1, pieces));
+  }
+
+  return collect(doc);
+}
+
 /** One A4 sheet carrying the receiver's copy and the sender's copy. */
 export async function docketPdf(id: string): Promise<RenderedPdf> {
   const o = await load(id);

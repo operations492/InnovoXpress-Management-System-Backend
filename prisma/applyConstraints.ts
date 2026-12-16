@@ -52,6 +52,8 @@ const SQL_FILES = [
   'routeLine.sql',
   // Ops Log: append-only internal notes per order; needs map_broadcast_task_items() from map.sql; additive only.
   'consignmentNotes.sql',
+  // Route Run: proof scanCode / scanMethod / batchId and routes.sentLine; additive, nullable.
+  'routeRun.sql',
 ];
 
 /**

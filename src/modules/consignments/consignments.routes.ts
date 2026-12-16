@@ -11,9 +11,15 @@ import {
   consignmentIdParamSchema,
   createConsignmentSchema,
   distancePreviewSchema,
+  statusBulkSchema,
   updateConsignmentSchema,
 } from '../../schemas/consignment.schema.js';
+import { labelsQuerySchema } from '../../schemas/documents.schema.js';
+import { pickupBatchSchema } from '../../schemas/pod.schema.js';
 import podRoutes from '../pod/pod.routes.js';
+// The batch pickup is a POD capture for many orders at once; its handler lives
+// with the single-order one so both share the same multer-file plumbing.
+import * as pod from '../pod/pod.controller.js';
 import {
   listConsignmentsQuerySchema,
   servicesForClientQuerySchema,
@@ -22,7 +28,7 @@ import {
   driverRouteQuerySchema,
   nearestDriversQuerySchema,
 } from '../../schemas/routing.schema.js';
-import { uploadDocSignature, uploadOrderDoc } from '../../middleware/upload.js';
+import { uploadDocSignature, uploadOrderDoc, uploadPodFiles } from '../../middleware/upload.js';
 import {
   docFlagsSchema,
   docKindParamSchema,
@@ -91,6 +97,18 @@ router.get(
   controller.list,
 );
 
+/*
+ * One PDF of 4x6 labels for several orders, in the order the ids are given — a
+ * planned route's stops in sequence, so the roll comes off the printer in loading
+ * order. MUST stay before `/:id`, or "labels.pdf" is read as an order id.
+ */
+router.get(
+  '/labels.pdf',
+  requireMinRole('operator'),
+  validate(labelsQuerySchema, 'query'),
+  documents.labels,
+);
+
 // A driver may open a job they have been assigned — and only that one. The
 // ownership guard is what makes this safe; role alone cannot express "yours".
 router.get(
@@ -141,6 +159,28 @@ router.post(
   requireMinRole('operator'),
   validate(bulkUnassignSchema),
   controller.unassignBulk,
+);
+
+/*
+ * Route Run: the same manual step for many orders at once (Start route, Arrived
+ * at pickup, Start deliveries). No role gate, like PATCH '/:id/status': a driver
+ * moves their own jobs along. The per-record ownership check cannot run as
+ * middleware for a list of ids, so the service does it per id and answers
+ * "not yours" and "does not exist" identically.
+ */
+router.post('/status-bulk', validate(statusBulkSchema), controller.statusBulk);
+
+/*
+ * Route Run batch pickup: one signature + one photo, a proof row per scanned
+ * order. Same multer middleware as the single POD capture; ownership is checked
+ * per order in the service for the same reason as /status-bulk. A literal path
+ * with one segment, so it never meets '/:id/...' or the '/:id/pod' mount.
+ */
+router.post(
+  '/pickup-batch',
+  uploadPodFiles,
+  validate(pickupBatchSchema),
+  pod.pickupBatch,
 );
 
 // Feature 2 — driver assignment.

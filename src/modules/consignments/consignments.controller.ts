@@ -77,6 +77,18 @@ export const unassignBulk = asyncHandler(async (req, res) => {
   res.status(200).json(await service.unassignDriverBulk(req.body, actorOf(req)));
 });
 
+export const statusBulk = asyncHandler(async (req, res) => {
+  // No role gate on the route: drivers use this like PATCH /:id/status, and the
+  // service checks ownership per order. 200 for the same reason as assignBulk.
+  const actor = actorOf(req);
+  const caller: service.BulkCaller = {
+    actor,
+    role: req.user!.role,
+    driverId: req.user!.driverId ?? null,
+  };
+  res.status(200).json(await service.changeStatusBulk(req.body, caller));
+});
+
 export const assign = asyncHandler(async (req, res) => {
   const updated = await service.assignDriver(idOf(req), req.body, actorOf(req));
   res.status(200).json(updated);
