@@ -49,6 +49,16 @@ export function formatDistance(metres: number): string {
   return `${(m / 1000).toFixed(1)} km`;
 }
 
+/**
+ * Arrival geofence: how close (metres) a DRIVER's latest fix must be to a stop
+ * before they may mark AT_PICKUP / AT_DELIVERY. Fixed in code on purpose — not
+ * an env setting, so no deploy config can widen it. A weak fix's accuracy (capped
+ * at ARRIVAL_MAX_ACCURACY_BONUS_M) is added as benefit of the doubt. Operators
+ * and admins are not fenced: dispatch is the backup for a stuck driver.
+ * Freshness reuses POSITION_LIVE_SECONDS. Sent to the app by /auth/me.
+ */
+export const ARRIVAL_RADIUS_M = 100;
+
 /** Hard ceiling on the arrival allowance, however weak the fix. */
 export const ARRIVAL_MAX_ALLOWED_M = 500;
 /** The most GPS inaccuracy that is given as benefit of the doubt. */

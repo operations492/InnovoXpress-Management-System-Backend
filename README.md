@@ -276,6 +276,7 @@ gets 403 on every request because it has no profile.
 | POST | `/status-bulk` | operator, or the assigned driver (per id) | many manual steps, partial success — §4.18 |
 | POST | `/pickup-batch` | operator, or the assigned driver (per order) | one signature + photo picks up many orders — §4.18 |
 | GET | `/labels.pdf?ids=` | operator+ | labels for many orders in one PDF — §4.18 |
+| POST | `/import` | operator+ | create many orders from a spreadsheet's rows, partial success — §4.19 |
 | GET | `/:id/nearest-drivers` | operator+ | §4.9 |
 | GET | `/:id/driver-route` | operator+ | §4.9 |
 | GET | `/:id/release-letter` | operator, or the assigned driver | §4.14 |
@@ -384,7 +385,7 @@ over budget → `available: false`; any other error is a 500.
 `AT_PICKUP`, `EN_ROUTE_TO_DELIVERY`, `AT_DELIVERY`. Compare-and-swap on the expected current status;
 if another caller moved it first → 409. Writes a tracking event.
 **Arrival geofence**: when a **driver** sets `AT_PICKUP` / `AT_DELIVERY`, their `driver_positions` fix
-must be newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (+ up to 100 m of fix accuracy,
+must be newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (**100 m, a constant in `src/utils/geo.ts`, not an env setting**; + up to 100 m of fix accuracy,
 never over 500 m) of the sender / receiver pin, else **422** `ARRIVAL_TOO_FAR` (details `{ distanceM,
 allowedM }`), `ARRIVAL_NO_FIX` or `ARRIVAL_NO_PIN`, checked after the 409 transition gate. Operators
 and admins are never fenced. The event note gains `Arrived 120 m from pickup (±15 m GPS)` (driver) or
@@ -861,7 +862,10 @@ the same bar as uploading an order document; an unknown client is 404.
 
 `TemplateDto` is `{ kind, fields, sampleUrl, sampleMime, updatedAt }`; `sampleUrl` is a signed link like
 an order document's, `null` with no sample. A `SignatureField` is `{ leg: 'PICKUP'|'DELIVERY', field:
-'SIGNATURE'|'NAME'|'DATE', page, x, y, w, h }` — page 0-based (0..199), coordinates fractions of the page
+'SIGNATURE'|'NAME'|'DATE'|'TIME', page, x, y, w, h }` — `DATE` prints the signing date ("Dec 12,
+2026") and `TIME` the time ("2:05 PM"), both on the business clock, in **separate boxes** because
+customer paperwork (Purolator's) has separate date and time spaces; our own docket prints them together
+— page 0-based (0..199), coordinates fractions of the page
 from the **top-left**; x, y in [0,1], w, h in [0.005,1], and the box must stay on the page (x+w, y+h ≤
 1.001). At most 24 per template; the body is `.strict()`. Samples live in the `order-docs` bucket at
 `templates/{clientId}/{kindSlug}-sample.{ext}`; a replacement with a different extension deletes the old
@@ -876,7 +880,7 @@ no template or it is unreadable.
 | Method | Path | Who | Notes |
 |---|---|---|---|
 | GET | `/:id/label.pdf` | operator+ | one 4x6 label per piece, `inline` PDF |
-| GET | `/:id/docket.pdf` | operator+ | one A4 sheet, receiver's copy over sender's, each barcoded |
+| GET | `/:id/docket.pdf` | operator+ | one A4 sheet, receiver's copy over sender's, each barcoded. Proof prints at fixed spots on both copies once it exists: the DELIVERY proof fills (Received Date/Time), (Receiver Name) and (Receiver Signature); the PICKUP proof's signature sits on the (Shipper Signature) line under Office Use with its name and time beneath. No proof yet → blank lines (a paper form). A signature that is not PNG/JPEG or cannot be fetched prints nothing, never fails the PDF |
 | GET | `/:id/pod-report.pdf` | operator+ | the proof report; **409 unless the order is `DELIVERED`** |
 | GET | `/labels.pdf?ids=a,b,c` | operator+ | the same labels for up to 95 orders (`MAX_ROUTE_STOPS`), in the given order (route Print labels — §4.18) |
 
@@ -1241,6 +1245,51 @@ the package and **a new native build** — an over-the-air JS update is not enou
 the offline proof outbox as its own entry kind (`batch-pickup`) and is never dropped by the outbox cap;
 the `route-assigned` / `route-updated` / `route-cancelled` pushes now open the route.
 
+### 4.19 Excel import — `/consignments/import`
+
+Many orders from one spreadsheet — a client's manifest — in one go. The console reads the file, matches
+its columns and looks up every address; the server receives ordinary create-order bodies and runs each
+one through the ordinary create. Still **no server-side geocoding**, and no SQL or schema change.
+
+| Method | Path | Who | Body | Result / errors |
+|---|---|---|---|---|
+| POST | `/consignments/import` | operator+ | `{ rows: unknown[] }` (`importConsignmentsSchema` in `src/schemas/consignment.schema.ts`, strict, 1–`MAX_IMPORT_ROWS` = 200 rows) | `{ created: [{ index, id, orderNo }], failed: [{ index, code, message }], counts: { requested, created, failed } }`; `index` is the row's 0-based position in the request |
+
+**Import rules** (`consignments.service.importConsignments`):
+
+- Each row is an ordinary create-order body (§4.5), validated **one by one** with
+  `createConsignmentSchema` — so one bad row never 400s the batch. A row's Zod failure is a `failed[]`
+  entry with code `BAD_REQUEST`.
+- Rows run **sequentially** through the ordinary `createConsignment`, so every create rule holds per
+  row, order numbers follow row order, and a duplicate External ID later in the same file is caught by
+  the existing check.
+- **Partial success, like bulk assign** — nothing rolls back. An unexpected error is a `failed[]` entry
+  with code `INTERNAL` and is logged; the import never throws midway.
+- **Billable distance is measured afterwards, one order at a time.** `createConsignment(input, actor,
+  opts?)` gained `opts.measureDistance` (default `true`). The import passes `false`, then measures the
+  created orders one after another in the background (`refreshBillableDistances` in
+  `consignments.distance.ts`), so 200 rows never fire 200 Google calls at once.
+
+**Console** (`frontend/innovo-frontend/src/features/tasks/import/`) — New consignment ▾ → **Import from
+Excel**, three steps and then the create:
+
+1. **Upload** — `.xlsx` / `.xls` / `.csv` / `.txt`, read by SheetJS CE (from the cdn.sheetjs.com
+   tarball, lazy-loaded), plus **Download template**. Customer, pickup address, the date with pickup
+   and delivery windows (business time zone), an optional service level and an optional "assign all to
+   driver" are entered once per file.
+2. **Match** — the header row is found automatically in the top 15 rows, so title rows above it are
+   fine; rows with no name and no address (TOTAL lines) are dropped. Columns are auto-matched by
+   synonyms in `importFields.ts` — **the one place to add a column**. The mapping and pickup are
+   remembered per customer in localStorage (`innovo.import.v1.*`). The BHAS manifest's "Gifts" column
+   is a count and is deliberately not matched to Description (which defaults to "Package").
+3. **Review** — each row's address is looked up with TomTom's address-only `geocode` endpoint
+   (`geocodeAddress` in `src/lib/geocode.ts`) **one at a time**, 250 ms apart, backing off on 429. The
+   free tier refuses 4 in parallel, and the fuzzy `search` endpoint pinned several stops to the middle
+   of the street; `geocode` found 35 of 36 on the real BHAS manifest. Each row reads Ready / No pin /
+   Error, and **Fix pin** opens the existing address picker. **No pin is a warning, not a block**: the
+   order is still created and can be pinned later by editing it.
+4. **Create** — 25 rows per request with progress, and **Retry failed**; then, if chosen, `assign-bulk`.
+
 ---
 
 ## 5. Data model
@@ -1566,7 +1615,6 @@ longer schedules anything (location pruning went with the GPS trail).
 | `POD_MAX_SIGNATURE_BYTES` | `2097152` (2 MB) | |
 | `POD_SIGNED_URL_TTL` | `300` s | proof links |
 | `POSITION_LIVE_SECONDS` | `120` | how recent a ping must be to count as live |
-| `ARRIVAL_RADIUS_M` | `300` | arrival geofence radius for drivers (int, max 500); returned by `/auth/me` |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |
 | `GOOGLE_ROUTES_TRAFFIC` | `TRAFFIC_AWARE` | `TRAFFIC_UNAWARE` is cheapest, `TRAFFIC_AWARE_OPTIMAL` costs materially more for a marginal gain |
@@ -1581,6 +1629,7 @@ longer schedules anything (location pruning went with the GPS trail).
 | `NODE_ENV` | `development` | `test` opens CORS |
 | `CORS_ORIGINS` | `http://localhost:5173` | comma-separated allowlist |
 | `BUSINESS_TIME_ZONE` | `America/Toronto` | the one zone every time of day and calendar date is read in (see §6). `Asia/Karachi` for Pakistan. Validated as an IANA name at boot |
+| `MIN_DRIVER_APP_VERSION` | empty (gate off) | oldest driver-app store version allowed, e.g. `1.1.0`. In `authenticate`, a **driver** request whose `X-App-Version` header is missing or lower gets **426 `UPGRADE_REQUIRED`** (`details: { minVersion, currentVersion }`) on every endpoint; operators/admins are never checked (`utils/appVersion.ts`). A missing header counts as too old — builds from before the gate send none. Set it only once the new build is **live in both stores**. The app shows a full-screen update screen on a 426 and keeps its proof outbox |
 
 There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is stale (it still lists
 `JWT_SECRET` / `JWT_EXPIRES_IN` and lacks the Supabase keys); trust this table.

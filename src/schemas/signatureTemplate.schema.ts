@@ -3,7 +3,7 @@ import { KIND_SLUGS } from './orderDoc.schema.js';
 
 /**
  * Per-client signature templates: where on a client's release letter / bill of
- * lading the signature, printed name and date go, so a signed copy can be
+ * lading the signature, printed name, date and time go, so a signed copy can be
  * stamped in place instead of on an appended page.
  *
  * Coordinates are FRACTIONS of the page measured from the TOP-LEFT, page is
@@ -17,7 +17,7 @@ const EDGE_TOLERANCE = 1.001;
 export const signatureFieldSchema = z
   .object({
     leg: z.enum(['PICKUP', 'DELIVERY']),
-    field: z.enum(['SIGNATURE', 'NAME', 'DATE']),
+    field: z.enum(['SIGNATURE', 'NAME', 'DATE', 'TIME']),
     page: z.number().int().min(0).max(199),
     x: z.number().min(0).max(1),
     y: z.number().min(0).max(1),

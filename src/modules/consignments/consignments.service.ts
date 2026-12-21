@@ -2,7 +2,13 @@ import type { Prisma } from '@prisma/client';
 import { ConsignmentStatus } from '@prisma/client';
 import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
-import { arrivalVerdict, formatDistance, haversineMetres, plottable } from '../../utils/geo.js';
+import {
+  ARRIVAL_RADIUS_M,
+  arrivalVerdict,
+  formatDistance,
+  haversineMetres,
+  plottable,
+} from '../../utils/geo.js';
 import { buildPageMeta, paginate } from '../../utils/pagination.js';
 import { STATUS_LABELS } from '../../constants/enums.js';
 import { canTransition, isEditable } from '../../constants/statusFlow.js';
@@ -16,11 +22,12 @@ import type {
   StatusBulkInput,
   UpdateConsignmentInput,
 } from '../../schemas/consignment.schema.js';
+import { createConsignmentSchema } from '../../schemas/consignment.schema.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
 import { sendPush } from '../../utils/push.js';
 import { businessDate, businessToday, zonedParts } from '../../utils/businessTime.js';
 import * as repo from './consignments.repository.js';
-import { refreshBillableDistance } from './consignments.distance.js';
+import { refreshBillableDistance, refreshBillableDistances } from './consignments.distance.js';
 // The one link into `routes`: an order that leaves a driver must leave their
 // planned route too. It never throws, so it cannot fail an (un)assignment.
 import { dropStopsForOrders } from '../routes/routes.service.js';
@@ -313,7 +320,11 @@ function toDetail(c: repo.FullConsignment) {
 // operations
 // ---------------------------------------------------------------------------
 
-export async function createConsignment(input: CreateConsignmentInput, actor: Actor) {
+export async function createConsignment(
+  input: CreateConsignmentInput,
+  actor: Actor,
+  opts: { measureDistance?: boolean } = {},
+) {
   // Every order belongs to a real customer; the schema has already demanded one.
   const client = await resolveClient(input.clientId);
 
@@ -384,10 +395,77 @@ export async function createConsignment(input: CreateConsignmentInput, actor: Ac
       },
   });
 
-  // Measure the billable distance once, now, without holding up the save.
-  void refreshBillableDistance(created.id);
+  // Measure the billable distance once, now, without holding up the save. A bulk
+  // import turns this off and measures its whole batch afterwards, one at a time.
+  if (opts.measureDistance !== false) void refreshBillableDistance(created.id);
 
   return getConsignment(created.id);
+}
+
+export interface ImportConsignmentsResult {
+  created: Array<{ index: number; id: string; orderNo: string }>;
+  failed: Array<{ index: number; code: string; message: string }>;
+  counts: { requested: number; created: number; failed: number };
+}
+
+/**
+ * Log many new orders at once (a spreadsheet import).
+ *
+ * **Partial success, like `assignDriverBulk`.** Each row is validated against
+ * the same `createConsignmentSchema` the single create uses and goes through the
+ * same `createConsignment`, so an imported order is indistinguishable from a
+ * typed one. A bad row is reported by its 0-based index and the rest still land;
+ * this never throws part-way, because an operator who saw a 500 would retry the
+ * whole sheet and duplicate every row that had already been created.
+ *
+ * Sequential on purpose: order numbers are allocated per client per day on one
+ * counter row, so parallel creates would only queue behind it, and the batch is
+ * already bounded by the 1 MB JSON body and `MAX_IMPORT_ROWS`. The billable
+ * distance is measured afterwards, without awaiting, one order at a time, so
+ * 200 rows never fire 200 Google calls at once.
+ */
+export async function importConsignments(
+  rows: unknown[],
+  actor: Actor,
+): Promise<ImportConsignmentsResult> {
+  const created: ImportConsignmentsResult['created'] = [];
+  const failed: ImportConsignmentsResult['failed'] = [];
+
+  for (const [index, row] of rows.entries()) {
+    const parsed = createConsignmentSchema.safeParse(row);
+    if (!parsed.success) {
+      failed.push({
+        index,
+        // The same code the error handler gives a Zod failure on a single create.
+        code: 'BAD_REQUEST',
+        message: parsed.error.issues
+          .slice(0, 3)
+          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+          .join('; '),
+      });
+      continue;
+    }
+
+    try {
+      const c = await createConsignment(parsed.data, actor, { measureDistance: false });
+      created.push({ index, id: c.id, orderNo: c.orderNo });
+    } catch (err) {
+      if (err instanceof AppError) {
+        failed.push({ index, code: err.code, message: err.message });
+      } else {
+        console.error('[import] row', index, 'not created', err);
+        failed.push({ index, code: 'INTERNAL', message: 'Could not create this order' });
+      }
+    }
+  }
+
+  if (created.length > 0) void refreshBillableDistances(created.map((c) => c.id));
+
+  return {
+    created,
+    failed,
+    counts: { requested: rows.length, created: created.length, failed: failed.length },
+  };
 }
 
 export async function getConsignment(id: string) {
@@ -605,7 +683,7 @@ async function arrivalCheck(
     : { lat: existing.receiverLat, lng: existing.receiverLng };
   const fix = existing.driverId ? await repo.findDriverFix(existing.driverId) : null;
   const now = new Date();
-  const radiusM = env.ARRIVAL_RADIUS_M;
+  const radiusM = ARRIVAL_RADIUS_M;
 
   if (actor.role !== 'driver') {
     let note = 'Marked by dispatch';

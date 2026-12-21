@@ -151,7 +151,11 @@ export async function stampSigned(input: StampInput): Promise<Buffer | null> {
 // ---------------------------------------------------------------------------
 
 export type SignatureLeg = 'PICKUP' | 'DELIVERY';
-export type SignatureFieldKind = 'SIGNATURE' | 'NAME' | 'DATE';
+/**
+ * DATE and TIME are separate boxes because customer paperwork (Purolator's, for
+ * one) prints separate date and time spaces. Our own docket prints them together.
+ */
+export type SignatureFieldKind = 'SIGNATURE' | 'NAME' | 'DATE' | 'TIME';
 
 /**
  * Where one value goes on a document. `page` is 0-based; `x`, `y`, `w`, `h` are
@@ -182,6 +186,25 @@ export interface PlacedInput {
   signerName: string | null;
   /** Already formatted by the caller (see `formatSignDate`). */
   dateText: string;
+  /** Already formatted by the caller (see `formatSignTime`). */
+  timeText: string;
+}
+
+/**
+ * "2:05 PM", read on the business clock. Assembled from parts with a plain
+ * space: newer ICU puts a narrow no-break space before AM/PM, which the
+ * standard PDF font cannot encode.
+ */
+export function formatSignTime(d: Date, timeZone: string = BUSINESS_TIME_ZONE): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).formatToParts(d);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? '';
+  return `${part('hour')}:${part('minute')} ${part('dayPeriod').toUpperCase()}`;
 }
 
 /** "Dec 12, 2026", read on the business clock. */
@@ -309,7 +332,7 @@ function drawLabel(page: PDFPage, fr: Frame, font: PDFFont, raw: string, b: Box)
 }
 
 /**
- * The document with the signature, printed name and date drawn into the boxes
+ * The document with the signature, printed name, date and time drawn into the boxes
  * dispatch marked for this client and document type. No page is added.
  *
  * Unlike `stampSigned`, this does draw over the customer's pages — but only in
@@ -354,7 +377,12 @@ export async function stampPlaced(input: PlacedInput): Promise<{ pdf: Buffer; pl
             : await pdf.embedJpg(input.signature);
         if (drawSignature(page, fr, img, b)) placed++;
       } else {
-        const value = f.field === 'NAME' ? (input.signerName ?? '') : input.dateText;
+        const value =
+          f.field === 'NAME'
+            ? (input.signerName ?? '')
+            : f.field === 'TIME'
+              ? input.timeText
+              : input.dateText;
         if (!value.trim()) continue;
         font ??= await pdf.embedFont(StandardFonts.Helvetica);
         if (drawLabel(page, fr, font, value, b)) placed++;

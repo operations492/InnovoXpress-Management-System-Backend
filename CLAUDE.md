@@ -44,7 +44,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Proof of delivery | Photo + signature per leg, magic-byte checked, in private Supabase Storage, idempotent retries, admin replace |
 | Release letter | Optional document per order (PDF or image), uploaded by operators, readable by the assigned driver on a signed link |
 | POD coordinates | Every proof keeps the driver's live position and its device fix time, snapshotted at capture — the phone sends nothing new |
-| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
+| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded, with the pickup and delivery proof (signature, name, time) printed at fixed spots once captured; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
 | Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
 | GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
@@ -60,6 +60,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Operator alerts (Phase 1) | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
 | Ops Log | Signed, timestamped, append-only internal notes per order (Note, Customer contact, Exception, Cancellation) at `/api/consignments/:id/notes`, operator+ only (drivers 403); resolve / withdraw ("Reinstate") / retract with a reason, nothing else; a standing customer cancellation refuses assignment (409 `CANCELLATION_ON_FILE`) and is skipped by the alerts sweep, without changing the status; list rows carry an `opsLog` summary and filter by `opsFlag` |
 | Route run | A driver works a Sent route from the app: bulk manual steps (`POST /api/consignments/status-bulk`, no role gate, a driver only for their own orders, partial success); load scan of our piece label / docket / the External ID / an item Reference (`utils/scanMatch.ts`, typed codes recorded `KEYED`); **one** signature + photo picks up every scanned order (`POST /api/consignments/pickup-batch`, `Idempotency-Key` required — each order still gets its own proof row and its own files, `batchId` shared); scan-to-deliver sends `scanCode` / `scanMethod` with the ordinary capture (409 `SCAN_MISMATCH`); `GET /api/consignments/labels.pdf?ids=` prints a route's labels in sequence; `/routes/me` gains the frozen `line`, `progress.pickedUp`, and per stop `pickupMode`, `sender`, `pieces`, `clientReference`, `itemCodes`. README §4.18 |
+| Excel import | Many orders from one spreadsheet: `POST /api/consignments/import` (operator+, `{ rows }` strict, 1–`MAX_IMPORT_ROWS` = 200), each row an ordinary create body validated one by one with `createConsignmentSchema` (a bad row never 400s the batch) and run sequentially through the ordinary `createConsignment` (order numbers follow row order; a duplicate External ID later in the file is caught); partial success like bulk assign (`created[]` / `failed[]` by 0-based row `index`, nothing rolls back); billable distance measured afterwards one order at a time (`opts.measureDistance: false`, then `refreshBillableDistances`). The console reads the file (SheetJS), auto-matches columns (`importFields.ts`) and geocodes each address with TomTom one at a time — still no server-side geocoding; an unpinned row is still created. README §4.19 |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -118,7 +119,7 @@ travelling/arrived steps), or `POD` (uploading proof).
 - `PATCH /api/consignments/:id/status` accepts only the four manual targets. The Zod schema rejects
   `PICKED_UP` and `DELIVERED` outright, and the service checks the gate again.
 - **Arrival geofence.** A **driver** may set `AT_PICKUP` / `AT_DELIVERY` only when their
-  `driver_positions` fix is newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (300 m,
+  `driver_positions` fix is newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (100 m, a constant in `utils/geo.ts` — not configurable,
   + up to 100 m of fix accuracy, never over 500 m) of the sender / receiver pin; otherwise **422**
   `ARRIVAL_TOO_FAR` / `ARRIVAL_NO_FIX` / `ARRIVAL_NO_PIN` (checked after the 409 transition gate).
   Operators and admins are never fenced — dispatch is the backup — and the tracking-event note
@@ -142,6 +143,9 @@ Confusing these is the usual source of security bugs here.
    (`{SUPABASE_URL}/auth/v1/.well-known/jwks.json`), checks issuer and audience, then loads our
    `public.users` profile row and caches it for **30 seconds**. `req.user` is `{ id, email, role, active,
    driverId }`. A JWKS fetch failure is a **503**, not a 401, so an outage is not mistaken for a bad token.
+   **Driver app version gate:** with `MIN_DRIVER_APP_VERSION` set, a **driver** whose `X-App-Version` is
+   missing or older is refused here with **426 `UPGRADE_REQUIRED`** on every endpoint; operators and admins
+   are never checked (`utils/appVersion.ts`, README §8). Raise it only after the new build is live in both stores.
 2. **`requireMinRole`** (`src/middleware/rbac.ts`) — what kind of caller? Ranked `driver 0 < operator 1
    < admin 2`. `requireDriver` additionally demands a linked `driverId`.
 3. **`allowOperatorOrAssignedDriver`** (`src/middleware/ownership.ts`) — is this record yours? Operators

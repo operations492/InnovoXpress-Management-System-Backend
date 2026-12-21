@@ -77,6 +77,11 @@ export const unassignBulk = asyncHandler(async (req, res) => {
   res.status(200).json(await service.unassignDriverBulk(req.body, actorOf(req)));
 });
 
+export const importConsignments = asyncHandler(async (req, res) => {
+  // 200 for the same reason as assignBulk: some rows failing is a body to read.
+  res.status(200).json(await service.importConsignments(req.body.rows, actorOf(req)));
+});
+
 export const statusBulk = asyncHandler(async (req, res) => {
   // No role gate on the route: drivers use this like PATCH /:id/status, and the
   // service checks ownership per order. 200 for the same reason as assignBulk.

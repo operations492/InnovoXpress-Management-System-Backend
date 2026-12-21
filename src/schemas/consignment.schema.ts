@@ -257,3 +257,23 @@ export const statusBulkSchema = z
   .strict();
 
 export type StatusBulkInput = z.infer<typeof statusBulkSchema>;
+
+/**
+ * Bulk import — many new orders in one request (a spreadsheet pasted or
+ * uploaded in the console). Each row is deliberately `unknown` here: the
+ * service validates rows one by one against `createConsignmentSchema`, so one
+ * bad row is reported against its index instead of 400-ing the whole batch.
+ * 200 rows keeps the request well inside the 1 MB JSON body limit.
+ */
+export const MAX_IMPORT_ROWS = 200;
+
+export const importConsignmentsSchema = z
+  .object({
+    rows: z
+      .array(z.unknown())
+      .min(1, 'Add at least one row')
+      .max(MAX_IMPORT_ROWS, `At most ${MAX_IMPORT_ROWS} rows at a time`),
+  })
+  .strict();
+
+export type ImportConsignmentsInput = z.infer<typeof importConsignmentsSchema>;

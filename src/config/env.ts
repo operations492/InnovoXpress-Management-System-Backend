@@ -132,14 +132,6 @@ const envSchema = z.object({
   /** Operator alerts checker (30 s sweep in the API process). 'false' turns it off. */
   ALERTS_ENABLED: z.enum(['true', 'false']).default('true'),
 
-  /**
-   * Arrival geofence: how close (metres) a DRIVER's latest fix must be to a stop
-   * before they may mark AT_PICKUP / AT_DELIVERY. A weak fix's accuracy (capped at
-   * 100 m) is added as benefit of the doubt, and the total never exceeds 500 m.
-   * Operators and admins are not fenced: dispatch is the backup for a stuck driver.
-   * Freshness reuses POSITION_LIVE_SECONDS.
-   */
-  ARRIVAL_RADIUS_M: z.coerce.number().int().positive().max(500).default(300),
 
   /*
    * Outgoing mail, for sending invoices. All optional so the API still starts
@@ -168,6 +160,19 @@ const envSchema = z.object({
   RESEND_API_KEY: z.string().default(''),
   /** From line for any provider, e.g. "Innovo Xpress <billing@innovoxpress.com>". Falls back to SMTP_FROM, then SMTP_USER. */
   EMAIL_FROM: z.string().default(''),
+
+  /**
+   * Oldest driver-app version still allowed to call the API, e.g. "1.1.0".
+   * A driver request whose `X-App-Version` header is missing or lower gets 426
+   * UPGRADE_REQUIRED (`utils/appVersion.ts`). Empty = gate off. Operators and
+   * admins are never checked. Raise it only once the new build is LIVE in both
+   * stores, or drivers are locked out with nothing to update to.
+   */
+  MIN_DRIVER_APP_VERSION: z
+    .string()
+    .trim()
+    .regex(/^(\d+(\.\d+)*)?$/, 'MIN_DRIVER_APP_VERSION must look like 1.1.0')
+    .default(''),
 
   /**
    * The one time zone the business runs on, as an IANA name. Every time of day

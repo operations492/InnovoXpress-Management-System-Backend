@@ -33,6 +33,10 @@ import { supabase, POD_BUCKET } from '../src/config/supabase.js';
  *
  * No routing engine is needed: the route under test is written straight into the
  * database and then Sent through the API, which makes no Google call.
+ *
+ * The arrival geofence is met the honest way: every order is pinned (collected at
+ * START, dropped at DROPS[0] unless a test says otherwise) and the driver's live
+ * position is written onto the stop just before each arrival a driver marks.
  */
 
 let ref: Reference;
@@ -66,6 +70,17 @@ const OTHER_LINE: [number, number][] = [
 const FIXTURE_PIECES = 3;
 const FIXTURE_ITEM_CODES = ['LKA001450097', 'LKA001450626'];
 const FIXTURE_RECEIVER_PHONE = '+92 300 4471129';
+
+/**
+ * A driver's AT_PICKUP / AT_DELIVERY is refused without a pin on the stop
+ * (ARRIVAL_NO_PIN), so every order here carries both. One pair of pins for all of
+ * them also keeps the billable-distance lookup on a single cache key.
+ */
+const FIXTURE = buildConsignment('unused');
+const PINNED_STOPS = {
+  sender: { ...FIXTURE.sender, lat: START.lat, lng: START.lng },
+  receiver: { ...FIXTURE.receiver, ...DROPS[0] },
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MISSING_ID = 'ckzzzzzzzzzzzzzzzzzzzzzzz';
@@ -116,7 +131,7 @@ async function newOrder(overrides: Record<string, unknown> = {}): Promise<Order>
   const res = await api
     .post('/api/consignments')
     .set(asAdmin())
-    .send(buildConsignment(ref.clientId, overrides));
+    .send(buildConsignment(ref.clientId, { ...PINNED_STOPS, ...overrides }));
   expect(res.status, JSON.stringify(res.body)).toBe(201);
   const id = res.body.id as string;
   createdIds.push(id);
@@ -151,9 +166,25 @@ const statusBulk = (
     .set(headers)
     .send({ consignmentIds, status, ...extra });
 
+/**
+ * Put the driver's live position on a stop, fresh, as the phone's pings would.
+ * The arrival geofence reads `driver_positions`, which cleanConsignments() empties
+ * before every test.
+ */
+async function driverAt(at: { lat: number; lng: number }, driverId = ref.driverId) {
+  const recordedAt = new Date();
+  await prisma.driverPosition.upsert({
+    where: { driverId },
+    create: { driverId, lat: at.lat, lng: at.lng, accuracyM: 8, recordedAt },
+    update: { lat: at.lat, lng: at.lng, accuracyM: 8, recordedAt },
+  });
+}
+
 /** Start route, then Arrived at pickup — both as the driver, through status-bulk. */
 async function atPickup(ids: string[], headers = asDriver()) {
   for (const status of ['EN_ROUTE_TO_PICKUP', 'AT_PICKUP']) {
+    // Every pickup pin here is START, so one fix there clears the fence for all.
+    if (status === 'AT_PICKUP') await driverAt(START);
     const res = await statusBulk(ids, status, headers);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.counts.failed, JSON.stringify(res.body.failed)).toBe(0);
@@ -569,6 +600,8 @@ describe('single delivery proof with a scan', () => {
     expect(picked.body.counts?.pickedUp, JSON.stringify(picked.body)).toBe(1);
     const started = await statusBulk([o.id], 'EN_ROUTE_TO_DELIVERY');
     expect(started.body.counts.updated).toBe(1);
+    // The default receiver pin is DROPS[0]; the driver has to be there to arrive.
+    await driverAt(DROPS[0]);
     const arrived = await api
       .patch(`/api/consignments/${o.id}/status`)
       .set(asDriver())
@@ -673,6 +706,8 @@ describe('GET /api/routes/me', () => {
       receiver: { ...base.receiver, ...DROPS[1] },
     });
     const unpinned = await assignedOrder(ref.driverId, {
+      // The fixture's own sender, which has no lat/lng (newOrder pins it otherwise).
+      sender: base.sender,
       receiver: { ...base.receiver, ...DROPS[2] },
     });
     return { atStart, elsewhere, unpinned };
@@ -776,7 +811,10 @@ describe('GET /api/routes/me', () => {
     const { atStart, elsewhere, unpinned } = await threeOrders();
     await sentRoute([atStart.id, elsewhere.id, unpinned.id]);
 
-    await atPickup([atStart.id, unpinned.id]);
+    await atPickup([atStart.id]);
+    // No sender pin, so the driver's own arrival would be ARRIVAL_NO_PIN and the app
+    // sends them to dispatch — who mark it, unfenced.
+    await atPickup([unpinned.id], asOperator());
     const picked = await pickupBatch(
       [
         { consignmentId: atStart.id, itemCount: 3, scanCode: `${atStart.orderNo}-001`, scanMethod: 'SCANNED' },
