@@ -81,3 +81,20 @@ export async function refreshBillableDistance(id: string): Promise<void> {
     console.warn('[distance] not stored for', id, err instanceof Error ? err.message : err);
   }
 }
+
+/**
+ * Measure many freshly logged orders (a bulk import), ONE AFTER ANOTHER, so an
+ * import of 200 rows never fires 200 paid Google calls at once. Like
+ * `refreshBillableDistance` it is called without awaiting and never throws:
+ * that function already swallows and logs its own failures, and the extra
+ * catch here only guards the loop itself so one id cannot stop the rest.
+ */
+export async function refreshBillableDistances(ids: string[]): Promise<void> {
+  for (const id of ids) {
+    try {
+      await refreshBillableDistance(id);
+    } catch (err) {
+      console.warn('[distance] not stored for', id, err instanceof Error ? err.message : err);
+    }
+  }
+}

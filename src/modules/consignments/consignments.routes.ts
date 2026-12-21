@@ -11,6 +11,7 @@ import {
   consignmentIdParamSchema,
   createConsignmentSchema,
   distancePreviewSchema,
+  importConsignmentsSchema,
   statusBulkSchema,
   updateConsignmentSchema,
 } from '../../schemas/consignment.schema.js';
@@ -159,6 +160,14 @@ router.post(
   requireMinRole('operator'),
   validate(bulkUnassignSchema),
   controller.unassignBulk,
+);
+
+// Bulk create from a spreadsheet — a literal path, so it too sits before '/:id/...'.
+router.post(
+  '/import',
+  requireMinRole('operator'),
+  validate(importConsignmentsSchema),
+  controller.importConsignments,
 );
 
 /*
