@@ -44,7 +44,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Proof of delivery | Photo + signature per leg, magic-byte checked, in private Supabase Storage, idempotent retries, admin replace |
 | Release letter | Optional document per order (PDF or image), uploaded by operators, readable by the assigned driver on a signed link |
 | POD coordinates | Every proof keeps the driver's live position and its device fix time, snapshotted at capture — the phone sends nothing new |
-| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
+| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded, with the pickup and delivery proof (signature, name, time) printed at fixed spots once captured; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
 | Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
 | GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
@@ -142,6 +142,9 @@ Confusing these is the usual source of security bugs here.
    (`{SUPABASE_URL}/auth/v1/.well-known/jwks.json`), checks issuer and audience, then loads our
    `public.users` profile row and caches it for **30 seconds**. `req.user` is `{ id, email, role, active,
    driverId }`. A JWKS fetch failure is a **503**, not a 401, so an outage is not mistaken for a bad token.
+   **Driver app version gate:** with `MIN_DRIVER_APP_VERSION` set, a **driver** whose `X-App-Version` is
+   missing or older is refused here with **426 `UPGRADE_REQUIRED`** on every endpoint; operators and admins
+   are never checked (`utils/appVersion.ts`, README §8). Raise it only after the new build is live in both stores.
 2. **`requireMinRole`** (`src/middleware/rbac.ts`) — what kind of caller? Ranked `driver 0 < operator 1
    < admin 2`. `requireDriver` additionally demands a linked `driverId`.
 3. **`allowOperatorOrAssignedDriver`** (`src/middleware/ownership.ts`) — is this record yours? Operators

@@ -28,7 +28,7 @@ describe('signatureFieldsSchema', () => {
 
   it('accepts every leg and field kind', () => {
     for (const leg of ['PICKUP', 'DELIVERY'])
-      for (const field of ['SIGNATURE', 'NAME', 'DATE']) expect(ok([{ ...box, leg, field }])).toBe(true);
+      for (const field of ['SIGNATURE', 'NAME', 'DATE', 'TIME']) expect(ok([{ ...box, leg, field }])).toBe(true);
   });
 
   it('rejects unknown leg / field values and unknown keys', () => {

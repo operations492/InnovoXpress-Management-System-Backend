@@ -2,6 +2,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { createRemoteJWKSet, jwtVerify, errors as joseErrors } from 'jose';
 import { env } from '../config/env.js';
 import { AppError } from '../utils/httpError.js';
+import { driverAppVersionError } from '../utils/appVersion.js';
 import * as authRepo from '../modules/auth/auth.repository.js';
 import type { AuthUser, SupabaseClaims } from '../types/auth.js';
 
@@ -113,5 +114,15 @@ export async function authenticate(
   }
 
   req.user = profile;
+
+  // Drivers on an app build older than MIN_DRIVER_APP_VERSION are refused with
+  // 426 on every endpoint (see utils/appVersion.ts). Operators/admins never are.
+  const outdated = driverAppVersionError(
+    profile.role,
+    req.header('x-app-version'),
+    env.MIN_DRIVER_APP_VERSION,
+  );
+  if (outdated) return next(outdated);
+
   next();
 }

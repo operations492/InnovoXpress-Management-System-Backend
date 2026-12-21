@@ -4,7 +4,7 @@ import { sniffImage, sniffPdf } from '../../utils/imageSniff.js';
 import type { DocFlagsInput } from '../../schemas/orderDoc.schema.js';
 import * as repo from './orderDocs.repository.js';
 import * as storage from './orderDocs.storage.js';
-import { formatSignDate, stampPlaced, stampSigned } from './orderDocs.stamp.js';
+import { formatSignDate, formatSignTime, stampPlaced, stampSigned } from './orderDocs.stamp.js';
 import { zonedParts } from '../../utils/businessTime.js';
 import { fieldsFor, templateSummary } from '../signatureTemplates/signatureTemplates.service.js';
 
@@ -323,7 +323,7 @@ function signedAtText(d: Date): string {
  * The signed copy for one new signature, or null when none can be built.
  *
  * If the customer has a placement template with boxes for this stop, the
- * signature, name and date are drawn onto the document's own pages — on top of
+ * signature, name, date and time are drawn onto the document's own pages — on top of
  * the copy already signed at the other stop when there is one, so the final
  * document carries both stops. Otherwise, or if placement fails, the old
  * behaviour: the original with a signature page appended. Called after the
@@ -356,7 +356,10 @@ async function buildSignedCopy(
         signatureMime: sig.signatureMime,
         fields,
         signerName: sig.signerName,
+        // Separate boxes: customer forms (Purolator's) have separate date and
+        // time spaces. Both on the business clock.
         dateText: formatSignDate(capturedAt),
+        timeText: formatSignTime(capturedAt),
       });
       if (placed) return placed.pdf;
     }

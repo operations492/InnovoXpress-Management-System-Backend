@@ -10,6 +10,7 @@ import { deflateSync } from 'node:zlib';
 import { PDFDocument, degrees } from 'pdf-lib';
 import {
   formatSignDate,
+  formatSignTime,
   stampPlaced,
   stampSigned,
   type SignatureField,
@@ -81,6 +82,7 @@ const base = {
   signatureMime: 'image/png',
   signerName: 'Jane Receiver',
   dateText: 'Dec 12, 2026',
+  timeText: '2:05 PM',
 };
 
 describe('stampPlaced', () => {
@@ -93,10 +95,11 @@ describe('stampPlaced', () => {
         field({ field: 'SIGNATURE', page: 0 }),
         field({ field: 'NAME', page: 0, y: 0.9, h: 0.03 }),
         field({ field: 'DATE', page: 1, y: 0.9, h: 0.03 }),
+        field({ field: 'TIME', page: 1, y: 0.95, h: 0.03 }),
       ],
     });
     expect(out).not.toBeNull();
-    expect(out!.placed).toBe(3);
+    expect(out!.placed).toBe(4);
     const doc = await PDFDocument.load(out!.pdf);
     expect(doc.getPageCount()).toBe(2);
     expect(doc.getPage(0).getSize()).toEqual({ width: 612, height: 792 });
@@ -184,6 +187,17 @@ describe('stampSigned (unchanged fallback)', () => {
     });
     expect(out).not.toBeNull();
     expect((await PDFDocument.load(out!)).getPageCount()).toBe(3);
+  });
+});
+
+describe('formatSignTime', () => {
+  it('formats on the given clock, 12-hour, with a plain space', () => {
+    expect(formatSignTime(new Date('2026-12-12T19:05:00Z'), 'America/Toronto')).toBe('2:05 PM');
+    expect(formatSignTime(new Date('2026-12-13T04:30:00Z'), 'America/Toronto')).toBe('11:30 PM');
+    expect(formatSignTime(new Date('2026-12-12T05:07:00Z'), 'UTC')).toBe('5:07 AM');
+    expect(formatSignTime(new Date('2026-12-12T12:00:00Z'), 'UTC')).toBe('12:00 PM');
+    // No narrow no-break space: the standard PDF font cannot encode it.
+    expect(formatSignTime(new Date('2026-12-12T19:05:00Z'), 'America/Toronto')).not.toMatch(/[\u202f\u00a0]/);
   });
 });
 

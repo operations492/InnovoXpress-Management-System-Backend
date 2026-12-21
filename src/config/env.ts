@@ -170,6 +170,19 @@ const envSchema = z.object({
   EMAIL_FROM: z.string().default(''),
 
   /**
+   * Oldest driver-app version still allowed to call the API, e.g. "1.1.0".
+   * A driver request whose `X-App-Version` header is missing or lower gets 426
+   * UPGRADE_REQUIRED (`utils/appVersion.ts`). Empty = gate off. Operators and
+   * admins are never checked. Raise it only once the new build is LIVE in both
+   * stores, or drivers are locked out with nothing to update to.
+   */
+  MIN_DRIVER_APP_VERSION: z
+    .string()
+    .trim()
+    .regex(/^(\d+(\.\d+)*)?$/, 'MIN_DRIVER_APP_VERSION must look like 1.1.0')
+    .default(''),
+
+  /**
    * The one time zone the business runs on, as an IANA name. Every time of day
    * the system reasons about (after hours, the date in an order number, what a
    * label prints, which day an invoice covers) is read in this zone, and both

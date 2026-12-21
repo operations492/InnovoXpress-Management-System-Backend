@@ -158,6 +158,7 @@ function drawDocketCopy(
   oy: number,
   copyLabel: string,
   code: Buffer,
+  marks?: DocketMarks,
 ) {
   const m = 20;
   const right = A4[0] - m;
@@ -326,6 +327,31 @@ function drawDocketCopy(
     flow(doc, s.label, s.x, sigY + 3, s.w, 6.5, REG, MUTED, 'center');
   }
 
+  /*
+   * Proof of delivery at fixed spots. What the driver captured at the door
+   * fills the receiver's three lines; the pickup signature takes the free
+   * corner under "Office Use". Until a leg has proof its lines stay blank, so a
+   * docket printed before the run still works as a paper form.
+   */
+  const delivery = marks?.delivery;
+  if (delivery) {
+    flow(doc, oneLine(doc, fmtDateTime(delivery.at), 125, 8), 170, sigY - 11, 125, 8, REG, INK, 'center');
+    if (delivery.name) {
+      flow(doc, oneLine(doc, delivery.name, 125, 8), 310, sigY - 11, 125, 8, REG, INK, 'center');
+    }
+    signatureImage(doc, delivery.signature, 450, sigY - 30, 125, 29);
+  }
+
+  const shipW = 130;
+  rule(doc, m, sigY, m + shipW, 0.5, true);
+  flow(doc, '(Shipper Signature)', m, sigY + 3, shipW, 6.5, REG, MUTED, 'center');
+  const pickup = marks?.pickup;
+  if (pickup) {
+    signatureImage(doc, pickup.signature, m, sigY - 21, shipW, 20);
+    const line = (pickup.name ? pickup.name + ' \u00b7 ' : '') + fmtDateTime(pickup.at);
+    flow(doc, oneLine(doc, line, shipW, 6), m, sigY + 12, shipW, 6, REG, MUTED, 'center');
+  }
+
   const footY = totalsY + 100;
   rule(doc, m, footY, right, 0.5, true);
   flow(doc, COMPANY.site, m, footY + 4, 180, 7.5, REG, MUTED);
@@ -341,12 +367,58 @@ function drawDocketCopy(
  * label on the carton is still the one built for a warehouse scanner; this is
  * for a desk that would rather not retype seventeen characters.
  */
-export function drawDocket(doc: PDFKit.PDFDocument, o: PrintableConsignment, code: Buffer) {
+/** One leg's proof as the docket prints it. */
+export interface DocketMark {
+  at: Date;
+  /** Who handed over (pickup) or took it in (delivery), as the driver typed it. */
+  name: string | null;
+  /** PNG/JPEG bytes; null when there is no drawable copy (then only name and time print). */
+  signature: Buffer | null;
+}
+
+/** Null for a leg with no proof yet — its lines print blank. */
+export interface DocketMarks {
+  pickup: DocketMark | null;
+  delivery: DocketMark | null;
+}
+
+/** `text` cut with "…" to fit one line, so a long name cannot wrap into the footer. */
+function oneLine(doc: PDFKit.PDFDocument, text: string, width: number, size: number): string {
+  doc.font(REG).fontSize(size);
+  if (doc.widthOfString(text) <= width) return text;
+  let t = text;
+  while (t.length > 1 && doc.widthOfString(t + '\u2026') > width) t = t.slice(0, -1);
+  return t + '\u2026';
+}
+
+/** Draws a signature fitted to its box; an unreadable image leaves the line blank, never fails the print. */
+function signatureImage(
+  doc: PDFKit.PDFDocument,
+  buf: Buffer | null,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+) {
+  if (!buf) return;
+  try {
+    doc.image(buf, x, y, { fit: [w, h], align: 'center', valign: 'center' });
+  } catch {
+    // Not drawable after all — the name and time still print.
+  }
+}
+
+export function drawDocket(
+  doc: PDFKit.PDFDocument,
+  o: PrintableConsignment,
+  code: Buffer,
+  marks?: DocketMarks,
+) {
   doc.addPage({ size: A4, margin: 0 });
-  drawDocketCopy(doc, o, 0, "RECEIVER'S COPY", code);
+  drawDocketCopy(doc, o, 0, "RECEIVER'S COPY", code, marks);
   doc.moveTo(20, COPY_H - 6).lineTo(A4[0] - 20, COPY_H - 6).lineWidth(0.5).strokeColor(ORANGE);
   doc.dash(3, { space: 3 }).stroke().undash();
-  drawDocketCopy(doc, o, COPY_H, "SENDER'S COPY", code);
+  drawDocketCopy(doc, o, COPY_H, "SENDER'S COPY", code, marks);
 }
 
 /**

@@ -861,7 +861,10 @@ the same bar as uploading an order document; an unknown client is 404.
 
 `TemplateDto` is `{ kind, fields, sampleUrl, sampleMime, updatedAt }`; `sampleUrl` is a signed link like
 an order document's, `null` with no sample. A `SignatureField` is `{ leg: 'PICKUP'|'DELIVERY', field:
-'SIGNATURE'|'NAME'|'DATE', page, x, y, w, h }` — page 0-based (0..199), coordinates fractions of the page
+'SIGNATURE'|'NAME'|'DATE'|'TIME', page, x, y, w, h }` — `DATE` prints the signing date ("Dec 12,
+2026") and `TIME` the time ("2:05 PM"), both on the business clock, in **separate boxes** because
+customer paperwork (Purolator's) has separate date and time spaces; our own docket prints them together
+— page 0-based (0..199), coordinates fractions of the page
 from the **top-left**; x, y in [0,1], w, h in [0.005,1], and the box must stay on the page (x+w, y+h ≤
 1.001). At most 24 per template; the body is `.strict()`. Samples live in the `order-docs` bucket at
 `templates/{clientId}/{kindSlug}-sample.{ext}`; a replacement with a different extension deletes the old
@@ -876,7 +879,7 @@ no template or it is unreadable.
 | Method | Path | Who | Notes |
 |---|---|---|---|
 | GET | `/:id/label.pdf` | operator+ | one 4x6 label per piece, `inline` PDF |
-| GET | `/:id/docket.pdf` | operator+ | one A4 sheet, receiver's copy over sender's, each barcoded |
+| GET | `/:id/docket.pdf` | operator+ | one A4 sheet, receiver's copy over sender's, each barcoded. Proof prints at fixed spots on both copies once it exists: the DELIVERY proof fills (Received Date/Time), (Receiver Name) and (Receiver Signature); the PICKUP proof's signature sits on the (Shipper Signature) line under Office Use with its name and time beneath. No proof yet → blank lines (a paper form). A signature that is not PNG/JPEG or cannot be fetched prints nothing, never fails the PDF |
 | GET | `/:id/pod-report.pdf` | operator+ | the proof report; **409 unless the order is `DELIVERED`** |
 | GET | `/labels.pdf?ids=a,b,c` | operator+ | the same labels for up to 95 orders (`MAX_ROUTE_STOPS`), in the given order (route Print labels — §4.18) |
 
@@ -1581,6 +1584,7 @@ longer schedules anything (location pruning went with the GPS trail).
 | `NODE_ENV` | `development` | `test` opens CORS |
 | `CORS_ORIGINS` | `http://localhost:5173` | comma-separated allowlist |
 | `BUSINESS_TIME_ZONE` | `America/Toronto` | the one zone every time of day and calendar date is read in (see §6). `Asia/Karachi` for Pakistan. Validated as an IANA name at boot |
+| `MIN_DRIVER_APP_VERSION` | empty (gate off) | oldest driver-app store version allowed, e.g. `1.1.0`. In `authenticate`, a **driver** request whose `X-App-Version` header is missing or lower gets **426 `UPGRADE_REQUIRED`** (`details: { minVersion, currentVersion }`) on every endpoint; operators/admins are never checked (`utils/appVersion.ts`). A missing header counts as too old — builds from before the gate send none. Set it only once the new build is **live in both stores**. The app shows a full-screen update screen on a 426 and keeps its proof outbox |
 
 There is **no JWT secret** and no `ALLOW_DRIVER_SELF_SELECT`. `.env.example` is stale (it still lists
 `JWT_SECRET` / `JWT_EXPIRES_IN` and lacks the Supabase keys); trust this table.

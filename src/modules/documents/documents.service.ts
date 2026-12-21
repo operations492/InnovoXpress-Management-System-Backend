@@ -17,6 +17,8 @@ import {
   drawPodReport,
   pieceCode,
   pieceCount,
+  type DocketMark,
+  type DocketMarks,
   type PodStop,
 } from './documents.render.js';
 /*
@@ -93,9 +95,10 @@ export async function labelsPdf(ids: string[]): Promise<Buffer> {
 export async function docketPdf(id: string): Promise<RenderedPdf> {
   const o = await load(id);
   const code = await barcode(o.orderNo, 2, 10);
+  const marks = await docketMarks(o);
 
   const doc = new PDFDocument({ autoFirstPage: false, info: { Title: `${o.orderNo} docket` } });
-  drawDocket(doc, o, code);
+  drawDocket(doc, o, code, marks);
 
   return { filename: `${o.orderNo}-docket.pdf`, body: await collect(doc) };
 }
@@ -106,6 +109,23 @@ export async function docketPdf(id: string): Promise<RenderedPdf> {
  * the stored mime here means the renderer never has to guess, and the report
  * prints a labelled gap instead of throwing halfway down the page.
  */
+/**
+ * The proofs a docket prints at its fixed signature spots: one per leg (a leg
+ * has at most one proof). No proof yet → null, and that leg's lines print
+ * blank. A signature that cannot be fetched or drawn still prints its name and
+ * time — a storage hiccup must never stop a docket printing.
+ */
+async function docketMarks(o: repo.PrintableConsignment): Promise<DocketMarks> {
+  const mark = async (leg: 'PICKUP' | 'DELIVERY'): Promise<DocketMark | null> => {
+    const p = o.proofs.find((x) => x.leg === leg);
+    if (!p) return null;
+    const signature = await drawableObject(p.signaturePath, p.signatureMime).catch(() => null);
+    return { at: p.capturedAt, name: p.signedByName, signature };
+  };
+  const [pickup, delivery] = await Promise.all([mark('PICKUP'), mark('DELIVERY')]);
+  return { pickup, delivery };
+}
+
 const DRAWABLE = new Set(['image/png', 'image/jpeg']);
 
 function drawableObject(path: string, mime: string): Promise<Buffer | null> {
