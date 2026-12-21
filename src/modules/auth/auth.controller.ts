@@ -3,7 +3,7 @@ import * as authService from './auth.service.js';
 import { AppError } from '../../utils/httpError.js';
 import type { PushTokenBody } from '../../schemas/push.schema.js';
 import { BUSINESS_TIME_ZONE } from '../../utils/businessTime.js';
-import { env } from '../../config/env.js';
+import { ARRIVAL_RADIUS_M } from '../../utils/geo.js';
 
 export async function me(req: Request, res: Response) {
   if (!req.user) throw AppError.unauthorized();
@@ -13,7 +13,7 @@ export async function me(req: Request, res: Response) {
   // arrivalRadiusM: the driver app shows how close it must be to mark arrival.
   res
     .status(200)
-    .json({ user, timeZone: BUSINESS_TIME_ZONE, arrivalRadiusM: env.ARRIVAL_RADIUS_M });
+    .json({ user, timeZone: BUSINESS_TIME_ZONE, arrivalRadiusM: ARRIVAL_RADIUS_M });
 }
 
 export async function setPushToken(req: Request, res: Response) {

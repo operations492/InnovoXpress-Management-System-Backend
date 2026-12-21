@@ -2,7 +2,13 @@ import type { Prisma } from '@prisma/client';
 import { ConsignmentStatus } from '@prisma/client';
 import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
-import { arrivalVerdict, formatDistance, haversineMetres, plottable } from '../../utils/geo.js';
+import {
+  ARRIVAL_RADIUS_M,
+  arrivalVerdict,
+  formatDistance,
+  haversineMetres,
+  plottable,
+} from '../../utils/geo.js';
 import { buildPageMeta, paginate } from '../../utils/pagination.js';
 import { STATUS_LABELS } from '../../constants/enums.js';
 import { canTransition, isEditable } from '../../constants/statusFlow.js';
@@ -605,7 +611,7 @@ async function arrivalCheck(
     : { lat: existing.receiverLat, lng: existing.receiverLng };
   const fix = existing.driverId ? await repo.findDriverFix(existing.driverId) : null;
   const now = new Date();
-  const radiusM = env.ARRIVAL_RADIUS_M;
+  const radiusM = ARRIVAL_RADIUS_M;
 
   if (actor.role !== 'driver') {
     let note = 'Marked by dispatch';

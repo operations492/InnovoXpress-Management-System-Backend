@@ -384,7 +384,7 @@ over budget → `available: false`; any other error is a 500.
 `AT_PICKUP`, `EN_ROUTE_TO_DELIVERY`, `AT_DELIVERY`. Compare-and-swap on the expected current status;
 if another caller moved it first → 409. Writes a tracking event.
 **Arrival geofence**: when a **driver** sets `AT_PICKUP` / `AT_DELIVERY`, their `driver_positions` fix
-must be newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (+ up to 100 m of fix accuracy,
+must be newer than `POSITION_LIVE_SECONDS` and within `ARRIVAL_RADIUS_M` (**100 m, a constant in `src/utils/geo.ts`, not an env setting**; + up to 100 m of fix accuracy,
 never over 500 m) of the sender / receiver pin, else **422** `ARRIVAL_TOO_FAR` (details `{ distanceM,
 allowedM }`), `ARRIVAL_NO_FIX` or `ARRIVAL_NO_PIN`, checked after the 409 transition gate. Operators
 and admins are never fenced. The event note gains `Arrived 120 m from pickup (±15 m GPS)` (driver) or
@@ -1569,7 +1569,6 @@ longer schedules anything (location pruning went with the GPS trail).
 | `POD_MAX_SIGNATURE_BYTES` | `2097152` (2 MB) | |
 | `POD_SIGNED_URL_TTL` | `300` s | proof links |
 | `POSITION_LIVE_SECONDS` | `120` | how recent a ping must be to count as live |
-| `ARRIVAL_RADIUS_M` | `300` | arrival geofence radius for drivers (int, max 500); returned by `/auth/me` |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |
 | `GOOGLE_ROUTES_TRAFFIC` | `TRAFFIC_AWARE` | `TRAFFIC_UNAWARE` is cheapest, `TRAFFIC_AWARE_OPTIMAL` costs materially more for a marginal gain |
