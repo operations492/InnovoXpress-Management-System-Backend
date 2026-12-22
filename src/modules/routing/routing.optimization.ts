@@ -1,20 +1,20 @@
 /**
- * Google Route Optimization (`optimizeTours`) — picks the visiting order of a planned route.
+ * Google Route Optimization (`optimizeTours`) — the engine for planned routes.
  *
- * It replaces the Routes API's `optimizeWaypointOrder` for ordering, for three reasons:
- * that moved at most 25 stops, knew nothing about deadlines, and needed a local
- * nearest-neighbour guess to pick the last stop of a one-way run. This takes up to
- * `ROUTE_MAX_STOPS`, weighs live traffic, treats each stop's "deliver before" as a
- * **soft** deadline (lateness costs; a stop is never dropped), and leaves the end open
- * when the route names none.
+ * One API answers both of a planned route's questions:
+ * - `optimiseTour` — the fastest visiting order by driving time, and its road line.
+ * - `fixedTour` — the road line, km and time for an order the operator chose. Same call, with
+ *   that order injected as a constraint (`RELAX_VISIT_TIMES_AFTER_THRESHOLD` from visit 0: the
+ *   sequence is kept, only the times are worked out).
+ *
+ * Deliberately basic: live traffic, no toll roads, minimise driving time. No time windows,
+ * no time at stops, no capacity. Up to `ROUTE_MAX_STOPS` stops in one call, and the line comes
+ * back whole, so there is no 25-stop chunking. The end stays open unless the route names one.
  *
  * Auth is a service account (OAuth 2 JWT bearer), not the Routes API key:
  * `GOOGLE_APPLICATION_CREDENTIALS` (path to the JSON key) + `GOOGLE_CLOUD_PROJECT`
- * (else the key's own `project_id`). Unconfigured → `isConfigured()` is false and
- * callers keep the old Routes path, capped at 25.
- *
- * Calls count against the same `GOOGLE_ROUTES_DAILY_BUDGET` as the Routes client, and
- * every failure surfaces as `RoutingUnavailableError`, exactly like the Routes client.
+ * (else the key's own `project_id`). Calls count against `GOOGLE_ROUTES_DAILY_BUDGET`, and
+ * every failure surfaces as `RoutingUnavailableError`, like the Routes client.
  */
 import { readFileSync } from 'node:fs';
 import { createSign } from 'node:crypto';
@@ -25,28 +25,19 @@ import { RoutingUnavailableError, chargeRoutingCall, seconds } from './routing.g
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
 const OPTIMIZE_URL = 'https://routeoptimization.googleapis.com/v1/projects';
-/** Optimising 100 stops takes seconds, not milliseconds — the Routes timeout is far too short. */
-const TIMEOUT_MS = 30_000;
-/** Time spent at each stop, so deadlines later in the run are judged realistically. */
-const STOP_SERVICE_S = 180;
-/** Planning horizon. A deadline beyond it cannot bind today's run and is left out. */
+/** How long Google may search for an order (it usually stops well before). */
+const SOLVE_LIMIT = '30s';
+/** Our own wait for the reply: the search limit plus the network. */
+const TIMEOUT_MS = 45_000;
+/** Planning horizon. Generous: nothing here has a deadline, it only bounds the run. */
 const HORIZON_MS = 48 * 3600_000;
-/** Cost of driving one hour (the vehicle's `costPerHour`) … */
-const COST_PER_HOUR = 1;
-/** … versus one hour late at a stop: ten hours of driving, so deadlines usually win. */
-const LATE_COST_PER_HOUR = 10;
-
-export interface TourStop extends LatLng {
-  /** The order's "deliver before". Missing → no deadline for this stop. */
-  deliverBefore?: Date | null;
-}
 
 export interface TourPlan {
   /** Indices into the `stops` passed in, in visiting order. Always a full permutation. */
   order: number[];
-  /** The road line, `[lat, lng]` pairs, start → last stop (→ end). Empty if Google sent none. */
+  /** The road line, `[lat, lng]` pairs, start → last stop (→ end). */
   points: [number, number][];
-  /** Driving only: metres and seconds, excluding time spent at stops. */
+  /** Driving only: metres and seconds. */
   distanceM: number;
   durationS: number;
 }
@@ -84,7 +75,7 @@ function projectId(): string {
   return env.GOOGLE_CLOUD_PROJECT || loadAccount()?.project_id || '';
 }
 
-/** True when a service account and project are available, so ordering can use this API. */
+/** True when a service account and project are available. */
 export function isConfigured(): boolean {
   return loadAccount() !== null && projectId() !== '';
 }
@@ -142,48 +133,39 @@ const rfc3339 = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOStri
 const waypoint = (p: LatLng) => ({ location: { latLng: { latitude: p.lat, longitude: p.lng } } });
 
 /**
- * The `optimizeTours` body for one vehicle leaving `start` at `now`.
- * - One delivery per stop, label = its index.
- * - A deadline in the past is clamped to `now` ("as soon as possible").
- * - A deadline beyond the horizon is left out.
- * - No `endWaypoint` unless the route names an End, so a one-way run stays open.
+ * The `optimizeTours` body for one vehicle leaving `start` at `now`: one delivery per stop
+ * (label = its index), live traffic, no tolls, cost = driving time. No `endWaypoint` unless
+ * the route names an End. `keepOrder` pins the visits to the order given.
  */
-export function buildTourRequest(start: LatLng, stops: TourStop[], end: LatLng | null, now: Date) {
+export function buildTourRequest(start: LatLng, stops: LatLng[], end: LatLng | null, now: Date, keepOrder = false) {
   const startMs = Math.floor(now.getTime() / 1000) * 1000;
-  const endMs = startMs + HORIZON_MS;
   return {
     considerRoadTraffic: true,
     populatePolylines: true,
+    timeout: SOLVE_LIMIT,
     model: {
       globalStartTime: rfc3339(startMs),
-      globalEndTime: rfc3339(endMs),
+      globalEndTime: rfc3339(startMs + HORIZON_MS),
       vehicles: [
         {
           startWaypoint: waypoint(start),
           ...(end ? { endWaypoint: waypoint(end) } : {}),
-          // Same rule as every other route call here: no toll roads.
           routeModifiers: { avoidTolls: true },
-          costPerHour: COST_PER_HOUR,
+          costPerHour: 1,
         },
       ],
-      shipments: stops.map((s, i) => {
-        const due = s.deliverBefore?.getTime();
-        const window =
-          due !== undefined && Number.isFinite(due) && due <= endMs
-            ? [{ softEndTime: rfc3339(Math.max(due, startMs)), costPerHourAfterSoftEndTime: LATE_COST_PER_HOUR }]
-            : undefined;
-        return {
-          label: String(i),
-          deliveries: [
-            {
-              arrivalWaypoint: waypoint(s),
-              duration: `${STOP_SERVICE_S}s`,
-              ...(window ? { timeWindows: window } : {}),
-            },
-          ],
-        };
-      }),
+      shipments: stops.map((s, i) => ({ label: String(i), deliveries: [{ arrivalWaypoint: waypoint(s) }] })),
     },
+    ...(keepOrder
+      ? {
+          injectedSolutionConstraint: {
+            routes: [{ vehicleIndex: 0, visits: stops.map((_, i) => ({ shipmentIndex: i })) }],
+            constraintRelaxations: [
+              { relaxations: [{ level: 'RELAX_VISIT_TIMES_AFTER_THRESHOLD', thresholdVisitCount: 0 }] },
+            ],
+          },
+        }
+      : {}),
   };
 }
 
@@ -198,8 +180,7 @@ interface TourResponse {
 /**
  * The visiting order, line and totals from a response. `shipmentIndex` 0 is OMITTED
  * from the JSON (proto3 default), so a missing index means 0. A stop the solver skipped
- * is appended at the end rather than dropped — the operator decides, not the computer.
- * Null when the solver visited nothing at all.
+ * is appended at the end rather than dropped. Null when nothing was visited or no line came back.
  */
 export function parseTour(body: unknown, count: number): TourPlan | null {
   const route = (body as TourResponse | null)?.routes?.[0];
@@ -215,10 +196,11 @@ export function parseTour(body: unknown, count: number): TourPlan | null {
     }
   }
   for (let i = 0; i < count; i += 1) if (!seen.has(i)) order.push(i);
-  const encoded = route?.routePolyline?.points;
+  const points = route?.routePolyline?.points ? decodePolyline(route.routePolyline.points) : [];
+  if (points.length < 2) return null;
   return {
     order,
-    points: encoded ? decodePolyline(encoded) : [],
+    points,
     distanceM: route?.metrics?.travelDistanceMeters ?? 0,
     durationS: seconds(route?.metrics?.travelDuration),
   };
@@ -253,19 +235,26 @@ export function decodePolyline(encoded: string): [number, number][] {
   return out;
 }
 
-// ── The call ────────────────────────────────────────────────────────────────
+// ── The calls ───────────────────────────────────────────────────────────────
 
-/**
- * Best visiting order for `stops`, leaving `start` now. Throws `RoutingUnavailableError`
- * when unconfigured, over budget, unreachable or refused; null when nothing was planned.
- */
-export async function optimiseTour(start: LatLng, stops: TourStop[], end: LatLng | null): Promise<TourPlan | null> {
-  if (stops.length === 0) return { order: [], points: [], distanceM: 0, durationS: 0 };
+const inFlight = new Map<string, Promise<TourPlan | null>>();
+
+/** One `optimizeTours` call; identical concurrent calls (a double-click) share it. */
+function solve(start: LatLng, stops: LatLng[], end: LatLng | null, keepOrder: boolean): Promise<TourPlan | null> {
+  const key = JSON.stringify([keepOrder, start.lat, start.lng, end?.lat, end?.lng, stops.map((s) => [s.lat, s.lng])]);
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  const call = send(buildTourRequest(start, stops, end, new Date(), keepOrder), stops.length).finally(() =>
+    inFlight.delete(key),
+  );
+  inFlight.set(key, call);
+  return call;
+}
+
+async function send(body: object, count: number): Promise<TourPlan | null> {
   if (!isConfigured()) throw new RoutingUnavailableError('Route optimisation is not configured');
   chargeRoutingCall();
-
-  const body = buildTourRequest(start, stops, end, new Date());
-  const send = async () =>
+  const post = async () =>
     fetch(`${OPTIMIZE_URL}/${encodeURIComponent(projectId())}:optimizeTours`, {
       method: 'POST',
       headers: { authorization: `Bearer ${await accessToken()}`, 'content-type': 'application/json' },
@@ -275,10 +264,10 @@ export async function optimiseTour(start: LatLng, stops: TourStop[], end: LatLng
 
   let res: Response;
   try {
-    res = await send();
+    res = await post();
     if (res.status === 401) {
       token = null; // revoked or expired early — sign in once more
-      res = await send();
+      res = await post();
     }
   } catch (err) {
     if (err instanceof RoutingUnavailableError) throw err;
@@ -289,5 +278,19 @@ export async function optimiseTour(start: LatLng, stops: TourStop[], end: LatLng
     console.error('[route-optimization] optimizeTours', res.status, detail.slice(0, 300));
     throw new RoutingUnavailableError(`Route optimisation failed (${res.status})`);
   }
-  return parseTour(await res.json(), stops.length);
+  return parseTour(await res.json(), count);
+}
+
+/**
+ * The fastest order to visit `stops` leaving `start` now, with its line. Throws
+ * `RoutingUnavailableError` when unconfigured, over budget, unreachable or refused; null
+ * when Google planned nothing usable.
+ */
+export function optimiseTour(start: LatLng, stops: LatLng[], end: LatLng | null): Promise<TourPlan | null> {
+  return solve(start, stops, end, false);
+}
+
+/** The line, km and time for visiting `stops` in exactly the order given. Same errors. */
+export function fixedTour(start: LatLng, stops: LatLng[], end: LatLng | null): Promise<TourPlan | null> {
+  return solve(start, stops, end, true);
 }

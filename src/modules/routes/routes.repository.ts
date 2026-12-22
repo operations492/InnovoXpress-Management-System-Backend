@@ -194,8 +194,6 @@ export function findConsignmentsForRoute(ids: string[]) {
       senderLat: true,
       senderLng: true,
       senderLine1: true,
-      // Route Optimization weighs each stop's deadline when it picks the order.
-      deliverBefore: true,
     },
   });
 }
