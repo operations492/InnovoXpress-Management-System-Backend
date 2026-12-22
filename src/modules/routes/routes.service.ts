@@ -3,12 +3,9 @@ import { AppError } from '../../utils/httpError.js';
 import { haversineMetres, plottable, type LatLng } from '../../utils/geo.js';
 import { pieceCount } from '../../utils/scanMatch.js';
 import type { CreateRouteInput, ReorderRouteInput } from '../../schemas/route.schema.js';
-import * as engine from '../routing/routing.google.js';
 import * as optimizer from '../routing/routing.optimization.js';
 import { notifyDriverRoute } from './routes.notify.js';
 import {
-  chooseOpenEnd,
-  chunkPath,
   collapseConsecutive,
   groupByPin,
   isAccurate,
@@ -237,8 +234,8 @@ function present(route: repo.RouteRow) {
     sent: route.sentAt ? { at: route.sentAt, version: route.sentVersion } : null,
     /** Edited since the last Send — the phone still holds the old order until Resend. */
     changedSinceSent: !!route.sentAt && route.version > (route.sentVersion ?? 0),
-    /** Whether these totals account for live traffic. Follows the engine. */
-    trafficAware: engine.TRAFFIC_AWARE,
+    /** Whether these totals account for live traffic. Route Optimization always does. */
+    trafficAware: true,
   };
 }
 
@@ -249,16 +246,16 @@ async function presentSaved(routeId: string) {
 
 /**
  * Calculate the road line and km/time through the SAVED order and store them with
- * the version they belong to. The one place a route spends `routeThrough` calls.
+ * the version they belong to. The one place an existing route spends a Route
+ * Optimization call — Recalculate, and a reorder that asks for it.
  *
- * Routes moves at most 25 intermediate stops per call, while Route Optimization may
- * have ordered up to `ROUTE_MAX_STOPS`, so the path is drawn in pieces of 25 that
- * share their joints (`chunkPath`), one call after another, and stitched into one
- * line. A route of 25 stops or fewer is still exactly one call.
+ * `fixedTour` keeps the operator's order exactly: Google works out the road line and
+ * the live-traffic, toll-free driving time for that sequence and reorders nothing.
+ * One call for the whole route, up to `ROUTE_MAX_STOPS` — no 25-stop pieces.
  *
  * Uses `version` when given (defaults to the route's current one) and saves only if
  * the route is still at it; returns the rows written, so 0 means it moved on.
- * Engine failure or no route back for ANY piece → 503, and nothing is written.
+ * Engine unconfigured, failing, or no line back → 503, and nothing is written.
  */
 async function calculate(routeId: string, version?: number): Promise<number> {
   const route = await repo.findById(routeId);
@@ -268,72 +265,59 @@ async function calculate(routeId: string, version?: number): Promise<number> {
   if (route.version !== expected) return 0;
 
   /*
-   * The line follows the SAVED order — routeThrough, not optimiseTrip. Using the
+   * The line follows the SAVED order — fixedTour, not optimiseTour. Using the
    * optimiser here would silently draw a different route than the one on screen.
-   * Orders at one address sit next to each other and are one waypoint to the
-   * engine; sending each would spend the waypoint cap on a building visited once.
+   * Orders at one address sit next to each other and are one stop to the engine:
+   * the driver parks once.
    */
-  const end = endOf(route);
-  const waypoints: LatLng[] = [
-    { lat: route.startLat, lng: route.startLng },
-    ...collapseConsecutive(route.stops.map((s) => ({ lat: s.plannedLat, lng: s.plannedLng }))),
-    ...(end ? [end] : []),
-  ];
+  const start: LatLng = { lat: route.startLat, lng: route.startLng };
+  const stops = collapseConsecutive(route.stops.map((s) => ({ lat: s.plannedLat, lng: s.plannedLng })));
 
-  // Fewer than two points has no pieces; send it whole, exactly as before.
-  const pieces = chunkPath(waypoints, engine.TRIP_MAX_POINTS);
-  if (pieces.length === 0) pieces.push(waypoints);
-
-  // Sequential, not parallel: a failure part-way stops spending on the rest.
-  let points: engine.RoadRoute['points'] = [];
-  let distanceM = 0;
-  let durationS = 0;
-  for (const piece of pieces) {
-    let line: engine.RoadRoute | null;
-    try {
-      line = await engine.routeThrough(piece);
-    } catch (err) {
-      console.warn('[routes] Routing engine unavailable while calculating a route:', err);
-      throw unavailable(ENGINE_DOWN);
-    }
-    if (!line) throw unavailable(ENGINE_DOWN);
-    // Each later piece starts where the last one ended: drop the repeated joint.
-    points = points.length === 0 ? line.points : points.concat(line.points.slice(1));
-    distanceM += line.distanceM;
-    durationS += line.durationS;
+  let tour: optimizer.TourPlan | null;
+  try {
+    tour = await optimizer.fixedTour(start, stops, endOf(route));
+  } catch (err) {
+    console.warn('[routes] Routing engine unavailable while calculating a route:', err);
+    throw unavailable(ENGINE_DOWN);
+  }
+  if (!tour) {
+    console.warn('[routes] Route Optimization returned no line while calculating a route');
+    throw unavailable(ENGINE_DOWN);
   }
 
-  return repo.saveCalculation(routeId, expected, points, distanceM, durationS);
+  return repo.saveCalculation(routeId, expected, tour.points, tour.distanceM, tour.durationS);
 }
 
 /* ------------------------------------------------------------------ */
 /* ordering                                                            */
 /* ------------------------------------------------------------------ */
 
-/** One drop as the orderer sees it: an order, where it is delivered, and by when. */
+/** One drop as the orderer sees it: an order and where it is delivered. */
 interface Drop {
   id: string;
   lat: number;
   lng: number;
-  /** The order's "deliver before" — a soft deadline for Route Optimization only. */
-  deliverBefore?: Date | null;
 }
 
-/** The earliest of some deadlines, or null when none is set. */
-function earliest(dates: Array<Date | null | undefined>): Date | null {
-  let best: Date | null = null;
-  for (const d of dates) if (d && (!best || d.getTime() < best.getTime())) best = d;
-  return best;
+/** Route Optimization's tour: its totals and the road line it drove. */
+interface StopPlan {
+  /** Indices into [start, ...groups, end?] in visiting order. Callers read only the totals and line. */
+  order: number[];
+  /** Driving only, metres and seconds, with live traffic and no toll roads. */
+  distanceM: number;
+  durationS: number;
+  /** The road line, `[lat, lng]` pairs, start → last stop (→ end). */
+  points: [number, number][];
 }
 
 interface StopOrder {
   /** Consignment ids in visiting order; orders at one address are consecutive. */
   ids: string[];
-  /** The optimiser's tour, or null when it found none or was not needed. */
-  plan: engine.TripPlan | null;
+  /** The optimiser's tour, or null when it was not needed. */
+  plan: StopPlan | null;
   /**
-   * True when the order was fixed without the optimiser — one address, or at most
-   * one stop free to move — so there is no tour and the totals are unknown.
+   * True when the order was fixed without the optimiser — one address — so there
+   * is no tour and the totals are unknown.
    */
   trivial: boolean;
 }
@@ -343,18 +327,15 @@ interface StopOrder {
  * preview, so a preview proposes exactly the order a fresh route would get.
  *
  *  - Orders at one address merge into one stop (`groupByPin`): the driver parks once.
- *  - **Route Optimization picks the order** when it is configured: live traffic,
- *    each stop's earliest "deliver before" as a SOFT deadline (lateness costs, no
- *    stop is ever dropped), an open end when none is named, and up to
- *    `ROUTE_MAX_STOPS` stops. The line is drawn afterwards by `calculate`, with
- *    Routes, in pieces of 25.
- *  - **Routes ordering is the fallback** — unconfigured, or Route Optimization
- *    failing on a route Routes can still carry (≤ 25 stops). Always one-way: with
- *    no end named, the stop best left for last is chosen (`chooseOpenEnd`) and
- *    pinned as the destination, rather than asking for a round trip and ignoring
- *    the drive home — which optimised a leg nobody drives.
- *  - The cap counts MERGED stops, because that is what the engine is sent, and
- *    follows whichever engine will order them: `ROUTE_MAX_STOPS` or 25.
+ *  - **Google Route Optimization picks the order** — the fastest by driving time,
+ *    with live traffic and no toll roads, up to `ROUTE_MAX_STOPS` stops in one call.
+ *    One-way: the end stays open unless the route names one, so no leg nobody
+ *    drives is optimised. No deadlines, no time at stops — deliberately basic.
+ *  - **The same call draws the line.** The tour comes back with its road line and
+ *    totals, so createRoute saves it without paying a second time (`plan.points`).
+ *  - **There is no second engine.** Unconfigured, over budget, unreachable, or no
+ *    usable tour back → 503 with `context.unavailable`; nothing is guessed.
+ *  - The cap counts MERGED stops, because that is what the engine is sent.
  */
 async function orderStops(
   start: LatLng,
@@ -366,8 +347,7 @@ async function orderStops(
 
   // Before any engine call, and outside the 503 conversion below: too many stops
   // is the operator's to fix, not an outage.
-  const tourOrdering = optimizer.isConfigured();
-  const max = tourOrdering ? env.ROUTE_MAX_STOPS : env.GOOGLE_ROUTES_MAX_WAYPOINTS;
+  const max = env.ROUTE_MAX_STOPS;
   if (groups.length > max) {
     throw AppError.badRequest(
       `A route can have at most ${max} stops — this one has ${groups.length}. Split the orders into two routes.`,
@@ -378,95 +358,41 @@ async function orderStops(
   const expand = (groupOrder: number[]) =>
     groupOrder.flatMap((g) => groups[g].map((d) => drops[d].id));
 
+  /*
+   * One address: the order is already decided. Nothing is asked, and the totals
+   * stay unknown until the route is calculated (createRoute does that next).
+   */
   if (groups.length <= 1) return { ids: expand(natural), plan: null, trivial: true };
 
   const reps: LatLng[] = groups.map((g) => ({ lat: drops[g[0]].lat, lng: drops[g[0]].lng }));
 
   /*
-   * `slots[k]` is the group sitting at points[k + 1]. With a named end every group
-   * is free to move and the end follows them; with none, the chosen last stop goes
-   * to the back and is pinned as the destination.
+   * One call over the merged stops. Its `order` indexes `groups` directly; `plan.order`
+   * is the same tour written as indices into [start, ...groups, end?].
    */
-  let slots: number[];
-  if (end) {
-    slots = natural;
-  } else {
-    const last = chooseOpenEnd(start, reps);
-    slots = [...natural.filter((g) => g !== last), last];
-  }
-
-  /*
-   * At most one stop free to move: the order is already decided. The optimiser's
-   * shortcut for that case answers 0 m / 0 s, which must never be stored or shown as
-   * the cost of a real run, so it is not asked — the totals stay unknown until the
-   * order is calculated, as for a no-tour fallback.
-   */
-  const movable = end ? slots.length : slots.length - 1;
-  if (movable <= 1) return { ids: expand(slots), plan: null, trivial: true };
-
-  /*
-   * Route Optimization: one call over the merged stops, each carrying the EARLIEST
-   * "deliver before" of the orders parked there. Its `order` indexes `groups`
-   * directly. `plan` keeps the Routes shape — `order` into [start, ...groups, end?] —
-   * though callers read only its totals.
-   *
-   * If it fails and Routes can carry the stops (≤ 25), today's path below runs
-   * unchanged; past 25 there is no second engine, so it is an outage like any other.
-   */
-  if (tourOrdering) {
-    let tour: optimizer.TourPlan | null = null;
-    let failure: unknown = null;
-    try {
-      tour = await optimizer.optimiseTour(
-        start,
-        groups.map((g, k) => ({ ...reps[k], deliverBefore: earliest(g.map((d) => drops[d].deliverBefore)) })),
-        end,
-      );
-    } catch (err) {
-      failure = err;
-    }
-    if (tour) {
-      const plan: engine.TripPlan = {
-        order: [0, ...tour.order.map((g) => g + 1), ...(end ? [groups.length + 1] : [])],
-        distanceM: tour.distanceM,
-        durationS: tour.durationS,
-      };
-      return { ids: expand(tour.order), plan, trivial: false };
-    }
-    if (groups.length > env.GOOGLE_ROUTES_MAX_WAYPOINTS) {
-      console.warn(`[routes] Routing engine unavailable while ${context.log}:`, failure ?? 'no tour');
-      throw unavailable(context.unavailable);
-    }
-    console.warn(
-      `[routes] Route Optimization unavailable while ${context.log} — ordering with Routes instead:`,
-      failure instanceof Error ? failure.message : (failure ?? 'no tour'),
-    );
-  }
-
-  const points: LatLng[] = [start, ...slots.map((g) => reps[g]), ...(end ? [end] : [])];
-
-  let plan: engine.TripPlan | null;
+  let tour: optimizer.TourPlan | null;
   try {
-    plan = await engine.optimiseTrip(points, { fixedEnd: true });
+    tour = await optimizer.optimiseTour(
+      start,
+      reps.map(({ lat, lng }) => ({ lat, lng })),
+      end,
+    );
   } catch (err) {
     console.warn(`[routes] Routing engine unavailable while ${context.log}:`, err);
     throw unavailable(context.unavailable);
   }
+  if (!tour) {
+    console.warn(`[routes] Route Optimization returned no tour while ${context.log}`);
+    throw unavailable(context.unavailable);
+  }
 
-  /*
-   * `plan.order` holds indices into `points` in visiting order. Index 0 is the start,
-   * 1..slots.length are the groups (the last of them pinned when no end was named),
-   * and a named end sits after them and is dropped here.
-   *
-   * When no tour comes back, fall back to the selection order rather than discarding
-   * the operator's work — a route in a poor order can be re-optimised, a lost
-   * selection cannot.
-   */
-  const groupOrder = plan
-    ? plan.order.filter((i) => i >= 1 && i <= slots.length).map((i) => slots[i - 1])
-    : natural;
-
-  return { ids: expand(groupOrder), plan, trivial: false };
+  const plan: StopPlan = {
+    order: [0, ...tour.order.map((g) => g + 1), ...(end ? [groups.length + 1] : [])],
+    distanceM: tour.distanceM,
+    durationS: tour.durationS,
+    points: tour.points,
+  };
+  return { ids: expand(tour.order), plan, trivial: false };
 }
 
 /* ------------------------------------------------------------------ */
@@ -537,7 +463,7 @@ export async function createRoute(input: CreateRouteInput, actorId: string) {
     );
   }
 
-  // Selection order, so the no-tour fallback really is the operator's own order.
+  // Selection order, so orders at one address keep the operator's own order.
   const order = await orderStops(
     { lat: input.start.lat, lng: input.start.lng },
     unique.map((id) => {
@@ -546,7 +472,6 @@ export async function createRoute(input: CreateRouteInput, actorId: string) {
         id,
         lat: o.receiverLat as number,
         lng: o.receiverLng as number,
-        deliverBefore: o.deliverBefore,
       };
     }),
     input.end ? { lat: input.end.lat, lng: input.end.lng } : null,
@@ -579,12 +504,29 @@ export async function createRoute(input: CreateRouteInput, actorId: string) {
   if (previous?.sentAt) tellDriver('route-cancelled', previous);
 
   /*
-   * Calculate and save the line through the saved order — the honest cost, which
-   * replaces the optimiser's totals. If the engine fails here the route still
-   * exists; it is simply not `accurate` until someone presses Recalculate.
+   * Save the road line with the version the new route has. Route Optimization
+   * already drew it when it picked the order, so the tour's line and totals are
+   * saved as they are — one paid call per new route, not two. The read guards
+   * against an auto-drop landing in between: the tour is saved only if the stops
+   * are still exactly the ones it was drawn through, otherwise the line is drawn
+   * through what is saved. One address has no tour, so `calculate` (fixedTour)
+   * draws it. If anything fails here the route still exists; it is simply not
+   * `accurate` until someone presses Recalculate.
    */
   try {
-    await calculate(routeId);
+    const tour = order.plan;
+    const created = tour && tour.points.length >= 2 ? await repo.findById(routeId) : null;
+    if (
+      tour &&
+      created &&
+      created.status === 'ACTIVE' &&
+      created.stops.length === order.ids.length &&
+      created.stops.every((s, i) => s.consignmentId === order.ids[i])
+    ) {
+      await repo.saveCalculation(routeId, created.version, tour.points, tour.distanceM, tour.durationS);
+    } else {
+      await calculate(routeId);
+    }
   } catch (err) {
     console.warn('[routes] New route saved without its road line:', err);
   }
@@ -906,7 +848,6 @@ export async function optimisePreview(routeId: string) {
       id: s.consignmentId,
       lat: s.plannedLat,
       lng: s.plannedLng,
-      deliverBefore: s.consignment.deliverBefore,
     })),
     endOf(route),
     { log: 'previewing an optimisation', unavailable: 'The routing engine is unavailable right now' },

@@ -4,6 +4,11 @@ import { buildTourRequest, decodePolyline, parseTour } from '../src/modules/rout
 
 const START = { lat: 43.7315, lng: -79.7624 };
 const NOW = new Date('2026-12-22T15:30:12.345Z');
+const STOPS = [
+  { lat: 43.71, lng: -79.73 },
+  { lat: 43.69, lng: -79.76 },
+  { lat: 43.67, lng: -79.74 },
+];
 
 describe('decodePolyline', () => {
   it('decodes Google’s documented example to [lat, lng]', () => {
@@ -20,38 +25,37 @@ describe('decodePolyline', () => {
 });
 
 describe('buildTourRequest', () => {
-  const stops = [
-    { lat: 43.71, lng: -79.73, deliverBefore: new Date('2026-12-22T18:00:00Z') },
-    { lat: 43.69, lng: -79.76, deliverBefore: new Date('2026-12-22T10:00:00Z') }, // already late
-    { lat: 43.68, lng: -79.75, deliverBefore: new Date('2027-01-30T10:00:00Z') }, // beyond horizon
-    { lat: 43.67, lng: -79.74 }, // no deadline
-  ];
-  const body = buildTourRequest(START, stops, null, NOW);
-  const windows = body.model.shipments.map((s) => s.deliveries[0]!.timeWindows);
+  const body = buildTourRequest(START, STOPS, null, NOW);
 
   it('uses whole-second timestamps (the API refuses fractional ones)', () => {
     expect(body.model.globalStartTime).toBe('2026-12-22T15:30:12Z');
     expect(body.model.globalEndTime).toBe('2026-12-24T15:30:12Z');
   });
 
-  it('makes each deadline soft, clamps a past one to now, and drops one past the horizon', () => {
-    expect(windows[0]).toEqual([{ softEndTime: '2026-12-22T18:00:00Z', costPerHourAfterSoftEndTime: 10 }]);
-    expect(windows[1]![0]!.softEndTime).toBe('2026-12-22T15:30:12Z');
-    expect(windows[2]).toBeUndefined();
-    expect(windows[3]).toBeUndefined();
-  });
-
-  it('labels shipments by index, avoids tolls, uses traffic and asks for the line', () => {
-    expect(body.model.shipments.map((s) => s.label)).toEqual(['0', '1', '2', '3']);
-    expect(body.model.vehicles[0]!.routeModifiers).toEqual({ avoidTolls: true });
+  it('keeps to the basics: live traffic, no tolls, driving time, the line', () => {
     expect(body.considerRoadTraffic).toBe(true);
     expect(body.populatePolylines).toBe(true);
+    expect(body.model.vehicles[0]).toMatchObject({ routeModifiers: { avoidTolls: true }, costPerHour: 1 });
+    expect(body.model.shipments.map((s) => s.label)).toEqual(['0', '1', '2']);
+    for (const s of body.model.shipments) expect(Object.keys(s.deliveries[0]!)).toEqual(['arrivalWaypoint']);
   });
 
   it('leaves the end open unless the route names one', () => {
     expect(body.model.vehicles[0]).not.toHaveProperty('endWaypoint');
-    const withEnd = buildTourRequest(START, stops, { lat: 43.6, lng: -79.6 }, NOW);
-    expect(withEnd.model.vehicles[0]).toHaveProperty('endWaypoint');
+    expect(buildTourRequest(START, STOPS, { lat: 43.6, lng: -79.6 }, NOW).model.vehicles[0]).toHaveProperty(
+      'endWaypoint',
+    );
+  });
+
+  it('is free to reorder unless asked to keep the order', () => {
+    expect(body).not.toHaveProperty('injectedSolutionConstraint');
+    const fixed = buildTourRequest(START, STOPS, null, NOW, true);
+    expect(fixed.injectedSolutionConstraint).toEqual({
+      routes: [{ vehicleIndex: 0, visits: [{ shipmentIndex: 0 }, { shipmentIndex: 1 }, { shipmentIndex: 2 }] }],
+      constraintRelaxations: [
+        { relaxations: [{ level: 'RELAX_VISIT_TIMES_AFTER_THRESHOLD', thresholdVisitCount: 0 }] },
+      ],
+    });
   });
 });
 
@@ -80,8 +84,9 @@ describe('parseTour', () => {
     });
   });
 
-  it('is null when the solver visited nothing', () => {
+  it('is null when nothing was visited or no line came back', () => {
     expect(parseTour({ routes: [{ visits: [] }] }, 2)).toBeNull();
     expect(parseTour({}, 2)).toBeNull();
+    expect(parseTour({ routes: [{ visits: [{}, { shipmentIndex: 1 }] }] }, 2)).toBeNull();
   });
 });
