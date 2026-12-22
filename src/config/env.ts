@@ -122,6 +122,18 @@ const envSchema = z.object({
   GOOGLE_ROUTES_MAX_WAYPOINTS: z.coerce.number().int().positive().default(25),
 
   /**
+   * Google Route Optimization picks a planned route's visiting order (routing.optimization.ts).
+   * A service account, not the API key: the path to its JSON key file, and the Cloud project
+   * (blank → the key's own project_id). Both blank → ordering keeps the Routes path, capped at
+   * GOOGLE_ROUTES_MAX_WAYPOINTS. On Render the key is a Secret File:
+   * /etc/secrets/route-optimizer.json.
+   */
+  GOOGLE_APPLICATION_CREDENTIALS: z.string().default(''),
+  GOOGLE_CLOUD_PROJECT: z.string().default(''),
+  /** Most merged stops one planned route may have when Route Optimization is configured. */
+  ROUTE_MAX_STOPS: z.coerce.number().int().positive().default(100),
+
+  /**
    * How recently a driver must have reported to count as live on the map.
    *
    * The phone reports every few seconds whether it is moving or not, so anyone

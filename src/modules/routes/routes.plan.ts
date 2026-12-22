@@ -200,3 +200,19 @@ export function isAccurate(r: {
     r.calculatedVersion === r.version && Array.isArray(r.plannedLine) && r.plannedLine.length > 0
   );
 }
+
+/**
+ * A path → consecutive pieces of at most `maxIntermediates + 2` points that share their
+ * joints, so each piece fits one Routes call (25 intermediates) and the pieces join
+ * end-to-start into the whole line. Lets a route longer than one call still be drawn.
+ * [] for fewer than 2 points.
+ */
+export function chunkPath<T>(points: T[], maxIntermediates: number): T[][] {
+  if (points.length < 2) return [];
+  const step = Math.max(1, maxIntermediates + 1);
+  const out: T[][] = [];
+  for (let i = 0; i < points.length - 1; i += step) {
+    out.push(points.slice(i, Math.min(i + step + 1, points.length)));
+  }
+  return out;
+}
