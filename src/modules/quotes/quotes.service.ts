@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { AppError } from '../../utils/httpError.js';
-import { isEditable } from '../../constants/statusFlow.js';
+import { isQuoteOpen } from '../../constants/statusFlow.js';
 import type {
   CalculateQuoteInput,
   SaveOrderQuoteInput,
@@ -44,7 +44,7 @@ export interface Actor {
 
 const PRICE_CHANGED =
   'The price changed since you worked it out (rate card, distance or details). Recalculate and check it before saving.';
-const LOCKED = 'Quotes are locked — the driver is on the way.';
+const LOCKED = 'Quotes are locked — they can change only while the order is Unassigned or Assigned.';
 const ORDER_CHANGED = 'The order changed while you were quoting — recalculate and check it before saving.';
 
 export async function calculate(input: CalculateQuoteInput): Promise<QuoteCalcDto> {
@@ -242,7 +242,7 @@ export async function saveOrderQuote(
 ): Promise<OrderQuotesDto> {
   const o = await repo.findOrderForQuote(consignmentId);
   if (!o) throw AppError.notFound('Consignment not found');
-  if (!isEditable(o.status)) throw AppError.conflict(LOCKED);
+  if (!isQuoteOpen(o.status)) throw AppError.conflict(LOCKED);
   const missing = orderMissing(o);
   if (missing.length > 0) throw AppError.badRequest(`This order can't be quoted yet: ${missing.join(', ')}`);
 
@@ -265,7 +265,7 @@ export async function saveOrderQuote(
     ref: null,
     guard: (row) => {
       if (!row) throw AppError.notFound('Consignment not found');
-      if (!isEditable(row.status)) throw AppError.conflict(LOCKED);
+      if (!isQuoteOpen(row.status)) throw AppError.conflict(LOCKED);
       if (inputsKeyOf(canonicalFromOrder(row, ahId)) !== before) {
         throw AppError.conflict(ORDER_CHANGED);
       }
@@ -364,7 +364,7 @@ export async function getOrderQuotes(id: string): Promise<OrderQuotesDto> {
     consignmentId: o.id,
     orderNo: o.orderNo,
     status: o.status,
-    locked: !isEditable(o.status),
+    locked: !isQuoteOpen(o.status),
     orderInputsKey: missing.length > 0 ? null : inputsKeyOf(live),
     orderMissing: missing,
     current: current ? toStoredQuoteDto(current) : null,

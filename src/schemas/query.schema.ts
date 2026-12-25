@@ -34,7 +34,8 @@ export const listConsignmentsQuerySchema = z
     opsFlag: z.enum(['open', 'cancelled']).optional(),
 
     page: z.coerce.number().int().min(1).default(1),
-    pageSize: z.coerce.number().int().min(1).max(100).default(20),
+    /** 500, so the console shows a big import at once. */
+    pageSize: z.coerce.number().int().min(1).max(500).default(20),
 
     sort: z
       .enum(['createdAt', 'orderNo', 'status', 'pickupAfter', 'deliverBefore'])

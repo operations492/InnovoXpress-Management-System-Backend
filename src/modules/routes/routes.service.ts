@@ -1,18 +1,35 @@
-import { env } from '../../config/env.js';
+import { isClosedOff } from '../../constants/statusFlow.js';
 import { AppError } from '../../utils/httpError.js';
+import { businessDate, dayOf, startOfBusinessDay } from '../../utils/businessTime.js';
 import { haversineMetres, plottable, type LatLng } from '../../utils/geo.js';
 import { pieceCount } from '../../utils/scanMatch.js';
 import type { CreateRouteInput, ReorderRouteInput } from '../../schemas/route.schema.js';
+import { notifyAssigned } from '../consignments/consignments.notify.js';
+import { RoutingUnavailableError } from '../routing/routing.google.js';
 import * as optimizer from '../routing/routing.optimization.js';
 import { notifyDriverRoute } from './routes.notify.js';
 import {
-  collapseConsecutive,
+  belongsOnRoute,
+  changedOrders,
+  departureFor,
+  earliest,
   groupByPin,
+  groupConsecutive,
+  hiddenOrderIds,
   isAccurate,
+  lateStops,
   pickupModeFor,
+  readSentStops,
+  routeForOldApp,
+  routeName,
   routeProgress,
+  shareOf,
   straightLine,
+  workAhead,
+  type LateStop,
+  type OrderRef,
   type PickupMode,
+  type RouteShare,
 } from './routes.plan.js';
 import * as repo from './routes.repository.js';
 
@@ -31,7 +48,8 @@ import * as repo from './routes.repository.js';
  *     km/time are calculated on create, on an explicit Recalculate, or on a reorder
  *     that asks for it, and SAVED with the version they belong to. A route whose
  *     order has moved on since is drawn as straight lines and reported not
- *     `accurate`, until someone recalculates it.
+ *     `accurate`, until someone recalculates it. The names of stops that will be late
+ *     come with the answer that asked, and are not stored.
  *
  *  2. **The computer suggests, the operator decides.** The optimiser picks an order
  *     only when explicitly asked. A calculation follows whatever order is saved and
@@ -40,14 +58,23 @@ import * as repo from './routes.repository.js';
  *
  *  3. **The phone keeps the last order it was sent.** Send snapshots the stops
  *     (`sentStops`); later edits change the console's plan only, until an operator
- *     presses Send again. `driverRoute` reads the snapshot.
+ *     presses Send again. The phone's reads use the snapshot. Only what is no longer
+ *     the driver's work leaves it at once.
+ *
+ * A driver can have several routes at a time, numbered per day and each with its own
+ * start, stops and Send. An order is on one unfinished route at most. A route closes by
+ * itself when its last stop is delivered or gone, and never opens again. Planning a
+ * route together with its assignments, and cancelling one, are in routes.dispatch.
  */
 
 const unavailable = (message: string) => new AppError(503, 'SERVICE_UNAVAILABLE', message);
 
-const REPLACED = "This route was replaced — open the driver's current route";
-const STALE = 'This route changed while you were editing it — reload and try again';
+// The console reads the routes again on every 409, so neither of these asks for a page reload.
+const CLOSED = 'This route is already closed, so nothing was changed.';
+const STALE =
+  'This route changed while you were editing it. You now see the latest version: check it and try again.';
 const ENGINE_DOWN = 'Routing engine unavailable — try again. The route is unchanged.';
+const NOTHING_LEFT = 'Nothing on this route is left to deliver';
 
 /** Why a stop no longer matches what the plan assumed. Derived on read, never stored. */
 export type StopIssue = 'delivered' | 'reassigned' | 'unassigned' | 'address-moved' | 'out-of-order';
@@ -55,10 +82,11 @@ export type StopIssue = 'delivered' | 'reassigned' | 'unassigned' | 'address-mov
 /** How far a delivery pin may drift before the plan counts as out of date. */
 const DRIFT_TOLERANCE_M = 50;
 
-type RouteNotice = Parameters<typeof notifyDriverRoute>[1];
 type StopConsignment = repo.RouteStopRow['consignment'];
 
-function assertRoutable(driver: { active: boolean; onShift: boolean; name: string } | null) {
+function assertRoutable(
+  driver: { active: boolean; onShift: boolean; name: string } | null,
+): asserts driver {
   if (!driver) throw AppError.notFound('Driver not found');
   if (!driver.active) throw AppError.badRequest(`Driver "${driver.name}" is inactive`);
   // The same rule the single assign endpoint enforces: planning work for someone
@@ -70,22 +98,42 @@ function assertRoutable(driver: { active: boolean; onShift: boolean; name: strin
   }
 }
 
-/** Fire-and-forget push to the route's driver. `notifyDriverRoute` never throws. */
-function tellDriver(kind: RouteNotice, route: repo.RouteRow, stops = route.stops.length) {
-  notifyDriverRoute(route.driverId, kind, {
-    routeId: route.id,
-    stops,
-    startLabel: route.startLabel,
-  });
+/** A route that can still be changed, or the reason why not. */
+async function openRoute(routeId: string): Promise<repo.RouteRow> {
+  const route = await repo.findById(routeId);
+  if (!route) throw AppError.notFound('Route not found');
+  if (route.status !== 'ACTIVE') throw AppError.conflict(CLOSED);
+  return route;
+}
+
+/** What the route is called: a number and the day it was made. */
+function nameOf(route: repo.RouteRow) {
+  return {
+    // A route from before numbers was the driver's only one that day.
+    routeNo: route.routeNo ?? 1,
+    /** `YYYY-MM-DD`, a calendar day in the business zone and not a moment. */
+    routeDate: route.routeDate ? dayOf(route.routeDate) : businessDate(route.createdAt),
+  };
+}
+
+/**
+ * The stops the console shows. A finished route keeps only what was delivered on it: an
+ * order put back to work since is a normal job again, as on the phone (`forPhone`).
+ */
+function shownStops(route: repo.RouteRow) {
+  if (route.status !== 'COMPLETED') return route.stops;
+  return route.stops.filter(
+    ({ consignment: c }) => c.status === 'DELIVERED' && belongsOnRoute(c, route.driverId),
+  );
 }
 
 /**
  * Progress along the saved order. Seq is the position in the saved order (1-based),
  * the same number the console and the phone both show.
  */
-function progressOf(route: repo.RouteRow) {
+function progressOf(route: repo.RouteRow, shown: repo.RouteRow['stops']) {
   return routeProgress(
-    route.stops.map((s, i) => ({
+    shown.map((s, i) => ({
       seq: i + 1,
       status: s.consignment.status,
       mine: s.consignment.driverId === route.driverId,
@@ -103,10 +151,29 @@ function windowOf(c: StopConsignment) {
   };
 }
 
-function endOf(route: repo.RouteRow): LatLng | null {
+function startOf(route: repo.RouteRow): LatLng {
+  return { lat: route.startLat, lng: route.startLng };
+}
+
+export function endOf(route: repo.RouteRow): LatLng | null {
   return route.endLat !== null && route.endLng !== null
     ? { lat: route.endLat, lng: route.endLng }
     : null;
+}
+
+/** The stops of a route as planning reads them, in saved order, each at its planned pin. */
+export function stopsOf(route: repo.RouteRow) {
+  return route.stops.map((s) => ({
+    consignmentId: s.consignmentId,
+    orderNo: s.consignment.orderNo,
+    clientReference: s.consignment.clientReference,
+    status: s.consignment.status,
+    deliveredAt: s.consignment.deliveredAt,
+    pickupAfter: s.consignment.pickupAfter,
+    deliverBefore: s.consignment.deliverBefore,
+    lat: s.plannedLat,
+    lng: s.plannedLng,
+  }));
 }
 
 /** The saved line as `[lat, lng]` pairs; anything malformed in the JSON is skipped. */
@@ -135,10 +202,11 @@ function savedLine(json: unknown): [number, number][] {
  * otherwise straight lines through the saved order stand in and `accurate` is false.
  * The totals are always the last calculation's, which may be stale or missing.
  */
-function present(route: repo.RouteRow) {
-  const progress = progressOf(route);
+export function present(route: repo.RouteRow) {
+  const shown = shownStops(route);
+  const progress = progressOf(route, shown);
 
-  const stops = route.stops.map((s, i) => {
+  const stops = shown.map((s, i) => {
     const c = s.consignment;
     const seq = i + 1;
 
@@ -170,6 +238,7 @@ function present(route: repo.RouteRow) {
       seq,
       consignmentId: c.id,
       orderNo: c.orderNo,
+      clientReference: c.clientReference,
       status: c.status,
       priority: c.priority,
       receiverName: c.receiverName,
@@ -197,6 +266,7 @@ function present(route: repo.RouteRow) {
   return {
     id: route.id,
     driver: route.driver,
+    ...nameOf(route),
     status: route.status,
     version: route.version,
     start: { lat: route.startLat, lng: route.startLng, label: route.startLabel },
@@ -206,6 +276,8 @@ function present(route: repo.RouteRow) {
         : null,
     sequenceSource: route.sequenceSource,
     optimisedAt: route.optimisedAt,
+    /** How the order is chosen: Deliver before times first, or only the least driving. */
+    meetDeadlines: route.meetDeadlines,
     createdAt: route.createdAt,
     stops,
     /** `[lat, lng]` pairs: the saved road line when accurate, else straight lines. */
@@ -239,9 +311,69 @@ function present(route: repo.RouteRow) {
   };
 }
 
+export type RouteDto = ReturnType<typeof present>;
+
 /** Re-read a route after a write and present it. Writes nothing. */
-async function presentSaved(routeId: string) {
+export async function presentSaved(routeId: string): Promise<RouteDto> {
   return present((await repo.findById(routeId))!);
+}
+
+/**
+ * What planning found, only on the answer to a request that asked the engine. Nothing of
+ * it is stored: a stop moved by hand makes it wrong, and then there is no `late` at all
+ * rather than an old one.
+ */
+export interface PlanFindings {
+  /** Orders reached after their own Deliver before, in visiting order. */
+  late?: LateStop[];
+  /** Orders the engine found no way to. They are on the route, at the end. */
+  unplaced?: OrderRef[];
+}
+
+/** `orders` in visiting order. `arrivals` and `unplaced` go by consignment id. */
+export function findingsOf(
+  orders: (OrderRef & { deliverBefore: Date })[],
+  { arrivals, unplaced }: Pick<StopOrder, 'arrivals' | 'unplaced'>,
+): Required<PlanFindings> {
+  return {
+    late: lateStops(
+      orders.map((o) => ({ ...o, arrivesAt: arrivals.get(o.consignmentId) ?? null })),
+    ),
+    unplaced: orders
+      .filter((o) => unplaced.includes(o.consignmentId))
+      .map(({ consignmentId, orderNo, clientReference }) => ({
+        consignmentId,
+        orderNo,
+        clientReference,
+      })),
+  };
+}
+
+/** The engine's times per merged stop, given to every order of that stop. */
+function timesOf(
+  tour: optimizer.TourPlan,
+  groups: string[][],
+): Pick<StopOrder, 'arrivals' | 'unplaced'> {
+  return {
+    arrivals: new Map(
+      groups.flatMap((ids, g) => ids.map((id) => [id, tour.arrivals[g] ?? null] as const)),
+    ),
+    unplaced: tour.unplaced.flatMap((g) => groups[g] ?? []),
+  };
+}
+
+/** Planning failed and nothing was written: the reason, in words an operator can act on. */
+function planningFailed(err: unknown, fallback: string): AppError {
+  const reason = err instanceof RoutingUnavailableError ? err.reason : undefined;
+  if (reason === 'BUDGET') {
+    return unavailable(
+      'The daily route planning limit is reached. Nothing was saved. Try again tomorrow, or ask an admin to raise it.',
+    );
+  }
+  if (reason === 'TIMEOUT') {
+    return unavailable('Planning this route ran out of time. Nothing was saved. Try again.');
+  }
+  return unavailable(fallback);
 }
 
 /**
@@ -251,18 +383,24 @@ async function presentSaved(routeId: string) {
  *
  * `fixedTour` keeps the operator's order exactly: Google works out the road line and
  * the live-traffic, toll-free driving time for that sequence and reorders nothing.
- * One call for the whole route, up to `ROUTE_MAX_STOPS` — no 25-stop pieces.
+ *
+ * On a route already begun it covers the work ahead only (see `workAhead`), so the
+ * arrival times are those the driver can still make.
  *
  * Uses `version` when given (defaults to the route's current one) and saves only if
- * the route is still at it; returns the rows written, so 0 means it moved on.
+ * the route is still at it; `saved` is false when it moved on.
  * Engine unconfigured, failing, or no line back → 503, and nothing is written.
  */
-async function calculate(routeId: string, version?: number): Promise<number> {
+export async function calculate(
+  routeId: string,
+  version?: number,
+): Promise<{ saved: boolean; findings: Required<PlanFindings> | null }> {
   const route = await repo.findById(routeId);
-  if (!route || route.status !== 'ACTIVE') return 0;
-  const expected = version ?? route.version;
+  const expected = version ?? route?.version;
   // Already moved on: do not pay for a line that could not be saved.
-  if (route.version !== expected) return 0;
+  if (!route || route.status !== 'ACTIVE' || route.version !== expected) {
+    return { saved: false, findings: null };
+  }
 
   /*
    * The line follows the SAVED order — fixedTour, not optimiseTour. Using the
@@ -270,129 +408,113 @@ async function calculate(routeId: string, version?: number): Promise<number> {
    * Orders at one address sit next to each other and are one stop to the engine:
    * the driver parks once.
    */
-  const start: LatLng = { lat: route.startLat, lng: route.startLng };
-  const stops = collapseConsecutive(route.stops.map((s) => ({ lat: s.plannedLat, lng: s.plannedLng })));
+  const { open, origin } = workAhead(startOf(route), stopsOf(route));
+  if (open.length === 0) throw AppError.conflict(NOTHING_LEFT);
+  const groups = groupConsecutive(open);
 
   let tour: optimizer.TourPlan | null;
   try {
-    tour = await optimizer.fixedTour(start, stops, endOf(route));
+    tour = await optimizer.fixedTour(
+      origin,
+      groups.map(([first]) => ({ lat: open[first].lat, lng: open[first].lng })),
+      endOf(route),
+      { departAt: departureFor(open, new Date()) },
+    );
   } catch (err) {
     console.warn('[routes] Routing engine unavailable while calculating a route:', err);
-    throw unavailable(ENGINE_DOWN);
+    throw planningFailed(err, ENGINE_DOWN);
   }
   if (!tour) {
     console.warn('[routes] Route Optimization returned no line while calculating a route');
     throw unavailable(ENGINE_DOWN);
   }
 
-  return repo.saveCalculation(routeId, expected, tour.points, tour.distanceM, tour.durationS);
+  const count = await repo.saveCalculation(
+    routeId,
+    expected,
+    tour.points,
+    tour.distanceM,
+    tour.durationS,
+  );
+  const times = timesOf(
+    tour,
+    groups.map((g) => g.map((i) => open[i].consignmentId)),
+  );
+  return { saved: count > 0, findings: findingsOf(open, times) };
 }
 
 /* ------------------------------------------------------------------ */
 /* ordering                                                            */
 /* ------------------------------------------------------------------ */
 
-/** One drop as the orderer sees it: an order and where it is delivered. */
-interface Drop {
+/** One drop as the orderer sees it: an order, where it is delivered and by when. */
+export interface Drop {
   id: string;
   lat: number;
   lng: number;
+  deliverBefore: Date;
 }
 
-/** Route Optimization's tour: its totals and the road line it drove. */
-interface StopPlan {
-  /** Indices into [start, ...groups, end?] in visiting order. Callers read only the totals and line. */
-  order: number[];
-  /** Driving only, metres and seconds, with live traffic and no toll roads. */
-  distanceM: number;
-  durationS: number;
-  /** The road line, `[lat, lng]` pairs, start → last stop (→ end). */
-  points: [number, number][];
-}
-
-interface StopOrder {
+export interface StopOrder {
   /** Consignment ids in visiting order; orders at one address are consecutive. */
   ids: string[];
-  /** The optimiser's tour, or null when it was not needed. */
-  plan: StopPlan | null;
-  /**
-   * True when the order was fixed without the optimiser — one address — so there
-   * is no tour and the totals are unknown.
-   */
-  trivial: boolean;
+  /** The road line and its totals, for exactly this order. */
+  tour: optimizer.TourPlan;
+  /** When each order is reached, driving only. Null for one the engine could not place. */
+  arrivals: Map<string, Date | null>;
+  /** Consignment ids the engine found no way to. They are last in `ids`, never dropped. */
+  unplaced: string[];
 }
 
 /**
- * The one way stops are put in order — shared by createRoute and the optimise
+ * The one way stops are put in order — shared by every new plan and the optimise
  * preview, so a preview proposes exactly the order a fresh route would get.
  *
  *  - Orders at one address merge into one stop (`groupByPin`): the driver parks once.
- *  - **Google Route Optimization picks the order** — the fastest by driving time,
- *    with live traffic and no toll roads, up to `ROUTE_MAX_STOPS` stops in one call.
- *    One-way: the end stays open unless the route names one, so no leg nobody
- *    drives is optimised. No deadlines, no time at stops — deliberately basic.
+ *  - **Google Route Optimization picks the order** — with `meetDeadlines` it meets the
+ *    Deliver before times first and saves driving second, else it only saves driving;
+ *    live traffic, no toll roads, one call. One-way: the end stays open unless the route
+ *    names one, so no leg nobody drives is optimised. No time at stops — deliberately basic.
  *  - **The same call draws the line.** The tour comes back with its road line and
- *    totals, so createRoute saves it without paying a second time (`plan.points`).
+ *    totals, so a new route saves them without paying a second time (`tour.points`).
  *  - **There is no second engine.** Unconfigured, over budget, unreachable, or no
- *    usable tour back → 503 with `context.unavailable`; nothing is guessed.
- *  - The cap counts MERGED stops, because that is what the engine is sent.
+ *    usable tour back → 503 and nothing is guessed, for a single address too.
  */
-async function orderStops(
+export async function orderStops(
   start: LatLng,
   drops: Drop[],
   end: LatLng | null,
+  plan: { meetDeadlines: boolean; departAt: Date | null },
   context: { log: string; unavailable: string },
 ): Promise<StopOrder> {
-  const groups = groupByPin(drops.map((d) => ({ lat: d.lat, lng: d.lng })));
+  const groups = groupByPin(drops.map(({ lat, lng }) => ({ lat, lng }))).map((g) =>
+    g.map((i) => drops[i]),
+  );
 
-  // Before any engine call, and outside the 503 conversion below: too many stops
-  // is the operator's to fix, not an outage.
-  const max = env.ROUTE_MAX_STOPS;
-  if (groups.length > max) {
-    throw AppError.badRequest(
-      `A route can have at most ${max} stops — this one has ${groups.length}. Split the orders into two routes.`,
-    );
-  }
-
-  const natural = groups.map((_, g) => g);
-  const expand = (groupOrder: number[]) =>
-    groupOrder.flatMap((g) => groups[g].map((d) => drops[d].id));
-
-  /*
-   * One address: the order is already decided. Nothing is asked, and the totals
-   * stay unknown until the route is calculated (createRoute does that next).
-   */
-  if (groups.length <= 1) return { ids: expand(natural), plan: null, trivial: true };
-
-  const reps: LatLng[] = groups.map((g) => ({ lat: drops[g[0]].lat, lng: drops[g[0]].lng }));
-
-  /*
-   * One call over the merged stops. Its `order` indexes `groups` directly; `plan.order`
-   * is the same tour written as indices into [start, ...groups, end?].
-   */
   let tour: optimizer.TourPlan | null;
   try {
     tour = await optimizer.optimiseTour(
       start,
-      reps.map(({ lat, lng }) => ({ lat, lng })),
+      groups.map(([first]) => ({ lat: first.lat, lng: first.lng })),
       end,
+      {
+        departAt: plan.departAt,
+        deadlines: plan.meetDeadlines
+          ? groups.map((g) => earliest(g.map((d) => d.deliverBefore)))
+          : null,
+      },
     );
   } catch (err) {
     console.warn(`[routes] Routing engine unavailable while ${context.log}:`, err);
-    throw unavailable(context.unavailable);
+    throw planningFailed(err, context.unavailable);
   }
   if (!tour) {
     console.warn(`[routes] Route Optimization returned no tour while ${context.log}`);
     throw unavailable(context.unavailable);
   }
 
-  const plan: StopPlan = {
-    order: [0, ...tour.order.map((g) => g + 1), ...(end ? [groups.length + 1] : [])],
-    distanceM: tour.distanceM,
-    durationS: tour.durationS,
-    points: tour.points,
-  };
-  return { ids: expand(tour.order), plan, trivial: false };
+  const ids = groups.map((g) => g.map((d) => d.id));
+  return { ids: tour.order.flatMap((g) => ids[g]), tour, ...timesOf(tour, ids) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -400,20 +522,70 @@ async function orderStops(
 /* ------------------------------------------------------------------ */
 
 /**
- * Plan a run.
- *
- * Assignment is deliberately NOT done here. Bulk assign is its own endpoint with its
- * own partial-failure semantics, and folding the two together would produce a route
- * that half-exists when order 37 turns out to be already collected. This requires the
- * orders to belong to the driver already, which the console does first.
+ * Refuse the whole request rather than quietly planning around the problems, and
+ * always name the offenders: with fifty selected, "some of these cannot be routed"
+ * tells an operator nothing they can act on.
  */
-export async function createRoute(input: CreateRouteInput, actorId: string) {
+function assertOwnOrders(
+  ids: string[],
+  orders: repo.RouteOrder[],
+  driver: { id: string; name: string },
+): void {
+  const missing = ids.length - orders.length;
+  if (missing > 0) {
+    throw AppError.badRequest(`${missing} of the selected orders no longer exist`);
+  }
+
+  const refuse = (found: repo.RouteOrder[], why: string) => {
+    if (found.length === 0) return;
+    throw AppError.conflict(
+      `${found.length} order(s) ${why}: ${found.map((o) => o.orderNo).join(', ')}`,
+    );
+  };
+  refuse(
+    orders.filter((o) => !plottable(o.receiverLat, o.receiverLng)),
+    'have no delivery pin and cannot be routed',
+  );
+  // Before the driver check: "assign them first" is no help for an order that was
+  // closed off, whether or not it kept its driver.
+  refuse(
+    orders.filter((o) => isClosedOff(o.status)),
+    'are marked Failed or Cancelled and cannot be routed',
+  );
+  refuse(
+    orders.filter((o) => o.driverId !== driver.id),
+    `are not assigned to ${driver.name} — assign them first`,
+  );
+  refuse(
+    orders.filter((o) => o.status === 'DELIVERED'),
+    'are already delivered',
+  );
+  const [routed] = orders.filter((o) => o.routeId !== null);
+  if (routed) {
+    refuse(
+      orders.filter((o) => o.routeId === routed.routeId),
+      `are already on ${routeName(routed.routeNo)}`,
+    );
+  }
+}
+
+/**
+ * Plan a run of orders the driver already has. Kept for a console tab that was open when
+ * routes got numbers; the console itself plans with POST /plan, which assigns as well
+ * (routes.dispatch). It knows nothing of other routes, so it moves nothing from one, and
+ * it plans the way it always did: the least driving, whatever the delivery times.
+ */
+export async function createRoute(input: CreateRouteInput, actorId: string): Promise<RouteDto> {
   const driver = await repo.findDriver(input.driverId);
   assertRoutable(driver);
 
+  const unique = [...new Set(input.consignmentIds)];
+  const orders = await repo.findConsignmentsForRoute(unique);
+
   if (input.clientKey) {
-    // A double-tapped Save returns the route the first tap made, rather than
-    // superseding it with an identical one.
+    // A double-tapped Save returns the route the first tap made. Looked up after the
+    // orders were read: if the first tap is saved in between, its orders still read as
+    // free here, and not as "already on a route".
     const existing = await repo.findByClientKey(input.driverId, input.clientKey);
     if (existing) return present(existing);
   }
@@ -425,158 +597,126 @@ export async function createRoute(input: CreateRouteInput, actorId: string) {
     throw AppError.badRequest('The end location is not a usable coordinate');
   }
 
-  const unique = [...new Set(input.consignmentIds)];
-  const orders = await repo.findConsignmentsForRoute(unique);
-
-  const found = new Map(orders.map((o) => [o.id, o]));
-  const missing = unique.filter((id) => !found.has(id));
-  if (missing.length > 0) {
-    throw AppError.badRequest(`${missing.length} of the selected orders no longer exist`);
-  }
-
-  /*
-   * Refuse the whole request rather than quietly planning around the problems, and
-   * always name the offenders: with fifty selected, "some of these cannot be routed"
-   * tells an operator nothing they can act on.
-   */
-  const unpinned = orders.filter((o) => !plottable(o.receiverLat, o.receiverLng));
-  if (unpinned.length > 0) {
-    throw AppError.conflict(
-      `${unpinned.length} order(s) have no delivery pin and cannot be routed: ` +
-        unpinned.map((o) => o.orderNo).join(', '),
-    );
-  }
-
-  const notTheirs = orders.filter((o) => o.driverId !== input.driverId);
-  if (notTheirs.length > 0) {
-    throw AppError.conflict(
-      `${notTheirs.length} order(s) are not assigned to ${driver!.name} — assign them first: ` +
-        notTheirs.map((o) => o.orderNo).join(', '),
-    );
-  }
-
-  const delivered = orders.filter((o) => o.status === 'DELIVERED');
-  if (delivered.length > 0) {
-    throw AppError.conflict(
-      `${delivered.length} order(s) are already delivered: ` +
-        delivered.map((o) => o.orderNo).join(', '),
-    );
-  }
+  assertOwnOrders(unique, orders, driver);
 
   // Selection order, so orders at one address keep the operator's own order.
-  const order = await orderStops(
+  const found = new Map(orders.map((o) => [o.id, o]));
+  const drops = unique.map((id) => {
+    const o = found.get(id)!;
+    return {
+      id,
+      lat: o.receiverLat as number,
+      lng: o.receiverLng as number,
+      deliverBefore: o.deliverBefore,
+    };
+  });
+  const { ids, tour } = await orderStops(
     { lat: input.start.lat, lng: input.start.lng },
-    unique.map((id) => {
-      const o = found.get(id)!;
-      return {
-        id,
-        lat: o.receiverLat as number,
-        lng: o.receiverLng as number,
-      };
-    }),
+    drops,
     input.end ? { lat: input.end.lat, lng: input.end.lng } : null,
+    { meetDeadlines: false, departAt: departureFor(orders, new Date()) },
     {
       log: 'optimising',
       unavailable:
         'The routing engine is unavailable, so an optimal order cannot be worked out right now',
     },
   );
-  const ordered = order.ids.map((id) => found.get(id)!);
 
-  // Read before the create supersedes it: a driver holding a Sent plan must hear it is gone.
-  const previous = await repo.findActiveByDriver(input.driverId);
-
-  const routeId = await repo.createRoute({
-    driverId: input.driverId,
-    start: input.start,
-    end: input.end,
-    createdById: actorId,
-    clientKey: input.clientKey,
-    plannedDistanceM: order.plan?.distanceM ?? null,
-    plannedDurationS: order.plan?.durationS ?? null,
-    stops: ordered.map((o) => ({
-      consignmentId: o.id,
-      plannedLat: o.receiverLat as number,
-      plannedLng: o.receiverLng as number,
-    })),
-  });
-
-  if (previous?.sentAt) tellDriver('route-cancelled', previous);
-
-  /*
-   * Save the road line with the version the new route has. Route Optimization
-   * already drew it when it picked the order, so the tour's line and totals are
-   * saved as they are — one paid call per new route, not two. The read guards
-   * against an auto-drop landing in between: the tour is saved only if the stops
-   * are still exactly the ones it was drawn through, otherwise the line is drawn
-   * through what is saved. One address has no tour, so `calculate` (fixedTour)
-   * draws it. If anything fails here the route still exists; it is simply not
-   * `accurate` until someone presses Recalculate.
-   */
-  try {
-    const tour = order.plan;
-    const created = tour && tour.points.length >= 2 ? await repo.findById(routeId) : null;
-    if (
-      tour &&
-      created &&
-      created.status === 'ACTIVE' &&
-      created.stops.length === order.ids.length &&
-      created.stops.every((s, i) => s.consignmentId === order.ids[i])
-    ) {
-      await repo.saveCalculation(routeId, created.version, tour.points, tour.distanceM, tour.durationS);
-    } else {
-      await calculate(routeId);
-    }
-  } catch (err) {
-    console.warn('[routes] New route saved without its road line:', err);
-  }
-
+  const at = new Map(drops.map((d) => [d.id, d]));
+  const routeId = await repo.createRoute(
+    {
+      driverId: input.driverId,
+      start: input.start,
+      end: input.end,
+      createdById: actorId,
+      clientKey: input.clientKey,
+      meetDeadlines: false,
+      line: tour.points,
+      distanceM: tour.distanceM,
+      durationS: tour.durationS,
+      stops: ids.map((id) => ({
+        consignmentId: id,
+        plannedLat: at.get(id)!.lat,
+        plannedLng: at.get(id)!.lng,
+      })),
+    },
+    // Everything again, now that nothing can change any more: the engine took its time.
+    (driverNow, ordersNow) => {
+      assertRoutable(driverNow);
+      assertOwnOrders(unique, ordersNow, driver);
+      const plain = (o: repo.RouteOrder) => ({ ...o, driverName: null, cancellationOnFile: false });
+      const changed = changedOrders(orders.map(plain), ordersNow.map(plain));
+      if (changed.length > 0) {
+        throw AppError.conflict(
+          `${changed.length} order(s) changed while the route was being planned, so nothing was saved. Try again: ` +
+            changed.map((o) => o.orderNo).join(', '),
+        );
+      }
+    },
+  );
   return presentSaved(routeId);
 }
 
 /* ------------------------------------------------------------------ */
-/* read, send, recalculate, reorder, remove, optimise, clear           */
+/* read, send, recalculate, reorder, remove, optimise                  */
 /* ------------------------------------------------------------------ */
 
-/** What the DRIVERS tab loads. Null when the driver has no live plan. */
-export async function activeRoute(driverId: string) {
-  const route = await repo.findActiveByDriver(driverId);
-  return route ? present(route) : null;
+/** Midnight in the business zone. A route finished after it is still shown. */
+const startOfToday = () => startOfBusinessDay(businessDate(new Date()));
+
+/** What the DRIVERS tab loads: unfinished routes of any day, and those finished today. */
+export async function routesForDriver(
+  driverId: string,
+): Promise<{ routes: RouteDto[]; nextRouteNo: number }> {
+  const [routes, nextRouteNo] = await Promise.all([
+    repo.findForDriver(driverId, startOfToday()),
+    // The list alone cannot tell it: a cancelled route keeps its number.
+    repo.nextRouteNo(driverId),
+  ]);
+  return { routes: routes.map(present), nextRouteNo };
 }
 
 /**
  * Hand the plan to the driver — or hand it again (Resend). Until the first Send a
  * route is the dispatcher's sketch and the phone does not see it; every Send
  * snapshots the current order, which the phone keeps until the next one.
+ *
+ * Pressing it twice sends one message: the second finds nothing new to send.
  */
-export async function sendRoute(routeId: string, userId: string) {
-  const route = await repo.findById(routeId);
-  if (!route) throw AppError.notFound('Route not found');
-  if (route.status !== 'ACTIVE') throw AppError.conflict(REPLACED);
-  const firstSend = route.sentAt === null;
+export async function sendRoute(routeId: string, userId: string): Promise<RouteDto> {
+  await openRoute(routeId);
+  // Null when the route closed between the read and the write.
+  const res = await repo.markSent(routeId, userId);
+  if (!res) throw AppError.conflict(CLOSED);
 
-  // Null when a newer plan superseded this one between the read and the write.
-  const sent = await repo.markSent(routeId, userId);
-  if (!sent) throw AppError.conflict(REPLACED);
-
-  tellDriver(firstSend ? 'route-assigned' : 'route-updated', sent);
-  return present(sent);
+  const { route, sent, first } = res;
+  if (sent) {
+    const what = { routeId, routeNo: route.routeNo, stops: route.stops.length };
+    notifyDriverRoute(
+      route.driverId,
+      first
+        ? { kind: 'route-assigned', ...what, startLabel: route.startLabel }
+        : { kind: 'route-updated', ...what },
+    );
+  }
+  return present(route);
 }
 
 /**
- * Calculate the road line and km/time for the order as it stands, on request.
- * Returns the same presented route as a reorder.
+ * Calculate the road line and km/time for the order as it stands, on request, and name
+ * the stops that will be late. Moves nothing.
  */
-export async function recalculate(routeId: string, version: number) {
-  const route = await repo.findById(routeId);
-  if (!route) throw AppError.notFound('Route not found');
-  if (route.status !== 'ACTIVE') throw AppError.conflict(REPLACED);
+export async function recalculate(
+  routeId: string,
+  version: number,
+): Promise<RouteDto & PlanFindings> {
+  const route = await openRoute(routeId);
   if (route.version !== version) throw AppError.conflict(STALE);
 
-  const saved = await calculate(routeId, version);
-  if (saved === 0) throw AppError.conflict(STALE);
+  const { saved, findings } = await calculate(routeId, version);
+  if (!saved) throw AppError.conflict(STALE);
 
-  return presentSaved(routeId);
+  return { ...(await presentSaved(routeId)), ...findings };
 }
 
 export interface DriverRouteStopDto {
@@ -589,9 +729,12 @@ export interface DriverRouteStopDto {
   receiverCity: StopConsignment['receiverCity'];
   receiverProvince: StopConsignment['receiverProvince'];
   receiverPhone: SnapshotConsignment['receiverPhone'];
+  clientName: string;
   /** Where the plan put this stop when it was Sent. */
   lat: number;
   lng: number;
+  /** Where the order is delivered now, for navigation: a corrected address is already here. */
+  pin: { lat: number; lng: number } | null;
   pickupAfter: Date | null;
   pickupBefore: Date | null;
   deliverAfter: Date | null;
@@ -614,6 +757,11 @@ export interface DriverRouteStopDto {
 
 export interface DriverRouteDto {
   id: string;
+  /** 1, 2, 3... for this driver on that day. Never changes. */
+  routeNo: number;
+  /** `YYYY-MM-DD`. */
+  routeDate: string;
+  status: 'ACTIVE' | 'COMPLETED';
   version: number;
   sentAt: Date | null;
   start: { lat: number; lng: number; label: string | null };
@@ -628,79 +776,59 @@ export interface DriverRouteDto {
 type SnapshotConsignment = repo.SnapshotConsignmentRow;
 
 /**
- * The line the phone draws: the one stored with the Send, else — for a route Sent
- * before that was stored — the saved calculation when it belongs to the Sent version.
+ * The line the phone draws: the saved calculation when it belongs to the Sent version, else
+ * the one stored with the Send. The calculation can be the newer one: a stop that leaves by
+ * itself is gone from the phone without a Resend, and it takes a Recalculate to draw the
+ * road without it.
  */
 function sentLineOf(route: repo.RouteRow): [number, number][] | null {
-  const stored = savedLine(route.sentLine);
-  if (stored.length > 0) return stored;
-  if (route.sentVersion === null || route.calculatedVersion !== route.sentVersion) return null;
-  const planned = savedLine(route.plannedLine);
-  return planned.length > 0 ? planned : null;
+  const inStep = route.sentVersion !== null && route.calculatedVersion === route.sentVersion;
+  const planned = inStep ? savedLine(route.plannedLine) : [];
+  const line = planned.length > 0 ? planned : savedLine(route.sentLine);
+  return line.length > 0 ? line : null;
 }
 
-interface SentStop {
-  consignmentId: string;
-  lat: number;
-  lng: number;
-}
-
-/** The order the driver was last Sent; the live stops for a route Sent before snapshots existed. */
-function sentOrderOf(route: repo.RouteRow): SentStop[] {
-  const raw: unknown = route.sentStops;
-  if (!Array.isArray(raw)) {
-    return route.stops.map((s) => ({
-      consignmentId: s.consignmentId,
-      lat: s.plannedLat,
-      lng: s.plannedLng,
-    }));
-  }
-  const out: SentStop[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const { consignmentId, lat, lng } = item as Record<string, unknown>;
-    if (typeof consignmentId === 'string' && typeof lat === 'number' && typeof lng === 'number') {
-      out.push({ consignmentId, lat, lng });
-    }
-  }
-  return out;
-}
+const hasText = (s: string | null): s is string => !!s && s.trim() !== '';
 
 /**
- * The Sent plan as the driver's phone reads it.
+ * One Sent route as the driver's phone reads it.
  *
  * The phone polls this, so it makes NO routing-engine call and no totals: the line
  * is the one saved at Send (`sentLineOf`), or null.
  * The order is the one last Sent (`sentStops`), not the console's live plan, so a
  * reorder does not move the driver's list until an operator presses Resend. Orders
- * that have since gone to someone else (or back to the pool) are left out and the
- * rest are numbered 1..n.
+ * that have since gone to someone else (or back to the pool), or were marked Failed or
+ * Cancelled, are left out and the rest are numbered 1..n.
  */
-export async function driverRoute(driverId: string): Promise<{ data: DriverRouteDto | null }> {
-  const route = await repo.findSentActiveRouteForDriver(driverId);
-  if (!route) return { data: null };
-
-  const order = sentOrderOf(route);
-  const consignments = await repo.findConsignmentsForSnapshot(order.map((s) => s.consignmentId));
-  const byId = new Map(consignments.map((c) => [c.id, c]));
+function forPhone(
+  route: repo.RouteRow,
+  byId: ReadonlyMap<string, SnapshotConsignment>,
+): DriverRouteDto {
+  const completed = route.status === 'COMPLETED';
   const start = { lat: route.startLat, lng: route.startLng };
 
   const stops: DriverRouteStopDto[] = [];
-  for (const snap of order) {
-    const c = byId.get(snap.consignmentId);
-    if (!c || c.driverId !== route.driverId) continue;
+  for (const { consignmentId, lat, lng } of phoneOrderOf(route)) {
+    const c = byId.get(consignmentId);
+    if (!c || !belongsOnRoute(c, route.driverId)) continue;
+    // Put back to work after the route was finished: a normal job now.
+    if (completed && c.status !== 'DELIVERED') continue;
     stops.push({
       seq: stops.length + 1,
       consignmentId: c.id,
       orderNo: c.orderNo,
       status: c.status,
+      clientName: c.client.name,
       receiverName: c.receiverName,
       receiverLine1: c.receiverLine1,
       receiverCity: c.receiverCity,
       receiverProvince: c.receiverProvince,
       receiverPhone: c.receiverPhone,
-      lat: snap.lat,
-      lng: snap.lng,
+      lat,
+      lng,
+      pin: plottable(c.receiverLat, c.receiverLng)
+        ? { lat: c.receiverLat as number, lng: c.receiverLng as number }
+        : null,
       ...windowOf(c),
       pickupMode: pickupModeFor({ lat: c.senderLat, lng: c.senderLng }, start),
       sender: {
@@ -712,9 +840,7 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
       },
       pieces: pieceCount(c),
       clientReference: c.clientReference,
-      itemCodes: c.items
-        .map((i) => i.barcode)
-        .filter((b): b is string => typeof b === 'string' && b.trim() !== ''),
+      itemCodes: c.items.map((i) => i.barcode).filter(hasText),
     });
   }
 
@@ -723,25 +849,115 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
   const progress = routeProgress(stops.map((s) => ({ seq: s.seq, status: s.status, mine: true })));
 
   return {
-    data: {
-      id: route.id,
-      version: route.sentVersion ?? route.version,
-      sentAt: route.sentAt,
-      start: { lat: route.startLat, lng: route.startLng, label: route.startLabel },
-      end:
-        route.endLat !== null && route.endLng !== null
-          ? { lat: route.endLat, lng: route.endLng, label: route.endLabel }
-          : null,
-      progress: {
-        delivered: progress.delivered,
-        total: progress.total,
-        pickedUp: progress.pickedUp,
-      },
-      nextSeq: progress.nextSeq,
-      line: sentLineOf(route),
-      stops,
+    id: route.id,
+    ...nameOf(route),
+    status: completed ? 'COMPLETED' : 'ACTIVE',
+    version: route.sentVersion ?? route.version,
+    sentAt: route.sentAt,
+    start: { ...start, label: route.startLabel },
+    end:
+      route.endLat !== null && route.endLng !== null
+        ? { lat: route.endLat, lng: route.endLng, label: route.endLabel }
+        : null,
+    progress: {
+      delivered: progress.delivered,
+      total: progress.total,
+      pickedUp: progress.pickedUp,
     },
+    nextSeq: progress.nextSeq,
+    line: completed ? null : sentLineOf(route),
+    stops,
   };
+}
+
+/**
+ * The stops the phone lists, before those that are no longer his are left out: the order
+ * last Sent. The plan itself for a route Sent before copies were kept, and for a finished
+ * one: a stop taken off since cannot be cleared from the phone by a Resend any more.
+ */
+function phoneOrderOf(route: repo.RouteRow) {
+  const copy = route.status === 'COMPLETED' ? null : readSentStops(route.sentStops);
+  return (
+    copy ??
+    route.stops.map((s) => ({
+      consignmentId: s.consignmentId,
+      lat: s.plannedLat,
+      lng: s.plannedLng,
+    }))
+  );
+}
+
+async function toPhone(routes: repo.RouteRow[]): Promise<DriverRouteDto[]> {
+  const ids = new Set(routes.flatMap(phoneOrderOf).map((s) => s.consignmentId));
+  const orders = await repo.findConsignmentsForSnapshot([...ids]);
+  const byId = new Map(orders.map((c) => [c.id, c]));
+  return routes.map((route) => forPhone(route, byId));
+}
+
+/** GET /mine: every route this driver was Sent, unfinished first, then those finished today. */
+export async function driverRoutes(driverId: string): Promise<{ data: DriverRouteDto[] }> {
+  const routes = await toPhone(await repo.findForDriver(driverId, startOfToday(), true));
+  return { data: routes.filter((r) => r.stops.length > 0) };
+}
+
+/** A driver's unfinished routes, each with what the phone was given of it. */
+async function sharesOf(driverId: string) {
+  const routes = await repo.findShares(driverId);
+  return routes.map((r) => ({
+    ...shareOf(
+      r,
+      r.stops.map((s) => s.consignmentId),
+    ),
+    firstSentAt: r.firstSentAt,
+  }));
+}
+
+/** The one route an app that shows only one is on, or null when nothing Sent is open. */
+async function routeOnOldApp(
+  driverId: string,
+  shares: (RouteShare & { firstSentAt: Date | null })[],
+): Promise<string | null> {
+  const sent = shares.flatMap((r) => (r.sentAt ? [{ ...r, held: r.sentIds ?? r.stopIds }] : []));
+  if (sent.length === 0) return null;
+
+  const orders = await repo.findOrderStates([...new Set(sent.flatMap((r) => r.held))]);
+  const statuses = new Map(
+    orders.flatMap((o) => (belongsOnRoute(o, driverId) ? [[o.id, o.status] as const] : [])),
+  );
+  const routes = sent.map((r) => ({ ...r, statuses: r.held.flatMap((id) => statuses.get(id) ?? []) }));
+  return routeForOldApp(routes)?.id ?? null;
+}
+
+/**
+ * GET /me: the one route an app from before 1.1.0 shows. It stays the same one until its
+ * work is done. With nothing open it is the last one finished today, so the driver sees
+ * that it is complete.
+ */
+export async function driverRoute(driverId: string): Promise<{ data: DriverRouteDto | null }> {
+  const id = await routeOnOldApp(driverId, await sharesOf(driverId));
+  const route = id
+    ? await repo.findById(id)
+    : await repo.findLastSentRoute(driverId, startOfToday());
+  // It can be cancelled between the two reads.
+  if (!route || route.status === 'SUPERSEDED') return { data: null };
+  const [data] = await toPhone([route]);
+  return { data };
+}
+
+/**
+ * Orders the driver's job list must not show yet, because their route was not Sent or
+ * they were added since. The caller hides only those not started. `severalRoutes` is
+ * false for an app that shows one route: the other routes' orders wait as well, or they
+ * would look like loose jobs.
+ */
+export async function hiddenFromDriver(
+  driverId: string,
+  severalRoutes: boolean,
+): Promise<string[]> {
+  const shares = await sharesOf(driverId);
+  return severalRoutes
+    ? hiddenOrderIds(shares)
+    : hiddenOrderIds(shares, await routeOnOldApp(driverId, shares));
 }
 
 /**
@@ -752,77 +968,106 @@ export async function driverRoute(driverId: string): Promise<{ data: DriverRoute
  * carrying under the guise of dragging a row.
  *
  * No engine call unless `recalculate` is asked for, and no push: the phone keeps
- * the order it was Sent until the operator presses Resend.
+ * the order it was Sent until the operator presses Resend. `meetDeadlines` comes with an
+ * applied proposal only, and is saved as the route's choice.
  */
 export async function reorder(
   routeId: string,
-  input: ReorderRouteInput & { recalculate?: boolean },
-) {
-  const route = await repo.findById(routeId);
-  if (!route) throw AppError.notFound('Route not found');
-  if (route.status !== 'ACTIVE') throw AppError.conflict('That route is no longer active');
-  // A stale screen must hear "reload", not that its list is wrong.
+  input: ReorderRouteInput,
+): Promise<RouteDto & PlanFindings> {
+  const route = await openRoute(routeId);
+  // A stale screen must hear that, not that its list is wrong.
   if (route.version !== input.version) throw AppError.conflict(STALE);
 
-  const current = new Set(route.stops.map((s) => s.consignmentId));
-  const submitted = new Set(input.consignmentIds);
-
+  const order = input.consignmentIds;
+  const current = route.stops.map((s) => s.consignmentId);
+  const submitted = new Set(order);
   if (
-    submitted.size !== input.consignmentIds.length ||
-    submitted.size !== current.size ||
-    [...submitted].some((id) => !current.has(id))
+    submitted.size !== order.length ||
+    submitted.size !== current.length ||
+    current.some((id) => !submitted.has(id))
   ) {
     throw AppError.badRequest(
       'A reorder must contain exactly the stops already on the route, each once',
     );
   }
 
-  const ok = await repo.reorderStops(routeId, input.version, input.consignmentIds, true);
-  if (!ok) throw AppError.conflict(STALE);
+  const { meetDeadlines } = input;
+  const version = await repo.reorderStops(
+    routeId,
+    input.version,
+    order,
+    meetDeadlines === undefined
+      ? null
+      : { meetDeadlines, sameOrder: order.every((id, i) => id === current[i]) },
+  );
+  if (version === null) throw AppError.conflict(STALE);
 
+  let findings: PlanFindings | null = null;
   if (input.recalculate) {
     // The reorder already stands; a failed calculation leaves it not `accurate`.
     try {
-      await calculate(routeId, input.version + 1);
+      const result = await calculate(routeId, version);
+      // Not of the route that is answered with, when somebody changed it meanwhile.
+      if (result.saved) findings = result.findings;
     } catch (err) {
       console.warn('[routes] Reordered route saved without recalculating:', err);
     }
   }
 
-  return presentSaved(routeId);
+  return { ...(await presentSaved(routeId)), ...findings };
 }
 
 /**
  * Take one order off a live plan. The order keeps its assignment — only its place
- * in the run goes, exactly as clearing a route leaves every order assigned.
- * No engine call and no push: the route reads not `accurate` until recalculated.
+ * in the run goes, and it becomes a normal job. He is told of it when his phone did not
+ * list it before; a stop he was sent he keeps until the Resend, and that is what he hears.
+ * No engine call: the route reads not `accurate` until recalculated.
  */
-export async function removeStop(routeId: string, consignmentId: string, version: number) {
-  const route = await repo.findById(routeId);
-  if (!route) throw AppError.notFound('Route not found');
-  if (route.status !== 'ACTIVE') throw AppError.conflict('That route is no longer active');
+export async function removeStop(
+  routeId: string,
+  consignmentId: string,
+  version: number,
+): Promise<RouteDto> {
+  const route = await openRoute(routeId);
   if (route.version !== version) throw AppError.conflict(STALE);
-  if (route.stops.length <= 1) throw AppError.conflict('Clear the route instead');
+  if (route.stops.length <= 1) throw AppError.conflict('Cancel the route instead');
 
   const res = await repo.removeStop(routeId, consignmentId, version);
   if (res === 'stale') throw AppError.conflict(STALE);
   if (res === 'not-found') throw AppError.notFound('That order is not on this route');
+  if (res.newJob) void notifyAssigned(res.newJob.driverId, res.newJob);
 
   return presentSaved(routeId);
 }
 
 /**
- * Take orders that were unassigned or re-assigned off the plans they were on.
- * Called by the consignments module after the write it reports on has committed,
- * so it NEVER throws: a failure here is logged and the plan merely shows the stop
- * as reassigned. No engine call and no push.
+ * Bring routes up to date with orders that changed: those unassigned, re-assigned,
+ * failed or cancelled come off the plans they were on, and a route closes when its last
+ * stop was delivered or has gone.
+ * Called by the modules that change orders after their write has committed, so it NEVER
+ * throws: a failure here is logged and the plan merely keeps a stop that should have
+ * gone. No engine call and no push.
  */
 export async function dropStopsForOrders(consignmentIds: string[]): Promise<void> {
   try {
     if (consignmentIds.length === 0) return;
     await repo.dropStopsForOrders([...new Set(consignmentIds)]);
   } catch (err) {
-    console.warn('[routes] Could not take reassigned orders off their routes:', err);
+    console.warn('[routes] Could not take orders off their routes:', err);
+  }
+}
+
+/**
+ * The delivery address of an order was corrected: move its stop there. Called after that
+ * edit has committed, so it NEVER throws. The phone keeps its order until a Resend, but
+ * navigates to the new pin at once (`pin` on its stops).
+ */
+export async function moveStopPin(consignmentId: string): Promise<void> {
+  try {
+    await repo.moveStopPin(consignmentId);
+  } catch (err) {
+    console.warn('[routes] Could not move the stop of a corrected address:', err);
   }
 }
 
@@ -834,61 +1079,62 @@ export async function dropStopsForOrders(consignmentIds: string[]): Promise<void
  * changes nothing. Accepting it is a normal reorder.
  *
  * One optimise call and nothing else: `current` is the stored totals, `proposed`
- * the tour's totals when there is a tour. Any total either side lacks is null, and
- * so is the saving that depends on it.
+ * the tour's. `meetDeadlines` tries the other choice; absent means the route's own.
+ * Finished stops are not sent to the engine. A new order puts them in front; when the work
+ * ahead stays as it is, the answer is the saved order, wherever they are in it.
  */
-export async function optimisePreview(routeId: string) {
-  const route = await repo.findById(routeId);
-  if (!route) throw AppError.notFound('Route not found');
-  if (route.status !== 'ACTIVE') throw AppError.conflict('That route is no longer active');
+export async function optimisePreview(routeId: string, choice?: boolean) {
+  const route = await openRoute(routeId);
+  const { finished, open, origin } = workAhead(startOf(route), stopsOf(route));
+  if (open.length === 0) throw AppError.conflict(NOTHING_LEFT);
 
+  const meetDeadlines = choice ?? route.meetDeadlines;
   const order = await orderStops(
-    { lat: route.startLat, lng: route.startLng },
-    route.stops.map((s) => ({
+    origin,
+    open.map((s) => ({
       id: s.consignmentId,
-      lat: s.plannedLat,
-      lng: s.plannedLng,
+      lat: s.lat,
+      lng: s.lng,
+      deliverBefore: s.deliverBefore,
     })),
     endOf(route),
+    { meetDeadlines, departAt: departureFor(open, new Date()) },
     { log: 'previewing an optimisation', unavailable: 'The routing engine is unavailable right now' },
   );
-  if (!order.plan && !order.trivial) {
-    throw AppError.conflict('No order could be worked out for these stops');
-  }
 
-  const proposed = order.ids;
-  const unchanged =
-    proposed.length === route.stops.length &&
-    proposed.every((id, i) => id === route.stops[i].consignmentId);
+  const byId = new Map(open.map((s) => [s.consignmentId, s]));
+  const ahead = order.ids.map((id) => byId.get(id)!);
+  const unchanged = ahead.every((s, i) => s === open[i]);
 
-  const currentTotals = { distanceM: route.plannedDistanceM, durationS: route.plannedDurationS };
-  const proposedTotals = {
-    distanceM: order.plan ? order.plan.distanceM : null,
-    durationS: order.plan ? order.plan.durationS : null,
+  // The stored totals can be of another run than this one: with the stops that have left the
+  // route since, in the order it had, or with those delivered since, which the proposal
+  // leaves out. The difference would be sold as a saving, so there is none until a Recalculate.
+  const { calculatedAt } = route;
+  const comparable =
+    isAccurate(route) &&
+    finished.every(
+      (s) => !s.deliveredAt || (calculatedAt !== null && s.deliveredAt <= calculatedAt),
+    );
+  const current = {
+    distanceM: comparable ? route.plannedDistanceM : null,
+    durationS: comparable ? route.plannedDurationS : null,
   };
-  const diff = (a: number | null, b: number | null) => (a !== null && b !== null ? a - b : null);
+  const { distanceM, durationS } = order.tour;
 
   return {
     routeId,
     /** Send this back to PATCH /sequence to accept the proposal. */
-    consignmentIds: proposed,
+    consignmentIds: (unchanged ? route.stops : [...finished, ...ahead]).map((s) => s.consignmentId),
     version: route.version,
+    /** Which choice this is the answer to. Accepting it saves the choice as well. */
+    meetDeadlines,
     unchanged,
-    current: currentTotals,
-    proposed: proposedTotals,
+    current,
+    proposed: { distanceM, durationS },
     saves: {
-      distanceM: diff(currentTotals.distanceM, proposedTotals.distanceM),
-      durationS: diff(currentTotals.durationS, proposedTotals.durationS),
+      distanceM: current.distanceM === null ? null : current.distanceM - distanceM,
+      durationS: current.durationS === null ? null : current.durationS - durationS,
     },
+    ...findingsOf(ahead, order),
   };
-}
-
-/** Retire a driver's plan. The orders keep their assignment — only the plan goes. */
-export async function clearRoute(driverId: string) {
-  // Read first: once closed, whether the driver had been sent it can no longer be asked.
-  const active = await repo.findActiveByDriver(driverId);
-  const res = await repo.closeActiveForDriver(driverId);
-  if (res.count === 0) throw AppError.notFound('That driver has no active route');
-  if (active?.sentAt) tellDriver('route-cancelled', active);
-  return { cleared: true };
 }

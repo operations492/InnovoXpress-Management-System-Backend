@@ -239,6 +239,27 @@ describe('GET /api/drivers/me/consignments', () => {
     expect(shown.body.data).toHaveLength(1);
   });
 
+  it('carries the External ID', async () => {
+    const id = await assignedOrder(ref.driverId);
+    await prisma.consignment.update({ where: { id }, data: { clientReference: 'PO-1001' } });
+
+    const res = await api.get('/api/drivers/me/consignments').set(asDriver());
+    expect(res.body.data[0].clientReference).toBe('PO-1001');
+  });
+
+  it('carries both pins, or null, for the 100 m rule the phone checks itself', async () => {
+    const id = await assignedOrder(ref.driverId);
+    const none = { senderLat: null, senderLng: null, receiverLat: null, receiverLng: null };
+    await prisma.consignment.update({ where: { id }, data: none });
+    const jobs = async () =>
+      (await api.get('/api/drivers/me/consignments').set(asDriver())).body.data;
+    expect(await jobs()).toMatchObject([none]);
+
+    const pins = { senderLat: 43.6532, senderLng: -79.3832, receiverLat: 43.589, receiverLng: -79.6441 };
+    await prisma.consignment.update({ where: { id }, data: pins });
+    expect(await jobs()).toMatchObject([pins]);
+  });
+
   it('tells the app what to do next at each step', async () => {
     const id = await assignedOrder(ref.driverId);
 

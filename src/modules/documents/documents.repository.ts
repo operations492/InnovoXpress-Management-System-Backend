@@ -1,5 +1,6 @@
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
+import { OPEN_STATUSES } from '../../constants/statusFlow.js';
 
 /** Everything either document prints, in one round trip. */
 export const printInclude = {
@@ -15,11 +16,14 @@ export const printInclude = {
    * the coordinate, while `Arrival Time` and the wait at each stop exist only as
    * the audit trail of when the driver reported arriving.
    *
-   * Ordered oldest-first so the report's stop blocks read pickup then delivery
-   * without the renderer having to know the lifecycle.
+   * Current proofs only: one an operator's correction replaced is kept, but it is
+   * not evidence for this delivery. Ordered by leg so the report's stop blocks
+   * read pickup then delivery; the times cannot do that, because an earlier
+   * delivery proof brought back can be older than the current pickup proof.
    */
   proofs: {
-    orderBy: { capturedAt: 'asc' },
+    where: { supersededAt: null },
+    orderBy: { leg: 'asc' },
     include: { capturedByDriver: { select: { name: true } } },
   },
   trackingEvents: { orderBy: { recordedAt: 'asc' } },
@@ -31,4 +35,37 @@ export type PrintableConsignment = Prisma.ConsignmentGetPayload<{
 
 export function findForPrint(id: string) {
   return prisma.consignment.findUnique({ where: { id }, include: printInclude });
+}
+
+/** The orders of a planned route, in visiting order. */
+export async function findRouteOrderIds(routeId: string): Promise<string[]> {
+  const stops = await prisma.routeStop.findMany({
+    where: { routeId },
+    orderBy: { seq: 'asc' },
+    select: { consignmentId: true },
+  });
+  return stops.map((s) => s.consignmentId);
+}
+
+/**
+ * The open orders, of any customer, that hold one of these External IDs. Compared as a
+ * scanner compares them (`normaliseScan`), so "po 12" and "PO12" are the same number.
+ */
+export function findOpenByExternalId(
+  numbers: string[],
+): Promise<{ id: string; number: string }[]> {
+  if (numbers.length === 0) return Promise.resolve([]);
+  // Two backslashes: in a tagged template a single one reaches Postgres as the letter s.
+  return prisma.$queryRaw<{ id: string; number: string }[]>`
+    SELECT id, upper(regexp_replace("clientReference", '\\s', '', 'g')) AS number
+    FROM consignments
+    WHERE status::text IN (${Prisma.join(OPEN_STATUSES)})
+      AND upper(regexp_replace("clientReference", '\\s', '', 'g')) = ANY(${numbers}::text[])
+  `;
+}
+
+/** Who a tracking event's `actorUserId` is. Null once that account is deleted. */
+export async function findUserName(id: string): Promise<string | null> {
+  const user = await prisma.user.findUnique({ where: { id }, select: { name: true } });
+  return user?.name ?? null;
 }

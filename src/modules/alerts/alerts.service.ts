@@ -3,12 +3,14 @@
  * Wording lives in the console; this hands back the alert plus the live order
  * and driver it is about, so a status change shows without the alert changing.
  */
+import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
 import { businessDate, startOfBusinessDay } from '../../utils/businessTime.js';
 import * as repo from './alerts.repository.js';
 import type { AlertRow } from './alerts.repository.js';
 import { checkNow, SWEEP_INTERVAL_MS } from './alerts.checker.js';
 import type { AlertFacts } from './alerts.rules.js';
+import { groupProofs, type AlertUpdateDto, type OrderMessageDto } from './alerts.updates.js';
 
 /** The heartbeat counts as stale after this long without a completed sweep. */
 const STALE_AFTER_MS = 3 * 60_000;
@@ -39,10 +41,16 @@ export interface AlertDto {
   resolvedBy: { id: string; name: string } | null;
   lateMinutes: number | null;
   order: AlertOrderDto | null;
-  /** DRIVER_SILENT: every started order the driver holds, most urgent first. */
+  /** The per-driver rules: every order the alert is about now, most urgent first. */
   orders: AlertOrderDto[];
-  driver: { id: string; name: string; userId: string | null } | null;
-  facts: { silenceSince: string | null; lastPositionAt: string | null };
+  driver: { id: string; name: string; mobile: string | null; userId: string | null } | null;
+  facts: {
+    silenceSince: string | null;
+    lastPositionAt: string | null;
+    signedOutAt: string | null;
+    waitingSince: string | null;
+    stop: 'PICKUP' | 'DELIVERY' | null;
+  };
 }
 
 const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
@@ -85,7 +93,7 @@ async function toDtos(rows: AlertRow[]): Promise<AlertDto[]> {
       },
     ]),
   );
-  const driverName = new Map(drivers.map((d) => [d.id, d.name]));
+  const driverById = new Map(drivers.map((d) => [d.id, d]));
   const loginOf = new Map(logins.map((l) => [l.driverId as string, l.id]));
   const userName = new Map(users.map((u) => [u.id, u.name]));
   const person = (id: string | null) => (id ? { id, name: userName.get(id) ?? 'Someone' } : null);
@@ -114,9 +122,20 @@ async function toDtos(rows: AlertRow[]): Promise<AlertDto[]> {
         .map((id) => orderById.get(id)?.dto)
         .filter((o): o is AlertOrderDto => !!o),
       driver: driverId
-        ? { id: driverId, name: driverName.get(driverId) ?? 'Driver', userId: loginOf.get(driverId) ?? null }
+        ? {
+            id: driverId,
+            name: driverById.get(driverId)?.name ?? 'Driver',
+            mobile: driverById.get(driverId)?.mobile ?? null,
+            userId: loginOf.get(driverId) ?? null,
+          }
         : null,
-      facts: { silenceSince: facts.silenceSince ?? null, lastPositionAt: facts.lastPositionAt ?? null },
+      facts: {
+        silenceSince: facts.silenceSince ?? null,
+        lastPositionAt: facts.lastPositionAt ?? null,
+        signedOutAt: facts.signedOutAt ?? null,
+        waitingSince: facts.waitingSince ?? null,
+        stop: facts.stop ?? null,
+      },
     };
   });
 }
@@ -149,6 +168,18 @@ export async function list() {
       intervalSeconds: SWEEP_INTERVAL_MS / 1000,
     },
   };
+}
+
+/** What was completed today, for the Updates tab, and who wrote today; both also make the info pop-ups. */
+export async function updates(): Promise<{ data: { completed: AlertUpdateDto[]; messages: OrderMessageDto[] } }> {
+  const today = startOfBusinessDay(businessDate(new Date()));
+  const [proofs, chats] = await Promise.all([
+    repo.proofsSince(today),
+    // While the switch is off nobody can open an order's chat, so a message must not send them there.
+    env.ORDER_CHAT_ENABLED === 'true' ? repo.unreadChatsSince(today) : [],
+  ]);
+  const messages = chats.map((c) => ({ ...c, lastMessageAt: c.lastMessageAt.toISOString() }));
+  return { data: { completed: groupProofs(proofs), messages } };
 }
 
 async function actorOf(userId: string): Promise<repo.Actor> {

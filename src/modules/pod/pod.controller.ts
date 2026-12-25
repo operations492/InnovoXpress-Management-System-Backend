@@ -9,6 +9,12 @@ function actorOf(req: Request): service.Actor {
   return { id: req.user.id, email: req.user.email };
 }
 
+/** Whose proof it is: the service treats a driver's late proof differently from an operator's. */
+function callerOf(req: Request): { role: string; driverId: string | null } {
+  if (!req.user) throw AppError.unauthorized();
+  return { role: req.user.role, driverId: req.user.driverId ?? null };
+}
+
 /** Params are validated (and `leg` uppercased to the enum) before a handler runs. */
 function paramsOf(req: Request) {
   return req.params as unknown as { id: string; leg: PodLeg };
@@ -27,17 +33,21 @@ export const capture = asyncHandler(async (req, res) => {
   const { id, leg } = paramsOf(req);
   const idempotencyKey = req.get('Idempotency-Key') ?? undefined;
 
-  const { proof, replayed } = await service.captureProof(
+  const { proof, replayed, savedToHistory } = await service.captureProof(
     id,
     leg,
     filesOf(req),
     req.body,
     actorOf(req),
     idempotencyKey,
+    { caller: callerOf(req) },
   );
 
-  // 200 on a replayed retry, 201 on a genuine capture.
-  res.status(replayed ? 200 : 201).json({ proof });
+  // 200 on a replayed retry, 201 on a genuine capture. A proof kept as history is
+  // a 201 too: the phone only needs to know that it arrived.
+  res
+    .status(replayed ? 200 : 201)
+    .json(savedToHistory ? { proof, replayed, savedToHistory } : { proof });
 });
 
 /*
@@ -71,7 +81,16 @@ export const pickupBatch = asyncHandler(async (req, res) => {
 
 export const list = asyncHandler(async (req, res) => {
   const id = (req.params as unknown as { id: string }).id;
-  res.status(200).json({ proof: await service.getProofs(id) });
+  const proof = await service.getProofs(id);
+
+  // Installed driver apps delete their own copy when they see any proof for a stop,
+  // so what a correction replaced goes to operators only, under its own key.
+  if (callerOf(req).role === 'driver') {
+    res.status(200).json({ proof });
+    return;
+  }
+
+  res.status(200).json({ proof, earlier: await service.getEarlierProofs(id) });
 });
 
 export const replace = asyncHandler(async (req, res) => {

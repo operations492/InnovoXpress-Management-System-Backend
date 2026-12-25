@@ -1,6 +1,9 @@
 import { Router } from 'express';
 import { requireMinRole } from '../../middleware/rbac.js';
-import { allowOperatorOrAssignedDriver } from '../../middleware/ownership.js';
+import {
+  allowOperatorOrAssignedDriver,
+  allowOperatorOrDriverWhoHadIt,
+} from '../../middleware/ownership.js';
 import { validate } from '../../middleware/validate.js';
 import { uploadPodFiles } from '../../middleware/upload.js';
 import { podBodySchema, podLegParamSchema } from '../../schemas/pod.schema.js';
@@ -22,11 +25,13 @@ router.get(
 // then the body schema.
 // The whole point of the driver app: capture proof on your own job. Ownership is
 // checked before multer reads the upload off the wire, so an unauthorised
-// request costs nothing.
+// request costs nothing. A driver who had the order may still send: their phone
+// may have been offline when dispatch moved it, and the service then keeps the
+// proof as history. Reading the proof stays with the current driver.
 router.post(
   '/:leg',
   validate(podLegParamSchema, 'params'),
-  allowOperatorOrAssignedDriver,
+  allowOperatorOrDriverWhoHadIt,
   uploadPodFiles,
   validate(podBodySchema),
   controller.capture,

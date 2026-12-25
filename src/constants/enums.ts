@@ -17,6 +17,8 @@ export const STATUS_LABELS: Record<ConsignmentStatus, string> = {
   EN_ROUTE_TO_DELIVERY: 'En Route to Delivery',
   AT_DELIVERY: 'At Delivery',
   DELIVERED: 'Delivered',
+  FAILED: 'Failed',
+  CANCELLED: 'Cancelled',
 };
 
 export const PRIORITY_LABELS: Record<Priority, string> = {

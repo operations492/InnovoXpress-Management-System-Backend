@@ -4,12 +4,15 @@
  * and a transaction lock releases itself however the sweep ends.
  *
  * The snapshot reads consignments, consignment_notes (only to skip orders with
- * a standing customer cancellation), driver_positions and tracking_events; it
- * writes only alerts, alert_events and alert_engine_state.
+ * a standing customer cancellation), drivers, driver_positions, tracking_events
+ * and routes with their stops; it writes only alerts, alert_events and
+ * alert_engine_state.
  */
-import { Prisma } from '@prisma/client';
+import { Prisma, type ConsignmentStatus } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
+import { OPEN_STATUSES } from '../../constants/statusFlow.js';
 import { STARTED_STATUSES, type AlertFacts, type AlertSeverity, type WantedAlert } from './alerts.rules.js';
+import type { OrderMessageDto, ProofRow } from './alerts.updates.js';
 import type { AutoResolution, DismissedRow, OpenAlertRow, OpenStatus } from './alerts.evaluate.js';
 
 type Db = Prisma.TransactionClient;
@@ -53,14 +56,15 @@ const NO_STANDING_CANCELLATION = {
 } satisfies Prisma.ConsignmentWhereInput;
 
 /**
- * Orders a rule could care about: not delivered, pickup opening within the
- * lead (however old), and not cancelled by the customer in the Ops Log.
+ * Orders a rule could care about: started, or still open with pickup opening
+ * within the lead (however old), and not cancelled by the customer in the Ops
+ * Log. Most urgent first, always in the same order.
  */
 export function loadOrderCandidates(db: Db, soon: Date) {
   return db.consignment.findMany({
     where: {
-      status: { not: 'DELIVERED' },
-      pickupAfter: { lte: soon },
+      status: { in: OPEN_STATUSES },
+      OR: [{ pickupAfter: { lte: soon } }, { status: { in: [...STARTED_STATUSES] } }],
       ...NO_STANDING_CANCELLATION,
     },
     select: {
@@ -70,38 +74,65 @@ export function loadOrderCandidates(db: Db, soon: Date) {
       pickupAfter: true,
       pickupBefore: true,
       deliverBefore: true,
+      senderLat: true,
+      senderLng: true,
+      receiverLat: true,
+      receiverLng: true,
     },
-  });
-}
-
-/** Every started job with its driver, most urgent first (customer-cancelled ones excluded). */
-export function loadStartedJobs(db: Db) {
-  return db.consignment.findMany({
-    where: {
-      status: { in: [...STARTED_STATUSES] },
-      driverId: { not: null },
-      ...NO_STANDING_CANCELLATION,
-    },
-    select: { id: true, driverId: true },
     orderBy: [{ deliverBefore: 'asc' }, { id: 'asc' }],
   });
 }
 
-/** Server receive time of each driver's live position row. */
-export function loadPositions(db: Db, driverIds: string[]) {
+/** Shift, and server receive time of the live position row, of each driver. */
+export function loadDriverStates(db: Db, driverIds: string[]) {
   if (driverIds.length === 0) return Promise.resolve([]);
-  return db.driverPosition.findMany({
-    where: { driverId: { in: driverIds } },
-    select: { driverId: true, updatedAt: true },
+  return db.driver.findMany({
+    where: { id: { in: driverIds } },
+    select: {
+      id: true,
+      onShift: true,
+      shiftStartedAt: true,
+      shiftEndedAt: true,
+      position: { select: { updatedAt: true } },
+    },
   });
 }
 
-/** Latest tap per driver on the given orders (server time). */
+/**
+ * When each of these orders, all standing at a stop now, got there: its latest
+ * event with the status it is in. Steps dispatch set by hand count, as they do
+ * for billed waiting.
+ */
+export async function loadArrivals(db: Db, orders: { id: string; status: ConsignmentStatus }[]) {
+  if (orders.length === 0) return new Map<string, Date | null>();
+  const rows = await db.trackingEvent.groupBy({
+    by: ['consignmentId', 'toStatus'],
+    where: { consignmentId: { in: orders.map((o) => o.id) }, toStatus: { in: ['AT_PICKUP', 'AT_DELIVERY'] } },
+    _max: { recordedAt: true },
+  });
+  const at = new Map(rows.map((r) => [`${r.consignmentId}:${r.toStatus}`, r._max.recordedAt]));
+  return new Map(orders.map((o) => [o.id, at.get(`${o.id}:${o.status}`) ?? null]));
+}
+
+/** The start of the unfinished route each of these orders is on, for those that are on one. */
+export async function loadRouteStarts(db: Db, consignmentIds: string[]) {
+  if (consignmentIds.length === 0) return new Map<string, { lat: number; lng: number }>();
+  const stops = await db.routeStop.findMany({
+    where: { consignmentId: { in: consignmentIds }, route: { status: 'ACTIVE' } },
+    select: { consignmentId: true, route: { select: { startLat: true, startLng: true } } },
+    // Should an order ever be on two, every sweep must pick the same one.
+    orderBy: { id: 'asc' },
+  });
+  return new Map(stops.map((s) => [s.consignmentId, { lat: s.route.startLat, lng: s.route.startLng }]));
+}
+
+/** Latest tap per driver on the given orders: when they tapped, for one the phone sent later. */
 export async function loadLastTaps(db: Db, consignmentIds: string[]) {
   if (consignmentIds.length === 0) return [];
   const rows = await db.trackingEvent.groupBy({
     by: ['driverId'],
-    where: { consignmentId: { in: consignmentIds }, driverId: { not: null } },
+    // A step dispatch set by hand carries the driver, but it is not their tap.
+    where: { consignmentId: { in: consignmentIds }, driverId: { not: null }, isOverride: false },
     _max: { recordedAt: true },
   });
   return rows.map((r) => ({ driverId: r.driverId as string, at: r._max.recordedAt }));
@@ -117,6 +148,8 @@ export async function loadOpenAlerts(db: Db): Promise<OpenAlertRow[]> {
       status: true,
       dedupKey: true,
       consignmentId: true,
+      notifiedAt: true,
+      claimedAt: true,
       snoozedUntil: true,
       facts: true,
     },
@@ -137,6 +170,19 @@ export async function loadDismissed(db: Db, keys: string[]): Promise<DismissedRo
   return rows.map((r) => ({ dedupKey: r.dedupKey, severity: r.severity as AlertSeverity }));
 }
 
+/** When each of these situations was last dismissed, for those that ever were. */
+export async function loadLastDismissals(db: Db, keys: string[]) {
+  const last = new Map<string, Date>();
+  if (keys.length === 0) return last;
+  const rows = await db.alert.groupBy({
+    by: ['dedupKey'],
+    where: { status: 'RESOLVED', resolution: 'DISMISSED', dedupKey: { in: keys } },
+    _max: { resolvedAt: true },
+  });
+  for (const r of rows) if (r._max.resolvedAt) last.set(r.dedupKey, r._max.resolvedAt);
+  return last;
+}
+
 export function loadMilestones(db: Db, consignmentIds: string[]) {
   if (consignmentIds.length === 0) return Promise.resolve([]);
   return db.consignment.findMany({
@@ -153,14 +199,22 @@ export interface ApplyInput {
   create: WantedAlert[];
   escalate: { id: string; severity: AlertSeverity }[];
   wake: string[];
-  refresh: { id: string; facts: AlertFacts }[];
+  refresh: { id: string; facts: AlertFacts; severity?: AlertSeverity }[];
   resolve: { id: string; resolution: AutoResolution; lateMinutes: number | null }[];
 }
 
+/**
+ * Write the difference. Everything but `refresh` goes in groups: hundreds of
+ * orders can become due in the same minute (one spreadsheet, one pickup time),
+ * and one trip per alert would run past the transaction's time limit. The next
+ * sweep would find the same work and fail the same way, for every alert there is.
+ */
 export async function applySweep(db: Db, plan: ApplyInput, consignmentOf: Map<string, string | null>, now: Date) {
-  for (const w of plan.create) {
-    const created = await db.alert.create({
-      data: {
+  const about = (ids: string[]) => ids.map((id) => ({ id, consignmentId: consignmentOf.get(id) ?? null }));
+
+  if (plan.create.length > 0) {
+    const created = await db.alert.createManyAndReturn({
+      data: plan.create.map((w) => ({
         rule: w.rule,
         severity: w.severity,
         status: 'OPEN',
@@ -170,48 +224,68 @@ export async function applySweep(db: Db, plan: ApplyInput, consignmentOf: Map<st
         facts: w.facts as Prisma.InputJsonValue,
         openedAt: now,
         notifiedAt: now,
-      },
-      select: { id: true },
+      })),
+      select: { id: true, consignmentId: true },
     });
-    await addEvent(db, created.id, w.consignmentId, 'OPENED', now);
+    await addEvents(db, created, 'OPENED', now);
   }
 
-  for (const e of plan.escalate) {
-    // Rising severity wakes a snoozed alert; a claim stands.
-    const a = await db.alert.findUnique({ where: { id: e.id }, select: { status: true } });
-    await db.alert.update({
-      where: { id: e.id },
-      data: {
-        severity: e.severity,
-        notifiedAt: now,
-        ...(a?.status === 'SNOOZED' ? { status: 'OPEN', snoozedUntil: null } : {}),
-      },
+  for (const severity of new Set(plan.escalate.map((e) => e.severity))) {
+    const ids = plan.escalate.filter((e) => e.severity === severity).map((e) => e.id);
+    const raised = { severity, notifiedAt: now };
+    // Rising severity wakes a snoozed alert; a claim stands. The two statements never
+    // write the same row, so each alert still sends one signal.
+    await db.alert.updateMany({
+      where: { id: { in: ids }, status: 'SNOOZED' },
+      data: { ...raised, status: 'OPEN', snoozedUntil: null },
     });
-    await addEvent(db, e.id, consignmentOf.get(e.id) ?? null, 'ESCALATED', now);
+    await db.alert.updateMany({ where: { id: { in: ids }, severity: { not: severity } }, data: raised });
+    await addEvents(db, about(ids), 'ESCALATED', now);
   }
 
-  for (const id of plan.wake) {
-    await db.alert.update({ where: { id }, data: { status: 'OPEN', snoozedUntil: null, notifiedAt: now } });
-    await addEvent(db, id, consignmentOf.get(id) ?? null, 'REOPENED', now);
+  if (plan.wake.length > 0) {
+    await db.alert.updateMany({
+      where: { id: { in: plan.wake } },
+      // A claim was about the load before this one (a snooze has let go of its own).
+      data: { status: 'OPEN', snoozedUntil: null, claimedById: null, claimedAt: null, notifiedAt: now },
+    });
+    await addEvents(db, about(plan.wake), 'REOPENED', now);
   }
 
+  // One by one: each has its own facts, and only the few per-driver alerts have any.
   for (const r of plan.refresh) {
-    await db.alert.update({ where: { id: r.id }, data: { facts: r.facts as Prisma.InputJsonValue } });
-  }
-
-  for (const r of plan.resolve) {
     await db.alert.update({
       where: { id: r.id },
-      data: {
-        status: 'RESOLVED',
-        resolution: r.resolution,
-        resolvedAt: now,
-        lateMinutes: r.lateMinutes,
-        snoozedUntil: null,
-      },
+      data: { facts: r.facts as Prisma.InputJsonValue, severity: r.severity },
     });
-    await addEvent(db, r.id, consignmentOf.get(r.id) ?? null, 'RESOLVED', now);
   }
+
+  if (plan.resolve.length > 0) {
+    const ids = plan.resolve.map((r) => r.id);
+    // Raw, because each late alert keeps its own minutes; so `updatedAt` is set here too.
+    // As text: a timestamp column keeps the UTC reading, whatever zone the session is in.
+    const at = now.toISOString();
+    // One an operator dismissed since it was read keeps their name and reason.
+    const closed = await db.$queryRaw<{ id: string }[]>`
+      UPDATE public.alerts AS a
+      SET "status" = 'RESOLVED', "resolution" = v.resolution, "lateMinutes" = v.late,
+          "resolvedAt" = ${at}::timestamp, "updatedAt" = ${at}::timestamp, "snoozedUntil" = NULL
+      FROM unnest(
+        ${ids}::text[],
+        ${plan.resolve.map((r) => r.resolution)}::text[],
+        ${plan.resolve.map((r) => r.lateMinutes)}::int[]
+      ) AS v(id, resolution, late)
+      WHERE a.id = v.id AND a."status" <> 'RESOLVED'
+      RETURNING a.id`;
+    await addEvents(db, about(closed.map((c) => c.id)), 'RESOLVED', now);
+  }
+}
+
+/** The sweep's own events: nobody's name on them. */
+async function addEvents(db: Db, alerts: { id: string; consignmentId: string | null }[], kind: EventKind, at: Date) {
+  await db.alertEvent.createMany({
+    data: alerts.map((a) => ({ alertId: a.id, consignmentId: a.consignmentId, kind, at })),
+  });
 }
 
 /** Pass the sweep's transaction, or nothing to write on a fresh connection (the failure path). */
@@ -224,12 +298,12 @@ export async function writeHeartbeat(db: Db | null, now: Date, error: string | n
 }
 
 async function addEvent(
-  db: Db | typeof prisma,
+  db: Db,
   alertId: string,
   consignmentId: string | null,
   kind: EventKind,
   at: Date,
-  actor?: { id: string; name: string | null },
+  actor: Actor,
   note?: string,
 ) {
   await db.alertEvent.create({
@@ -238,8 +312,8 @@ async function addEvent(
       consignmentId,
       kind,
       at,
-      actorUserId: actor?.id ?? null,
-      actorName: actor?.name ?? null,
+      actorUserId: actor.id,
+      actorName: actor.name,
       note: note ?? null,
     },
   });
@@ -271,13 +345,21 @@ const alertSelect = {
 
 export type AlertRow = Prisma.AlertGetPayload<{ select: typeof alertSelect }>;
 
-export function listOpen(): Promise<AlertRow[]> {
-  return prisma.alert.findMany({
-    where: { status: { not: 'RESOLVED' } },
-    select: alertSelect,
-    orderBy: [{ notifiedAt: 'desc' }],
-    take: 500,
-  });
+const OPEN_LIMIT = 500;
+/** What Warnings may always fill: one that just opened must show however many orders are late. */
+const WARNING_ROOM = 200;
+
+/** The open alerts, Critical first, each kind newest first. Past the limit only Warnings make way. */
+export async function listOpen(): Promise<AlertRow[]> {
+  const newest = (severity: AlertSeverity, take: number) =>
+    prisma.alert.findMany({
+      where: { status: { not: 'RESOLVED' }, severity },
+      select: alertSelect,
+      orderBy: { notifiedAt: 'desc' },
+      take,
+    });
+  const critical = await newest('CRITICAL', OPEN_LIMIT);
+  return [...critical, ...(await newest('WARNING', Math.max(WARNING_ROOM, OPEN_LIMIT - critical.length)))];
 }
 
 export function listResolvedSince(since: Date): Promise<AlertRow[]> {
@@ -316,7 +398,7 @@ export function ordersByIds(ids: string[]) {
 
 export function driversByIds(ids: string[]) {
   if (ids.length === 0) return Promise.resolve([]);
-  return prisma.driver.findMany({ where: { id: { in: ids } }, select: { id: true, name: true } });
+  return prisma.driver.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, mobile: true } });
 }
 
 /** The app login behind each driver — Chat needs a user id, not a driver id. */
@@ -347,6 +429,57 @@ export function eventsForConsignment(consignmentId: string) {
       alert: { select: { rule: true, severity: true, lateMinutes: true, resolution: true } },
     },
   });
+}
+
+/** The day's proofs, oldest first. Current ones only: an archived proof is no longer a completion. */
+export async function proofsSince(since: Date): Promise<ProofRow[]> {
+  const rows = await prisma.proofOfDelivery.findMany({
+    where: { capturedAt: { gte: since }, supersededAt: null },
+    select: {
+      id: true,
+      leg: true,
+      batchId: true,
+      capturedAt: true,
+      capturedByDriver: { select: { id: true, name: true } },
+      consignment: { select: { id: true, orderNo: true, client: { select: { name: true } } } },
+    },
+    orderBy: [{ capturedAt: 'asc' }, { id: 'asc' }],
+  });
+  return rows.map((r) => ({
+    id: r.id,
+    leg: r.leg,
+    batchId: r.batchId,
+    capturedAt: r.capturedAt,
+    driver: r.capturedByDriver,
+    order: { id: r.consignment.id, orderNo: r.consignment.orderNo, clientName: r.consignment.client.name },
+  }));
+}
+
+/**
+ * The order chats a driver wrote in since then and no operator has read, newest first.
+ * What counts as unread is the rule of the order list's badge (`unreadForOperators` in
+ * chat.order.repository.ts): the two must say the same number, so older messages count too.
+ *
+ * `lastMessageAt` of a chat moves with every message, so it rules out the chats of earlier
+ * days cheaply. That message may be an operator's, hence the HAVING.
+ */
+export function unreadChatsSince(since: Date) {
+  return prisma.$queryRaw<(Omit<OrderMessageDto, 'lastMessageAt'> & { lastMessageAt: Date })[]>`
+    SELECT c.id AS "consignmentId", c."orderNo", c."clientReference",
+           (array_agg(COALESCE(d.name, u.name) ORDER BY m."createdAt" DESC))[1] AS "driverName",
+           count(*)::int AS unread, max(m."createdAt") AS "lastMessageAt"
+    FROM chat_conversations conv
+    JOIN consignments c  ON c.id = conv."consignmentId"
+    JOIN chat_messages m ON m."conversationId" = conv.id
+    JOIN users u         ON u.id = m."senderId" AND u.role = 'driver'
+    LEFT JOIN drivers d  ON d.id = u."driverId"
+    WHERE conv."lastMessageAt" >= ${since}::timestamp(3)
+      AND m.type = 'TEXT' AND m."deletedAt" IS NULL
+      AND m."createdAt" > COALESCE(conv."opsLastReadAt", '-infinity'::timestamp)
+    GROUP BY c.id
+    HAVING max(m."createdAt") >= ${since}::timestamp(3)
+    ORDER BY max(m."createdAt") DESC, c.id
+  `;
 }
 
 // ---------------------------------------------------------------------------

@@ -17,6 +17,11 @@ const pingSchema = z
   })
   .strict();
 
+/** Where the phone was at one moment, for a step or a proof that it may send later. */
+export const fixSchema = pingSchema
+  .pick({ lat: true, lng: true, accuracyM: true, recordedAt: true })
+  .required({ recordedAt: true });
+
 /**
  * A batch, not a single point. A courier's phone loses signal constantly, so the
  * app buffers pings offline and flushes them when it reconnects in one request

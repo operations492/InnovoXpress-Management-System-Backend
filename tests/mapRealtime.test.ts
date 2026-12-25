@@ -197,6 +197,116 @@ describe('what triggers a change', () => {
   });
 });
 
+describe('orders written in one statement', () => {
+  /** Three orders of one block, in the order the feed names them. */
+  async function three(): Promise<string[]> {
+    const ids = [await create(), await create(), await create()].sort();
+    await clearFeed();
+    return ids;
+  }
+
+  it('sends one message that names all of them, and nothing but their ids', async () => {
+    const ids = await three();
+    await prisma.consignment.updateMany({ where: { id: { in: ids } }, data: { generalNote: 'x' } });
+
+    // `id` stays, for a console opened before `ids` existed.
+    expect((await feed()).map((r) => r.payload)).toEqual([{ id: ids[0], op: 'upsert', ids }]);
+  });
+
+  it('names only the orders that really changed, in the one-order shape when that is one', async () => {
+    const ids = await three();
+    await prisma.consignment.update({ where: { id: ids[1] }, data: { generalNote: 'x' } });
+    await clearFeed();
+    await prisma.consignment.updateMany({
+      where: { id: { in: ids.slice(0, 2) } },
+      data: { generalNote: 'x' },
+    });
+
+    expect((await feed()).map((r) => r.payload)).toEqual([{ id: ids[0], op: 'upsert' }]);
+  });
+
+  it('sends one message for the items of several orders, naming each order once', async () => {
+    const ids = await three();
+    await prisma.item.createMany({
+      data: ids.flatMap((consignmentId) =>
+        [1, 2].map((qty) => ({ consignmentId, description: 'Box', qty })),
+      ),
+    });
+    expect((await feed()).map((r) => r.payload)).toEqual([{ id: ids[0], op: 'upsert', ids }]);
+  });
+
+  it('says nothing when no row matched, or only the measured distance was stored', async () => {
+    const ids = await three();
+    await prisma.item.deleteMany({ where: { consignmentId: 'nobody' } });
+    await prisma.consignment.updateMany({ where: { id: 'nobody' }, data: { generalNote: 'x' } });
+    await prisma.consignment.updateMany({
+      where: { id: { in: ids } },
+      data: { billableDistanceM: 1200 },
+    });
+    expect(await feed()).toHaveLength(0);
+  });
+
+  it('reports a deletion of several, and names at most 500 in one message', async () => {
+    const id = await create();
+    // The copies need every column, so the database makes them.
+    await prisma.$executeRawUnsafe(
+      `insert into consignments
+       select (jsonb_populate_record(c, jsonb_build_object(
+                'id', 'copy' || lpad(n::text, 4, '0'), 'orderNo', 'COPY-' || n, 'clientReference', 'COPY-' || n))).*
+         from consignments c, generate_series(1, 1100) n where c.id = $1`,
+      id,
+    );
+    await clearFeed();
+    await prisma.$executeRawUnsafe(`update consignments set "generalNote" = 'x' where id like 'copy%'`);
+    await prisma.$executeRawUnsafe(`delete from consignments where id like 'copy%'`);
+
+    const copies = Array.from({ length: 1100 }, (_, i) => `copy${String(i + 1).padStart(4, '0')}`);
+    const parts = [copies.slice(0, 500), copies.slice(500, 1000), copies.slice(1000)];
+    // One statement gives its messages one time, so the order among the three is not fixed.
+    const sent = (await feed()).map((r) => r.payload);
+    expect(sent.map((p) => p.op)).toEqual(['upsert', 'upsert', 'upsert', 'delete', 'delete', 'delete']);
+    for (const op of ['upsert', 'delete']) {
+      const same = sent.filter((p) => p.op === op).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      expect(same).toEqual(parts.map((ids) => ({ id: ids[0], op, ids })));
+    }
+  });
+
+  it('has no trigger left that fires once per order or item', async () => {
+    const rows = await prisma.$queryRawUnsafe<{ tgname: string }[]>(
+      `select tgname from pg_trigger
+        where tgrelid in ('public.consignments'::regclass, 'public.items'::regclass)
+          and not tgisinternal and tgtype & 1 = 1`,
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('stays quick on a connection that has seen only one-order updates', async () => {
+    const id = await create();
+    await prisma.$executeRawUnsafe(
+      `insert into consignments
+       select (jsonb_populate_record(c, jsonb_build_object(
+                'id', 'copy' || lpad(n::text, 4, '0'), 'orderNo', 'COPY-' || n, 'clientReference', 'COPY-' || n))).*
+         from consignments c, generate_series(1, 1000) n where c.id = $1`,
+      id,
+    );
+    // Comparing old and new rows with a join takes seconds here: Postgres keeps the
+    // plan it made for one row.
+    const ms = await prisma.$transaction(
+      async (tx) => {
+        for (let i = 1; i <= 12; i++) {
+          await tx.$executeRawUnsafe(`update consignments set "generalNote" = '${i}' where id = 'copy0001'`);
+        }
+        const [{ 'QUERY PLAN': plan }] = await tx.$queryRawUnsafe<
+          { 'QUERY PLAN': { Triggers: { 'Trigger Name': string; Time: number }[] }[] }[]
+        >(`explain (analyze, format json) update consignments set "generalNote" = 'all'`);
+        return plan[0].Triggers.find((t) => t['Trigger Name'] === 'map_consignments_upd_stmt')?.Time;
+      },
+      { timeout: 60_000 },
+    );
+    expect(ms).toBeLessThan(1_000);
+  });
+});
+
 describe('who may listen', () => {
   it('gates the topic on being an operator, not on a JWT claim', async () => {
     const rows = await prisma.$queryRawUnsafe<{ policyname: string; qual: string }[]>(

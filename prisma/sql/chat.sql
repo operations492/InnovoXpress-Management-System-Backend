@@ -21,16 +21,38 @@
 
 
 -- ---------------------------------------------------------------------
+-- 0. Order chats: which order, and how far the operators have read
+-- ---------------------------------------------------------------------
+-- One thread per consignment, gone with it. Its only member row is the driver's;
+-- operators are not listed, so what THEY have read is one shared mark here.
+
+ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS "consignmentId" TEXT;
+ALTER TABLE chat_conversations ADD COLUMN IF NOT EXISTS "opsLastReadAt" TIMESTAMP(3);
+
+CREATE UNIQUE INDEX IF NOT EXISTS "chat_conversations_consignmentId_key"
+  ON chat_conversations ("consignmentId");
+
+-- Added once, not dropped and re-added like the CHECKs: that would lock consignments
+-- on every run of this file.
+DO $$ BEGIN
+  ALTER TABLE chat_conversations ADD CONSTRAINT "chat_conversations_consignmentId_fkey"
+    FOREIGN KEY ("consignmentId") REFERENCES consignments ("id") ON DELETE CASCADE ON UPDATE CASCADE;
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+
+
+-- ---------------------------------------------------------------------
 -- 1. Shape invariant
 -- ---------------------------------------------------------------------
--- A DIRECT conversation is keyed and unnamed; a SPACE is named and unkeyed.
+-- A DIRECT conversation is keyed and unnamed; a SPACE is named and unkeyed; an
+-- ORDER chat has its consignment and nothing else (its label is the order number).
 -- Mirrors the spirit of consignments' driver/status agreement check: code
 -- guards vanish the moment someone opens the SQL editor, this does not.
 
 ALTER TABLE chat_conversations DROP CONSTRAINT IF EXISTS chat_conversations_kind_shape;
 ALTER TABLE chat_conversations ADD  CONSTRAINT chat_conversations_kind_shape CHECK (
-     (type = 'DIRECT' AND "directKey" IS NOT NULL AND name IS NULL)
-  OR (type = 'SPACE'  AND "directKey" IS NULL     AND name IS NOT NULL)
+     (type = 'DIRECT' AND "directKey" IS NOT NULL AND name IS NULL     AND "consignmentId" IS NULL)
+  OR (type = 'SPACE'  AND "directKey" IS NULL     AND name IS NOT NULL AND "consignmentId" IS NULL)
+  OR (type = 'ORDER'  AND "directKey" IS NULL     AND name IS NULL     AND "consignmentId" IS NOT NULL)
 );
 
 
@@ -159,6 +181,25 @@ BEGIN
   -- for — silently, since realtime.send swallows its own failures. Membership is
   -- the only thing that decides who hears about a message; the API enforces who
   -- may become a member.
+
+  -- Operators are not members of an order chat, so the loop above reached its
+  -- driver only. They get an invalidation on their own shared topic (map.sql):
+  -- ids only, and under its own event name, so a chat message never makes the map
+  -- and the routes refetch.
+  PERFORM realtime.send(
+    jsonb_build_object(
+      'id', c."consignmentId",
+      'op', CASE WHEN NEW.type = 'TEXT' AND s.role = 'driver' THEN 'driver' ELSE 'staff' END
+    ),
+    'order.chat.changed',
+    'dispatch:tasks',
+    true
+  )
+  FROM public.chat_conversations c
+  LEFT JOIN public.users s ON s.id = NEW."senderId"
+  WHERE c.id = NEW."conversationId"
+    AND c."consignmentId" IS NOT NULL;
+
   RETURN NULL;
 END;
 $fn$;
@@ -172,6 +213,35 @@ CREATE OR REPLACE TRIGGER chat_messages_broadcast
 AFTER INSERT ON public.chat_messages
 FOR EACH ROW
 EXECUTE FUNCTION public.chat_broadcast_message();
+
+
+-- One operator opening an order chat clears its badge for all of them, so the
+-- others are told. The mark only ever moves forward (chat.repository), so this
+-- fires once per reading, not once per open tab.
+CREATE OR REPLACE FUNCTION public.chat_broadcast_order_read()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $fn$
+BEGIN
+  PERFORM realtime.send(
+    jsonb_build_object('id', NEW."consignmentId", 'op', 'read'),
+    'order.chat.changed',
+    'dispatch:tasks',
+    true
+  );
+  RETURN NULL;
+END;
+$fn$;
+
+REVOKE ALL ON FUNCTION public.chat_broadcast_order_read() FROM PUBLIC;
+
+CREATE OR REPLACE TRIGGER chat_order_read_broadcast
+AFTER UPDATE OF "opsLastReadAt" ON public.chat_conversations
+FOR EACH ROW
+WHEN (NEW."consignmentId" IS NOT NULL
+      AND NEW."opsLastReadAt" IS DISTINCT FROM OLD."opsLastReadAt")
+EXECUTE FUNCTION public.chat_broadcast_order_read();
 
 
 -- ---------------------------------------------------------------------

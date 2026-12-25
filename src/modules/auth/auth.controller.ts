@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
 import * as authService from './auth.service.js';
+import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
 import type { PushTokenBody } from '../../schemas/push.schema.js';
 import { BUSINESS_TIME_ZONE } from '../../utils/businessTime.js';
@@ -11,9 +12,15 @@ export async function me(req: Request, res: Response) {
   // Both apps read this once at sign-in and show and accept every time in it,
   // so a phone or PC set to another zone still shows Toronto time.
   // arrivalRadiusM: the driver app shows how close it must be to mark arrival.
-  res
-    .status(200)
-    .json({ user, timeZone: BUSINESS_TIME_ZONE, arrivalRadiusM: ARRIVAL_RADIUS_M });
+  // orderChat: whether it shows the chat inside a job.
+  // labelsUseExternalId: whether a printed barcode holds the External ID (console only).
+  res.status(200).json({
+    user,
+    timeZone: BUSINESS_TIME_ZONE,
+    arrivalRadiusM: ARRIVAL_RADIUS_M,
+    orderChat: env.ORDER_CHAT_ENABLED === 'true',
+    labelsUseExternalId: env.LABELS_USE_EXTERNAL_ID === 'true',
+  });
 }
 
 export async function setPushToken(req: Request, res: Response) {

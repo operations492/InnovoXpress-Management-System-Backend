@@ -28,15 +28,13 @@ beforeEach(async () => {
 afterAll(async () => {
   // Storage is not transactional, so objects written by the suite have to be
   // swept explicitly or they accumulate in the real bucket.
-  const paths = createdIds.flatMap((id) => [
-    `${id}/PICKUP/photo.png`,
-    `${id}/PICKUP/signature.png`,
-    `${id}/PICKUP/photo.jpg`,
-    `${id}/PICKUP/signature.jpg`,
-    `${id}/DELIVERY/photo.png`,
-    `${id}/DELIVERY/signature.png`,
-  ]);
-  if (paths.length) await supabase.storage.from(POD_BUCKET).remove(paths);
+  // The folders are listed, not the names guessed: every attempt gets its own file name.
+  for (const folder of createdIds.flatMap((id) => [`${id}/PICKUP`, `${id}/DELIVERY`])) {
+    const { data } = await supabase.storage.from(POD_BUCKET).list(folder);
+    if (data?.length) {
+      await supabase.storage.from(POD_BUCKET).remove(data.map((f) => `${folder}/${f.name}`));
+    }
+  }
 });
 
 const auth = () => authHeader(token);
@@ -292,6 +290,46 @@ describe('capturing delivery proof', () => {
     expect(after.body.status).toBe('DELIVERED');
     expect(after.body.deliveredAt).not.toBeNull();
     expect(after.body.proofs).toHaveLength(2);
+  });
+
+  it('finishes a route with its last delivery, and not before', async () => {
+    const orders = [await orderAt('AT_DELIVERY'), await orderAt('AT_DELIVERY')];
+    const [lat, lng] = [43.6, -79.6];
+    const { id: routeId } = await prisma.route.create({
+      data: {
+        driverId: ref.driverId,
+        startLat: lat,
+        startLng: lng,
+        stops: {
+          create: orders.map((consignmentId, i) => ({
+            consignmentId,
+            seq: i + 1,
+            plannedLat: lat,
+            plannedLng: lng,
+          })),
+        },
+      },
+    });
+    const key = 'last-delivery-of-the-route';
+    const deliver = (id: string) =>
+      api
+        .post(`/api/consignments/${id}/pod/delivery`)
+        .set(auth())
+        .set('Idempotency-Key', key)
+        .attach('photo', PNG_1X1, 'photo.png')
+        .attach('signature', PNG_1X1, 'sig.png');
+    const routeStatus = async () =>
+      (await prisma.route.findUniqueOrThrow({ where: { id: routeId } })).status;
+
+    expect((await deliver(orders[0]!)).status).toBe(201);
+    expect(await routeStatus()).toBe('ACTIVE');
+    expect((await deliver(orders[1]!)).status).toBe(201);
+    expect(await routeStatus()).toBe('COMPLETED');
+
+    // The server stopped right after storing the last proof: the phone's repeat finishes it.
+    await prisma.route.update({ where: { id: routeId }, data: { status: 'ACTIVE' } });
+    expect((await deliver(orders[1]!)).status).toBe(200);
+    expect(await routeStatus()).toBe('COMPLETED');
   });
 
   it('refuses delivery proof while the order is only at pickup', async () => {

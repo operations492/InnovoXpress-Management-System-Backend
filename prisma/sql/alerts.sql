@@ -178,3 +178,9 @@ USING (
   AND realtime.topic() = 'ops:alerts'
   AND public.is_ops_user()
 );
+
+-- ---------------------------------------------------------------------------
+-- GET /api/alerts/updates reads the day's proofs by time. In schema.prisma too.
+-- ---------------------------------------------------------------------------
+CREATE INDEX IF NOT EXISTS "proofs_of_delivery_capturedAt_idx"
+  ON public.proofs_of_delivery ("capturedAt");

@@ -7,13 +7,14 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import {
   createDriverAccountSchema,
   createUserSchema,
+  setDriverPasswordSchema,
   updateUserSchema,
   userIdParamSchema,
   usersQuerySchema,
 } from '../../schemas/user.schema.js';
 
 /**
- * User administration — admin only, every route.
+ * User administration — admin only, except the two driver-login routes below.
  *
  * This is the one part of the API that can create the credentials to reach the
  * rest of it, so there is no operator-level read here: an operator cannot even
@@ -21,33 +22,35 @@ import {
  */
 const router = Router();
 
-router.use(authenticate, requireMinRole('admin'));
+router.use(authenticate);
+
+/*
+ * What an operator may do here: add a driver with their app login, and set a
+ * driver's password. Neither can touch a staff account (the service checks).
+ * Multi-segment paths, so neither can be taken for /:id.
+ */
+router.post(
+  '/drivers',
+  requireMinRole('operator'),
+  validate(createDriverAccountSchema),
+  asyncHandler(controller.createDriverAccount),
+);
+router.post(
+  '/drivers/:id/password',
+  requireMinRole('operator'),
+  validate(userIdParamSchema, 'params'),
+  validate(setDriverPasswordSchema),
+  asyncHandler(controller.setDriverPassword),
+);
+
+// Everything declared after this line is admin only.
+router.use(requireMinRole('admin'));
 
 // Before /:id, or "unlinked-drivers" is read as an id.
 router.get('/unlinked-drivers', asyncHandler(controller.unlinkedDrivers));
 
 router.get('/', validate(usersQuerySchema, 'query'), asyncHandler(controller.list));
 
-/*
- * Drivers: the roster row and its app login are created together, with a
- * generated address and password an admin can read back. Multi-segment paths,
- * so none of these can be taken for /:id.
- */
-router.post(
-  '/drivers',
-  validate(createDriverAccountSchema),
-  asyncHandler(controller.createDriverAccount),
-);
-router.get(
-  '/drivers/:id/credentials',
-  validate(userIdParamSchema, 'params'),
-  asyncHandler(controller.driverCredentials),
-);
-router.post(
-  '/drivers/:id/password',
-  validate(userIdParamSchema, 'params'),
-  asyncHandler(controller.resetDriverPassword),
-);
 router.post('/', validate(createUserSchema), asyncHandler(controller.create));
 
 router.get('/:id', validate(userIdParamSchema, 'params'), asyncHandler(controller.get));

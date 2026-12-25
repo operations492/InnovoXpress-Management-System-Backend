@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { ConsignmentStatus } from '@prisma/client';
 import { env } from '../../config/env.js';
@@ -8,10 +9,12 @@ import {
   formatDistance,
   haversineMetres,
   plottable,
+  type ArrivalFix,
 } from '../../utils/geo.js';
+import { isTapDone, lastEventAt, missedArrival, tapOf, tapTime } from '../../utils/lateTap.js';
 import { buildPageMeta, paginate } from '../../utils/pagination.js';
-import { STATUS_LABELS } from '../../constants/enums.js';
-import { canTransition, isEditable } from '../../constants/statusFlow.js';
+import { PRIORITY_LABELS, STATUS_LABELS, TASK_TYPE_LABELS } from '../../constants/enums.js';
+import { canTransition, isBeforeStart, isClosedOff, isOpen } from '../../constants/statusFlow.js';
 import type { AssignDriverInput } from '../../schemas/assignment.schema.js';
 import type { BulkAssignInput } from '../../schemas/bulkAssign.schema.js';
 import type {
@@ -19,18 +22,38 @@ import type {
   ChangeStatusInput,
   CreateConsignmentInput,
   ItemInput,
+  PinsBulkInput,
   StatusBulkInput,
   UpdateConsignmentInput,
 } from '../../schemas/consignment.schema.js';
 import { createConsignmentSchema } from '../../schemas/consignment.schema.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
-import { sendPush } from '../../utils/push.js';
-import { businessDate, businessToday, zonedParts } from '../../utils/businessTime.js';
+import { businessToday } from '../../utils/businessTime.js';
+import {
+  assignNote,
+  assignRefusal,
+  bulkRefusal,
+  businessStamp,
+  unassignNote,
+  unassignRefusal,
+  type BulkRefusal,
+} from './consignments.assign.rules.js';
 import * as repo from './consignments.repository.js';
+import { chatUnreadOf } from '../chat/chat.order.service.js';
 import { refreshBillableDistance, refreshBillableDistances } from './consignments.distance.js';
-// The one link into `routes`: an order that leaves a driver must leave their
-// planned route too. It never throws, so it cannot fail an (un)assignment.
-import { dropStopsForOrders } from '../routes/routes.service.js';
+import { ordersNotOnPhones } from './consignments.override.service.js';
+import {
+  noteRemoved,
+  notifyAssigned,
+  notifyAssignedBulk,
+  notifyJobsChanged,
+  notifyRemovedJobs,
+  type RemovedJobs,
+} from './consignments.notify.js';
+// The one link into `routes`: an order that leaves a driver must leave their planned
+// route too, and one whose address is corrected must be driven to there. Neither ever
+// throws, so they cannot fail an (un)assignment or an edit.
+import { dropStopsForOrders, moveStopPin } from '../routes/routes.service.js';
 
 export interface Actor {
   id: string;
@@ -124,23 +147,20 @@ function totalsOf(items: Array<{ qty: number; weightLb: Prisma.Decimal | null } 
 }
 
 /**
- * Resolve a service-level id to a connectable row, or explain why not. Retired
- * levels are refused for new work the same way an inactive client is.
+ * The service level an order names, or why it cannot have it. Retired levels are
+ * refused for new work the same way an inactive client is.
  */
-async function resolveServiceLevel(id: string) {
-  const level = await repo.findServiceLevelById(id);
+function usableServiceLevel<T extends { name: string; active: boolean }>(level: T | undefined): T {
   if (!level) throw AppError.badRequest('Unknown service level');
   if (!level.active) throw AppError.badRequest(`Service level "${level.name}" is no longer offered`);
   return level;
 }
 
-/**
- * Unlike the service level, an inactive freight item is accepted.
- *
- * Retiring a freight type must not block logging an order that genuinely
- * contains one; the rate card decides what it costs, and a retired type simply
- * stops being offered in new dropdowns.
- */
+async function resolveServiceLevel(id: string) {
+  const [level] = await repo.findServiceLevelsByIds([id]);
+  return usableServiceLevel(level);
+}
+
 /**
  * Check every ticked charge before any of them is stored.
  *
@@ -148,13 +168,24 @@ async function resolveServiceLevel(id: string) {
  * nobody should be attaching to new work. An AFTER_HOURS charge is decided by
  * the system from the requested times, so letting an operator tick it by hand
  * would let the two disagree about the same job.
+ *
+ * Charges already on the order (`onOrder`) pass unchecked: one that was retired
+ * since must not block correcting the rest of the order.
  */
-async function resolveServices(ids: string[]) {
+async function resolveServices(ids: string[], onOrder: string[]) {
   const unique = [...new Set(ids)];
-  if (unique.length === 0) return [];
+  const added = unique.filter((id) => !onOrder.includes(id));
+  if (added.length === 0) return unique;
 
-  const found = await repo.findActiveServicesByIds(unique);
-  if (found.length !== unique.length) {
+  checkServices(added, await repo.findActiveServicesByIds(added));
+  return unique;
+}
+
+type ServiceRow = Awaited<ReturnType<typeof repo.findActiveServicesByIds>>[number];
+
+/** The refusals of `resolveServices`; `found` holds the rows of these ids that exist. */
+function checkServices(ids: string[], found: ServiceRow[]): void {
+  if (found.length !== ids.length) {
     throw AppError.badRequest('One of those additional services does not exist');
   }
 
@@ -167,8 +198,6 @@ async function resolveServices(ids: string[]) {
   if (automatic) {
     throw AppError.badRequest(`"${automatic.name}" is added by the system and cannot be ticked`);
   }
-
-  return unique;
 }
 
 /**
@@ -177,8 +206,7 @@ async function resolveServices(ids: string[]) {
  * added first (POST /api/clients/quick) and then picked, so the company keeps
  * a record of everyone it deals with.
  */
-async function resolveClient(clientId: string) {
-  const client = await repo.findClientById(clientId);
+function usableClient<T extends { name: string; active: boolean }>(client: T | undefined): T {
   if (!client) {
     throw AppError.badRequest('Unknown customer — pick one from the list, or add a new one');
   }
@@ -188,10 +216,136 @@ async function resolveClient(clientId: string) {
   return client;
 }
 
-async function resolveFreightItem(id: string) {
-  const item = await repo.findFreightItemById(id);
+async function resolveClient(id: string) {
+  const [client] = await repo.findClientsByIds([id]);
+  return usableClient(client);
+}
+
+/**
+ * Unlike the service level, an inactive freight item is accepted.
+ *
+ * Retiring a freight type must not block logging an order that genuinely
+ * contains one; the rate card decides what it costs, and a retired type simply
+ * stops being offered in new dropdowns.
+ */
+function knownFreightItem<T>(item: T | undefined): T {
   if (!item) throw AppError.badRequest('Unknown freight item');
   return item;
+}
+
+async function resolveFreightItem(id: string) {
+  const [item] = await repo.findFreightItemsByIds([id]);
+  return knownFreightItem(item);
+}
+
+/**
+ * An empty box is not a value. Trim it away before anything looks at it,
+ * otherwise the first blank order stores "" and the second one collides on the
+ * composite unique index with an unreadable "Duplicate value for clientId,
+ * clientReference".
+ */
+function suppliedReference(input: CreateConsignmentInput): string | undefined {
+  return input.clientReference?.trim() || undefined;
+}
+
+/** An External ID is unique within its customer only. */
+const referenceKey = (clientId: string, reference: string | null | undefined) =>
+  `${clientId} ${reference}`;
+
+/** Everything new orders are checked against, read once however many orders there are. */
+async function readOrderFacts(inputs: CreateConsignmentInput[]) {
+  const byId = async <T extends { id: string }>(
+    ids: (string | undefined)[],
+    find: (ids: string[]) => Promise<T[]>,
+  ) => {
+    const wanted = [...new Set(ids.flatMap((id) => id ?? []))];
+    const rows = wanted.length > 0 ? await find(wanted) : [];
+    return new Map(rows.map((row) => [row.id, row]));
+  };
+
+  const [clients, serviceLevels, freightItems, services, holders] = await Promise.all([
+    byId(inputs.map((i) => i.clientId), repo.findClientsByIds),
+    byId(inputs.map((i) => i.serviceLevelId), repo.findServiceLevelsByIds),
+    byId(inputs.map((i) => i.freightItemId), repo.findFreightItemsByIds),
+    byId(inputs.flatMap((i) => i.additionalServiceIds ?? []), repo.findActiveServicesByIds),
+    repo.findReferenceHolders(
+      inputs.flatMap((i) => {
+        const clientReference = suppliedReference(i);
+        return clientReference ? { clientId: i.clientId, clientReference } : [];
+      }),
+    ),
+  ]);
+
+  /** Who uses an External ID already; null for a row further up the same sheet. */
+  const references = new Map<string, (typeof holders)[number] | null>(
+    holders.map((order) => [referenceKey(order.clientId, order.clientReference), order]),
+  );
+  return { clients, serviceLevels, freightItems, services, references };
+}
+
+/** The rules of a new order, typed or imported: throws the first one it breaks. */
+function checkNewOrder(
+  input: CreateConsignmentInput,
+  facts: Awaited<ReturnType<typeof readOrderFacts>>,
+) {
+  // Every order belongs to a real customer; the schema has already demanded one.
+  const client = usableClient(facts.clients.get(input.clientId));
+
+  if (input.serviceLevelId) usableServiceLevel(facts.serviceLevels.get(input.serviceLevelId));
+  if (input.freightItemId) knownFreightItem(facts.freightItems.get(input.freightItemId));
+  const serviceIds = [...new Set(input.additionalServiceIds ?? [])];
+  checkServices(serviceIds, serviceIds.flatMap((id) => facts.services.get(id) ?? []));
+
+  // Pre-check for a readable message; the composite unique index is the real guard.
+  const supplied = suppliedReference(input);
+  if (supplied && facts.references.has(referenceKey(client.id, supplied))) {
+    throw AppError.conflict(
+      `Reference "${supplied}" is already used by another ${client.name} order`,
+    );
+  }
+  return { client, serviceIds, supplied };
+}
+
+/** The columns a new order starts with. */
+function newOrderColumns(
+  input: CreateConsignmentInput,
+  given: { orderNo: string; supplied: string | undefined; importKey?: string },
+  actor: Actor,
+) {
+  return {
+    orderNo: given.orderNo,
+    // Left blank, the order number becomes the reference: it is already
+    // unique within the client and readable, so the column is never empty
+    // and no second identifier format has to be invented.
+    clientReference: given.supplied ?? given.orderNo,
+    clientId: input.clientId,
+    serviceLevelId: input.serviceLevelId ?? null,
+    freightItemId: input.freightItemId ?? null,
+    status: ConsignmentStatus.UNASSIGNED,
+    priority: input.priority,
+    taskType: input.taskType,
+    ...senderColumns(input.sender),
+    ...receiverColumns(input.receiver),
+    pickupAfter: input.pickupAfter,
+    pickupBefore: input.pickupBefore,
+    deliverAfter: input.deliverAfter,
+    deliverBefore: input.deliverBefore,
+    generalNote: input.generalNote ?? null,
+    importKey: given.importKey ?? null,
+    createdByUserId: actor.id,
+    lastUpdatedByUserId: actor.id,
+  };
+}
+
+/** The first line of every order's timeline. */
+function openingEvent(actor: Actor) {
+  return {
+    fromStatus: null,
+    toStatus: ConsignmentStatus.UNASSIGNED,
+    actorUserId: actor.id,
+    actorEmail: actor.email,
+    note: 'Consignment logged',
+  };
 }
 
 function toSummary(row: repo.SummaryRow) {
@@ -227,7 +381,13 @@ function toSummary(row: repo.SummaryRow) {
     deliverAfter: row.deliverAfter,
     deliverBefore: row.deliverBefore,
     generalNote: row.generalNote,
+    pickedUpAt: row.pickedUpAt,
     hasReleaseLetter: row.documents.some((d) => d.kind === 'RELEASE_LETTER'),
+    // What the grid warns with before a correction, and how it spots a delivery
+    // that has no proof.
+    proofLegs: row.proofs.map((p) => p.leg),
+    invoiceNumber: row.invoiceLine?.invoice.number ?? null,
+    route: repo.orderRouteOf(row.routeStops),
     createdAt: row.createdAt,
     ...totalsOf(row.items),
   };
@@ -282,6 +442,8 @@ function toDetail(c: repo.FullConsignment) {
     deliveredAt: c.deliveredAt,
     generalNote: c.generalNote,
     hasReleaseLetter: c.documents.some((d) => d.kind === 'RELEASE_LETTER'),
+    // For operators; the controller takes it out of a driver's answer.
+    invoiceNumber: c.invoiceLine?.invoice.number ?? null,
     items: c.items.map((i) => ({
       id: i.id,
       barcode: i.barcode,
@@ -309,6 +471,8 @@ function toDetail(c: repo.FullConsignment) {
       driver: e.driver,
       actorEmail: e.actorEmail,
       note: e.note,
+      // Set by hand from the console; such steps are never shown to a driver.
+      isOverride: e.isOverride,
       recordedAt: e.recordedAt,
     })),
     createdAt: c.createdAt,
@@ -323,30 +487,9 @@ function toDetail(c: repo.FullConsignment) {
 export async function createConsignment(
   input: CreateConsignmentInput,
   actor: Actor,
-  opts: { measureDistance?: boolean } = {},
+  opts: { measureDistance?: boolean; importKey?: string } = {},
 ) {
-  // Every order belongs to a real customer; the schema has already demanded one.
-  const client = await resolveClient(input.clientId);
-
-  const serviceLevel = input.serviceLevelId ? await resolveServiceLevel(input.serviceLevelId) : null;
-  const freightItem = input.freightItemId ? await resolveFreightItem(input.freightItemId) : null;
-  const serviceIds = await resolveServices(input.additionalServiceIds ?? []);
-
-  // An empty box is not a value. Trim it away before anything looks at it,
-  // otherwise the first blank order stores "" and the second one collides on the
-  // composite unique index with an unreadable "Duplicate value for clientId,
-  // clientReference".
-  const supplied = input.clientReference?.trim() || undefined;
-
-  // Pre-check for a readable message; the composite unique index is the real guard.
-  if (supplied) {
-    const taken = await repo.clientReferenceTaken(client.id, supplied);
-    if (taken) {
-      throw AppError.conflict(
-        `Reference "${supplied}" is already used by another ${client.name} order`,
-      );
-    }
-  }
+  const { client, serviceIds, supplied } = checkNewOrder(input, await readOrderFacts([input]));
 
   // Allocated before the insert, and deliberately NOT inside it. The counter row
   // is a serialization point for every create of this client on this day, so the
@@ -360,39 +503,12 @@ export async function createConsignment(
   const orderNo = await repo.allocateOrderNo(client.id, client.code);
 
   const created = await repo.createConsignment({
-      orderNo,
-      // Left blank, the order number becomes the reference: it is already
-      // unique within the client and readable, so the column is never empty
-      // and no second identifier format has to be invented.
-      clientReference: supplied ?? orderNo,
-      client: { connect: { id: client.id } },
-      ...(serviceLevel ? { serviceLevel: { connect: { id: serviceLevel.id } } } : {}),
-      ...(freightItem ? { freightItem: { connect: { id: freightItem.id } } } : {}),
-      status: ConsignmentStatus.UNASSIGNED,
-      priority: input.priority,
-      taskType: input.taskType,
-      ...senderColumns(input.sender),
-      ...receiverColumns(input.receiver),
-      pickupAfter: input.pickupAfter,
-      pickupBefore: input.pickupBefore,
-      deliverAfter: input.deliverAfter,
-      deliverBefore: input.deliverBefore,
-      generalNote: input.generalNote ?? null,
-      createdByUserId: actor.id,
-      lastUpdatedByUserId: actor.id,
-      items: { create: input.items.map(itemColumns) },
-      // Names only. What each one costs is the rate card's business, read when
-      // the job is invoiced rather than frozen at the moment it was logged.
-      services: { create: serviceIds.map((id) => ({ additionalServiceId: id })) },
-      trackingEvents: {
-        create: {
-          fromStatus: null,
-          toStatus: ConsignmentStatus.UNASSIGNED,
-          actorUserId: actor.id,
-          actorEmail: actor.email,
-          note: 'Consignment logged',
-        },
-      },
+    ...newOrderColumns(input, { orderNo, supplied, importKey: opts.importKey }, actor),
+    items: { create: input.items.map(itemColumns) },
+    // Names only. What each one costs is the rate card's business, read when
+    // the job is invoiced rather than frozen at the moment it was logged.
+    services: { create: serviceIds.map((id) => ({ additionalServiceId: id })) },
+    trackingEvents: { create: openingEvent(actor) },
   });
 
   // Measure the billable distance once, now, without holding up the save. A bulk
@@ -408,64 +524,199 @@ export interface ImportConsignmentsResult {
   counts: { requested: number; created: number; failed: number };
 }
 
+/** A row of the sheet that parsed, on its way to becoming an order. */
+interface ImportRow {
+  index: number;
+  key: string;
+  input: CreateConsignmentInput;
+}
+type CheckedRow = ImportRow & ReturnType<typeof checkNewOrder>;
+
+/** Reports a row that did not become an order. */
+type RefuseRow = (index: number, err: unknown) => void;
+
 /**
- * Log many new orders at once (a spreadsheet import).
+ * Log many new orders at once (a spreadsheet import), saved together as one block.
  *
- * **Partial success, like `assignDriverBulk`.** Each row is validated against
- * the same `createConsignmentSchema` the single create uses and goes through the
- * same `createConsignment`, so an imported order is indistinguishable from a
- * typed one. A bad row is reported by its 0-based index and the rest still land;
- * this never throws part-way, because an operator who saw a 500 would retry the
- * whole sheet and duplicate every row that had already been created.
+ * **Partial success, like `assignDriverBulk`.** Each row answers to the same schema
+ * and the same `checkNewOrder` as a single create, so an imported order is
+ * indistinguishable from a typed one. A bad row is reported by its 0-based index and
+ * set aside; the rest are saved in a fixed number of statements, however many there
+ * are. If that fails, the rows go through `createConsignment` one by one.
  *
- * Sequential on purpose: order numbers are allocated per client per day on one
- * counter row, so parallel creates would only queue behind it, and the batch is
- * already bounded by the 1 MB JSON body and `MAX_IMPORT_ROWS`. The billable
- * distance is measured afterwards, without awaiting, one order at a time, so
- * 200 rows never fire 200 Google calls at once.
+ * **Sending the same rows again is safe.** Every order keeps the key of its row, and
+ * a key that already made an order is answered with that order.
+ *
+ * The billable distance is measured afterwards, without awaiting, one order at a
+ * time, so 200 rows never fire 200 Google calls at once.
  */
 export async function importConsignments(
   rows: unknown[],
   actor: Actor,
+  sentKeys?: string[],
 ): Promise<ImportConsignmentsResult> {
+  // Without keys from the console the rows still get some: it is how the fallback
+  // tells what was saved from what was not.
+  const keys = sentKeys ?? rows.map(() => randomUUID());
   const created: ImportConsignmentsResult['created'] = [];
   const failed: ImportConsignmentsResult['failed'] = [];
+  const refuse: RefuseRow = (index, err) => {
+    if (err instanceof AppError) {
+      failed.push({ index, code: err.code, message: err.message });
+    } else {
+      console.error('[import] row', index, 'not created', err);
+      failed.push({ index, code: 'INTERNAL', message: 'Could not create this order' });
+    }
+  };
 
+  // The key counts before anything the row says: by now its External ID is taken, by
+  // itself, and the row may have been edited since.
+  const savedBefore = await repo.findByImportKeys(sentKeys ?? []);
+  const parsed: ImportRow[] = [];
   for (const [index, row] of rows.entries()) {
-    const parsed = createConsignmentSchema.safeParse(row);
-    if (!parsed.success) {
-      failed.push({
-        index,
-        // The same code the error handler gives a Zod failure on a single create.
-        code: 'BAD_REQUEST',
-        message: parsed.error.issues
-          .slice(0, 3)
-          .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
-          .join('; '),
-      });
+    const key = keys[index];
+    const order = savedBefore.get(key);
+    if (order) {
+      created.push({ index, ...order });
       continue;
     }
+    const result = createConsignmentSchema.safeParse(row);
+    if (result.success) {
+      parsed.push({ index, key, input: result.data });
+      continue;
+    }
+    // The same code the error handler gives a Zod failure on a single create.
+    const message = result.error.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+      .join('; ');
+    refuse(index, AppError.badRequest(message));
+  }
 
+  const facts = await readOrderFacts(parsed.map((r) => r.input));
+  const checked: CheckedRow[] = [];
+  for (const row of parsed) {
+    const reference = referenceKey(row.input.clientId, suppliedReference(row.input));
+    const holder = facts.references.get(reference);
+    if (holder?.importKey === row.key) {
+      // Another copy of this request saved the row after the keys were read.
+      created.push({ index: row.index, id: holder.id, orderNo: holder.orderNo });
+      continue;
+    }
     try {
-      const c = await createConsignment(parsed.data, actor, { measureDistance: false });
-      created.push({ index, id: c.id, orderNo: c.orderNo });
+      const order = checkNewOrder(row.input, facts);
+      checked.push({ ...row, ...order });
+      // From here on the rows below find this External ID used, as if it were saved.
+      if (order.supplied) facts.references.set(reference, null);
     } catch (err) {
-      if (err instanceof AppError) {
-        failed.push({ index, code: err.code, message: err.message });
-      } else {
-        console.error('[import] row', index, 'not created', err);
-        failed.push({ index, code: 'INTERNAL', message: 'Could not create this order' });
-      }
+      refuse(row.index, err);
     }
   }
 
-  if (created.length > 0) void refreshBillableDistances(created.map((c) => c.id));
+  created.push(...(await saveBlock(checked, actor, refuse)));
 
+  // An order without its pin has nothing to measure yet (see `fillReceiverPins`).
+  const noPin = new Set(
+    parsed.filter((r) => r.input.receiver.lat === undefined).map((r) => r.index),
+  );
+  const measurable = created.filter((c) => !noPin.has(c.index)).map((c) => c.id);
+  if (measurable.length > 0) void refreshBillableDistances(measurable);
+
+  // Rows are settled at several points; the answer follows the sheet.
+  created.sort((a, b) => a.index - b.index);
+  failed.sort((a, b) => a.index - b.index);
   return {
     created,
     failed,
     counts: { requested: rows.length, created: created.length, failed: failed.length },
   };
+}
+
+/** Numbers first, outside the transaction as in `createConsignment`, then all rows together. */
+async function saveBlock(
+  rows: CheckedRow[],
+  actor: Actor,
+  refuse: RefuseRow,
+): Promise<ImportConsignmentsResult['created']> {
+  if (rows.length === 0) return [];
+  try {
+    // One run of numbers per customer, handed out in the order of the sheet.
+    const numbers = new Map<string, string[]>();
+    for (const { client } of rows) {
+      if (numbers.has(client.id)) continue;
+      const count = rows.filter((r) => r.client.id === client.id).length;
+      numbers.set(client.id, await repo.allocateOrderNos(client.id, client.code, count));
+    }
+    const orders = rows.map((r) => ({
+      ...r,
+      orderNo: numbers.get(r.client.id)?.shift() as string,
+    }));
+
+    const idOf = await repo.createConsignments(
+      orders.map((o) => ({
+        columns: newOrderColumns(
+          o.input,
+          { orderNo: o.orderNo, supplied: o.supplied, importKey: o.key },
+          actor,
+        ),
+        items: o.input.items.map(itemColumns),
+        serviceIds: o.serviceIds,
+      })),
+      openingEvent(actor),
+    );
+    return orders.map(({ index, orderNo }) => ({
+      index,
+      id: idOf.get(orderNo) as string,
+      orderNo,
+    }));
+  } catch (err) {
+    console.warn('[import] block not saved, trying its rows one by one', err);
+    return saveOneByOne(rows, actor, refuse);
+  }
+}
+
+/**
+ * For a block that failed: Postgres refuses something in it, or it WAS saved and only
+ * the answer was lost, or another copy of the same request came first. The keys tell.
+ */
+async function saveOneByOne(
+  rows: CheckedRow[],
+  actor: Actor,
+  refuse: RefuseRow,
+): Promise<ImportConsignmentsResult['created']> {
+  const created: ImportConsignmentsResult['created'] = [];
+  const savedBefore = await repo.findByImportKeys(rows.map((r) => r.key));
+
+  for (const { index, key, input } of rows) {
+    let order = savedBefore.get(key);
+    try {
+      order ??= await createConsignment(input, actor, { measureDistance: false, importKey: key });
+    } catch (err) {
+      // The other copy may be going through the same rows right now. Not being able to
+      // ask must not end the import: the rows above would be reported as not created.
+      order = (await repo.findByImportKeys([key]).catch(() => null))?.get(key);
+      if (!order) refuse(index, err);
+    }
+    if (order) created.push({ index, id: order.id, orderNo: order.orderNo });
+  }
+  return created;
+}
+
+/**
+ * Delivery pins found after the orders were created. Never replaces a pin: those
+ * orders are `skipped`, and so are ids that do not exist. Anything that keeps a pin
+ * from being saved is thrown, because the console forgets the pins after an answer.
+ */
+export async function fillReceiverPins(input: PinsBulkInput, actor: Actor) {
+  const pins = new Map(
+    input.pins.map(({ id, pin, province, postcode }) => [id, { id, ...pin, province, postcode }]),
+  );
+  const filled = new Set(await repo.fillReceiverPins([...pins.values()], actor.id));
+
+  const ids = [...pins.keys()];
+  const updated = ids.filter((id) => filled.has(id));
+  if (updated.length > 0) void refreshBillableDistances(updated);
+  return { updated, skipped: ids.filter((id) => !filled.has(id)) };
 }
 
 export async function getConsignment(id: string) {
@@ -474,23 +725,40 @@ export async function getConsignment(id: string) {
   return toDetail(found);
 }
 
+/**
+ * `GET /:id`: the order, and how much of its chat the person asking has not read.
+ * `driverId` is the driver asking, null for dispatch.
+ */
+export async function viewConsignment(id: string, driverId: string | null) {
+  const [order, chatOf] = await Promise.all([getConsignment(id), chatUnreadOf([id], driverId)]);
+  return { ...order, ...chatOf(id) };
+}
+
 export async function listConsignments(query: ListConsignmentsQuery) {
   const where = repo.buildWhere(query);
   const { skip, take } = paginate(query.page, query.pageSize);
-  const orderBy = { [query.sort]: query.order } as Prisma.ConsignmentOrderByWithRelationInput;
+  // The number settles ties, or a page could repeat a row and miss another: the orders
+  // of one imported block all share one created time.
+  const orderBy: Prisma.ConsignmentOrderByWithRelationInput[] = [
+    { [query.sort]: query.order },
+    { orderNo: query.order },
+  ];
 
   const [rows, total] = await Promise.all([
     repo.listSummaries(where, orderBy, skip, take),
     repo.countWhere(where),
   ]);
 
-  // One batched query for the whole page, folded per order below.
-  const opsLogOf = foldOpsLog(await repo.findOpsLogRows(rows.map((r) => r.id)));
+  // One batched query each for the whole page, folded per order below.
+  const ids = rows.map((r) => r.id);
+  const [notes, chatOf] = await Promise.all([repo.findOpsLogRows(ids), chatUnreadOf(ids, null)]);
+  const opsLogOf = foldOpsLog(notes);
 
   return {
     data: rows.map((row) => ({
       ...toSummary(row),
       opsLog: opsLogOf.get(row.id) ?? emptyOpsLog(),
+      ...chatOf(row.id),
     })),
     meta: buildPageMeta(total, query.page, query.pageSize),
   };
@@ -535,14 +803,6 @@ function foldOpsLog(notes: repo.OpsLogRow[]): Map<string, OpsLogRowSummary> {
   return byOrder;
 }
 
-/** "2026-12-15 15:02" — a moment as the office reads it (BUSINESS_TIME_ZONE). */
-function businessStamp(at: Date): string {
-  const p = zonedParts(at);
-  const hh = String(p.hour).padStart(2, '0');
-  const mm = String(p.minute).padStart(2, '0');
-  return `${businessDate(at)} ${hh}:${mm}`;
-}
-
 /**
  * Move the order along one manual step.
  *
@@ -561,28 +821,51 @@ export async function changeStatus(
 
   const target = input.status as ConsignmentStatus;
 
-  if (!canTransition(existing.status, target, 'MANUAL')) {
-    throw AppError.conflict(
-      `Cannot move from ${STATUS_LABELS[existing.status]} to ${STATUS_LABELS[target]}`,
-    );
-  }
-
-  const autoNote = await arrivalCheck(existing, target, actor);
-  const userNote = input.note?.trim() || null;
-  const note = autoNote && userNote ? `${autoNote} · ${userNote}` : (autoNote ?? userNote);
+  const isArrival = target === ConsignmentStatus.AT_PICKUP || target === ConsignmentStatus.AT_DELIVERY;
+  const fix = isArrival && existing.driverId ? await repo.findDriverFix(existing.driverId) : null;
 
   await repo.changeStatusTx({
     id: consignmentId,
     expected: existing.status,
+    expectedDriverId: existing.driverId,
     next: target,
     actorId: actor.id,
     actorEmail: actor.email,
     driverId: existing.driverId,
-    note,
+    note: stepNote(existing, input, actor, fix, new Date()),
     conflictMessage: 'The order changed while you were updating it, please retry',
   });
 
   return getConsignment(consignmentId);
+}
+
+/** An order as a manual step is judged. */
+type StepSubject = Pick<
+  repo.StepOrder,
+  'status' | 'senderLat' | 'senderLng' | 'receiverLat' | 'receiverLng'
+>;
+
+/**
+ * The rules of a manual step, for one order or many: throws when it may not be taken,
+ * else answers what the timeline says about it.
+ */
+function stepNote(
+  order: StepSubject,
+  input: ChangeStatusInput,
+  actor: Actor,
+  fix: ArrivalFix | null,
+  now: Date,
+): string | null {
+  const target = input.status as ConsignmentStatus;
+  if (!canTransition(order.status, target, 'MANUAL')) {
+    throw AppError.conflict(
+      `Cannot move from ${STATUS_LABELS[order.status]} to ${STATUS_LABELS[target]}`,
+    );
+  }
+
+  const autoNote = arrivalNote(order, target, actor, fix, now);
+  const userNote = input.note?.trim() || null;
+  return autoNote && userNote ? `${autoNote} · ${userNote}` : (autoNote ?? userNote);
 }
 
 /** Who is asking for a bulk status change: drivers may only move their own orders. */
@@ -592,86 +875,148 @@ export interface BulkCaller {
   driverId: string | null;
 }
 
+/** One order of a bulk step, as the answer names it. */
+interface SteppedOrder {
+  id: string;
+  orderNo: string;
+  clientReference: string | null;
+}
+
+const stepped = ({ id, orderNo, clientReference }: repo.StepOrder): SteppedOrder => ({
+  id,
+  orderNo,
+  clientReference,
+});
+
 /**
  * Move many orders along the same manual step — a driver's route run ("Start
  * route", "Arrived at pickup", "Start deliveries") or a dispatcher acting for one.
  *
- * Each order goes through the SAME `changeStatus` as `PATCH /:id/status`, so the
- * transition rules, the compare-and-swap and the tracking event are identical;
- * this only loops. Partial success, sequential, failures collected — the same
- * contract as `unassignDriverBulk`.
+ * Each order answers to the SAME rules as `PATCH /:id/status` (`stepNote`), judged
+ * under the lock, and those that pass move together in one transaction: a phone on a
+ * large route gives up long before a loop would be done. Partial success, in the
+ * order asked — the same contract as `unassignDriverBulk`.
  *
  * The route has no role gate, so ownership is checked here, per order, the way
  * `allowOperatorOrAssignedDriver` checks it for the single call: a driver gets
- * the same FORBIDDEN answer, with no order number, for "not yours" and "does not
- * exist", so the bulk call cannot be used to probe which ids are real.
+ * the same FORBIDDEN answer, with no order number, for "not yours", "does not
+ * exist" and "failed or cancelled", so the bulk call cannot be used to probe
+ * which ids are real.
+ *
+ * A driver's phone may send the step long after the tap (`tapOf`). Then an order that is
+ * at or past it already, or that dispatch has taken back since, is `alreadyDone` instead
+ * of refused: nothing moves, and the phone goes on with what waits behind it, a proof
+ * above all. Everything else is judged, and written, as of the tap.
  */
 export async function changeStatusBulk(input: StatusBulkInput, caller: BulkCaller) {
   const ids = [...new Set(input.consignmentIds)];
+  const target = input.status as ConsignmentStatus;
+  const { actor, driverId } = caller;
   const isDriver = caller.role === 'driver';
+  const notYours = AppError.forbidden('This consignment is not assigned to you');
+  const tap = tapOf(input, caller.role);
 
-  const known = await repo.findOrderNumbers(ids);
-  const orderNoOf = new Map(known.map((c) => [c.id, c.orderNo]));
+  const { updated, alreadyDone, failed } = await repo.changeStatusMany({
+    ids,
+    next: target,
+    actorId: actor.id,
+    actorEmail: actor.email,
+    withEvents: tap !== null,
+    judge: ({ orders, fixes, events: eventsOf, at }) => {
+      const rows: repo.StatusRow[] = [];
+      const missed: repo.StatusRow[] = [];
+      const updated: SteppedOrder[] = [];
+      const alreadyDone: SteppedOrder[] = [];
+      const failed: BulkRefusal[] = [];
 
-  const updated: { id: string; orderNo: string | null }[] = [];
-  const failed: BulkFailure[] = [];
+      for (const id of ids) {
+        const order = orders.get(id);
+        const events = eventsOf.get(id) ?? [];
+        // A driver account without a roster entry owns nothing, not the orders nobody has.
+        const theirs = order && driverId && order.driverId === driverId;
+        if (isDriver && !(theirs && !isClosedOff(order.status))) {
+          const hadIt = theirs || (driverId && events.some((e) => e.driverId === driverId));
+          if (tap && order && hadIt) alreadyDone.push(stepped(order));
+          else failed.push(bulkRefusal(id, undefined, notYours));
+          continue;
+        }
 
-  for (const id of ids) {
-    if (isDriver) {
-      const row = caller.driverId ? await repo.findForUpdate(id) : null;
-      if (!row || row.driverId !== caller.driverId) {
-        failed.push({
-          id,
-          orderNo: null,
-          code: 'FORBIDDEN',
-          message: 'This consignment is not assigned to you',
-        });
-        continue;
+        try {
+          if (!order) throw AppError.notFound('Consignment not found');
+          const fix = tap?.fix ?? fixes.get(order.driverId ?? '') ?? null;
+
+          if (tap && isTapDone(order.status, target, events, tap.occurredAt)) {
+            alreadyDone.push(stepped(order));
+            const arrivedAt = missedArrival(order, target, events, tap.occurredAt);
+            const note = arrivedAt && missedArrivalNote(order, target, actor, fix, tap.occurredAt);
+            if (note) {
+              const from = BEFORE_ARRIVAL[target]!;
+              missed.push({ id, from, driverId: order.driverId, at: arrivedAt, note });
+            }
+            continue;
+          }
+
+          const note = stepNote(order, input, actor, fix, tap?.occurredAt ?? at);
+          const when = tap
+            ? tapTime({ occurredAt: tap.occurredAt, now: at, after: lastEventAt(events) })
+            : at;
+          rows.push({ id, from: order.status, driverId: order.driverId, at: when, note });
+          updated.push(stepped(order));
+        } catch (err) {
+          // Anything else is a fault, and must undo the whole step.
+          if (!(err instanceof AppError)) throw err;
+          failed.push(bulkRefusal(id, order, err));
+        }
       }
-    }
-
-    try {
-      await changeStatus(id, { status: input.status, note: input.note }, caller.actor);
-      updated.push({ id, orderNo: orderNoOf.get(id) ?? null });
-    } catch (err) {
-      if (!(err instanceof AppError)) throw err;
-      failed.push({
-        id,
-        orderNo: orderNoOf.get(id) ?? null,
-        code: err.code,
-        message: err.message,
-      });
-    }
-  }
+      return { rows, missed, answer: { updated, alreadyDone, failed } };
+    },
+  });
 
   return {
     status: input.status,
     updated,
+    ...(tap ? { alreadyDone } : {}),
     failed,
     counts: { requested: ids.length, updated: updated.length, failed: failed.length },
   };
+}
+
+/** The step that leads to an arrival. */
+const BEFORE_ARRIVAL: Partial<Record<ConsignmentStatus, ConsignmentStatus>> = {
+  AT_PICKUP: 'EN_ROUTE_TO_PICKUP',
+  AT_DELIVERY: 'EN_ROUTE_TO_DELIVERY',
+};
+
+/**
+ * What the timeline says about an arrival dispatch had overtaken. Null when the 100 m
+ * rule refuses it: then it was no arrival, and the order is past the stop all the same.
+ */
+function missedArrivalNote(...step: Parameters<typeof arrivalNote>): string | null {
+  try {
+    return arrivalNote(...step);
+  } catch (err) {
+    if (!(err instanceof AppError)) throw err;
+    return null;
+  }
 }
 
 /**
  * Arrival geofence for AT_PICKUP / AT_DELIVERY.
  *
  * A DRIVER must have a fresh fix (POSITION_LIVE_SECONDS) within ARRIVAL_RADIUS_M of
- * the stop's pin, or the change is refused with 422. Operators and admins are never
+ * the stop's pin, or the change is refused with 422. Fresh at `now`, which for a tap
+ * sent late is the tap's own time. Operators and admins are never
  * fenced — dispatch is the backup for a stuck driver — but the driver's distance at
  * that moment is written to the audit note. Returns the auto note, or null when the
  * target is not an arrival.
  */
-async function arrivalCheck(
-  existing: {
-    driverId: string | null;
-    senderLat: number | null;
-    senderLng: number | null;
-    receiverLat: number | null;
-    receiverLng: number | null;
-  },
+function arrivalNote(
+  order: StepSubject,
   target: ConsignmentStatus,
   actor: Actor,
-): Promise<string | null> {
+  fix: ArrivalFix | null,
+  now: Date,
+): string | null {
   if (target !== ConsignmentStatus.AT_PICKUP && target !== ConsignmentStatus.AT_DELIVERY) {
     return null;
   }
@@ -679,10 +1024,8 @@ async function arrivalCheck(
   const isPickup = target === ConsignmentStatus.AT_PICKUP;
   const stopWord = isPickup ? 'pickup' : 'delivery address';
   const stop = isPickup
-    ? { lat: existing.senderLat, lng: existing.senderLng }
-    : { lat: existing.receiverLat, lng: existing.receiverLng };
-  const fix = existing.driverId ? await repo.findDriverFix(existing.driverId) : null;
-  const now = new Date();
+    ? { lat: order.senderLat, lng: order.senderLng }
+    : { lat: order.receiverLat, lng: order.receiverLng };
   const radiusM = ARRIVAL_RADIUS_M;
 
   if (actor.role !== 'driver') {
@@ -747,6 +1090,72 @@ function liveWindowText(seconds: number): string {
 }
 
 /**
+ * Assign many orders to one driver.
+ *
+ * **Partial success is the contract, not a compromise.** Fifty orders selected on a
+ * map are fifty independent decisions: one that has already been collected, or one
+ * someone else grabbed a second ago, must not hold back the forty-nine that were
+ * fine. The response names every order that did not make it and why, because "3 of 50
+ * failed" is useless on its own.
+ *
+ * Each order answers to the SAME rules as a single assignment (`assignRefusal`),
+ * judged under the lock, and those that pass are written in one transaction.
+ */
+export async function assignDriverBulk(input: BulkAssignInput, actor: Actor) {
+  const { assigned, refused } = await repo.assignOrders({
+    ids: input.consignmentIds,
+    driverId: input.driverId,
+    note: input.note,
+    actorId: actor.id,
+    actorEmail: actor.email,
+  });
+
+  await afterLeavingDrivers(assigned);
+
+  /*
+   * One notification for the whole batch, and only if something actually landed.
+   *
+   * A dispatcher assigning twelve orders is a single decision from the driver's
+   * point of view, and twelve buzzes in a row is how a driver learns to swipe
+   * the app's notifications away without reading them.
+   */
+  if (assigned.length > 0) void notifyAssignedBulk(input.driverId, assigned.length);
+
+  return {
+    driverId: input.driverId,
+    assigned: assigned.map((order) => order.id),
+    failed: refused,
+    counts: {
+      requested: assigned.length + refused.length,
+      assigned: assigned.length,
+      failed: refused.length,
+    },
+  };
+}
+
+/**
+ * What follows orders leaving the drivers who had them: they come off the planned
+ * routes, and each of those drivers is told once, however many went and only about the
+ * ones his phone listed. Never throws; the orders have already moved.
+ */
+async function afterLeavingDrivers(moved: repo.MovedOrder[]): Promise<void> {
+  const drivers = moved.flatMap((order) => order.previousDriverId ?? []);
+  if (drivers.length === 0) return;
+
+  const unseen = await ordersNotOnPhones(drivers);
+  const removed = new Map<string, RemovedJobs>();
+  for (const order of moved) {
+    if (order.previousDriverId && !unseen.has(order.id)) {
+      noteRemoved(removed, order.previousDriverId, order);
+    }
+  }
+
+  // Before the pushes, so a phone that refetches on hearing one sees the new route.
+  await dropStopsForOrders(moved.flatMap((order) => (order.previousDriverId ? order.id : [])));
+  notifyRemovedJobs(removed);
+}
+
+/**
  * Attach a driver.
  *
  * Two shapes, both reached through this one call because a dispatcher thinks of
@@ -755,430 +1164,201 @@ function liveWindowText(seconds: number): string {
  *   ASSIGNED   -> ASSIGNED   a swap before the run starts; status does not move
  *
  * Past ASSIGNED the driver is already on the road with the goods, so the crew on
- * a job stops being an editable field and becomes history.
+ * a job stops being an editable field here. Changing it then is a correction, with
+ * a reason: `overrideStatus`.
  */
-/**
- * Assign many orders to one driver.
- *
- * **Partial success is the contract, not a compromise.** Fifty orders selected on a
- * map are fifty independent decisions: one that has already been collected, or one
- * someone else grabbed a second ago, must not roll back the forty-nine that were
- * fine. An all-or-nothing transaction here would mean an operator repeatedly
- * deselecting one offender to get anything done.
- *
- * So each order goes through the SAME commit as a single assignment
- * (`commitAssignment`) — identical rules, identical tracking events, identical
- * conflict handling — and its failure is collected rather than thrown. The response
- * then names every order that did not make it and why, because "3 of 50 failed" is
- * useless on its own.
- *
- * Sequential on purpose. Fifty parallel transactions against the same driver row
- * would serialise in the database anyway, and would make the failure report
- * non-deterministic.
- */
-export async function assignDriverBulk(input: BulkAssignInput, actor: Actor) {
-  const ids = [...new Set(input.consignmentIds)];
-
-  // One lookup up front rather than one per failure: an operator picked these off a
-  // map and needs order numbers back, not cuids.
-  const known = await repo.findOrderNumbers(ids);
-  const orderNoOf = new Map(known.map((c) => [c.id, c.orderNo]));
-
-  const assigned: string[] = [];
-  const failed: BulkFailure[] = [];
-  // Swapped orders, grouped by the driver who lost them.
-  const removed = new Map<string, RemovedJobs>();
-
-  try {
-    for (const id of ids) {
-      try {
-        // The bare commit: pushes and route clean-up go out once, below, instead of
-        // once per order.
-        const { order, previousDriverId } = await commitAssignment(
-          id,
-          { driverId: input.driverId, note: input.note },
-          actor,
-        );
-        assigned.push(order.id);
-        if (previousDriverId && previousDriverId !== input.driverId) {
-          noteRemoved(removed, previousDriverId, order.orderNo, order.id);
-        }
-      } catch (err) {
-        if (!(err instanceof AppError)) throw err;
-        failed.push({
-          id,
-          orderNo: orderNoOf.get(id) ?? null,
-          code: err.code,
-          message: err.message,
-        });
-      }
-    }
-  } finally {
-    // Each order above committed on its own, so even an unexpected error part-way
-    // must not leave the ones already moved on their old driver's planned route.
-    const swapped = [...removed.values()].flatMap((jobs) => jobs.ids);
-    if (swapped.length > 0) await dropStopsForOrders(swapped);
-
-    /*
-     * One notification for the whole batch, and only if something actually landed.
-     * In the finally too, so whatever committed before an unexpected error is told.
-     *
-     * A dispatcher assigning twelve orders is a single decision from the driver's
-     * point of view, and twelve buzzes in a row is how a driver learns to swipe
-     * the app's notifications away without reading them. The same goes for every
-     * driver whose orders this batch took away: one message each.
-     */
-    if (assigned.length > 0) void notifyAssignedBulk(input.driverId, assigned.length);
-    if (removed.size > 0) notifyRemovedJobs(removed);
-  }
-
-  return {
-    driverId: input.driverId,
-    assigned,
-    failed,
-    counts: { requested: ids.length, assigned: assigned.length, failed: failed.length },
-  };
-}
-
-/**
- * Tell a driver's phone that work has landed.
- *
- * Fire-and-forget, and never awaited by the caller: the order is already
- * assigned and committed by the time this runs, so making a dispatcher wait on
- * Expo's servers would only slow down the assign button. `sendPush` swallows its
- * own failures for the same reason — a phone that is off must not turn a
- * successful assignment into a 500.
- */
-async function notifyAssigned(driverId: string, orderNo: string, consignmentId: string) {
-  const token = await repo.findDriverPushToken(driverId);
-  if (!token) return;
-
-  await sendPush([
-    {
-      to: token,
-      title: 'New job assigned',
-      body: `${orderNo} is on your run. Open the app to see the pickup.`,
-      // Small on purpose — Expo and APNs both cap the message at 4KB, and the
-      // app refetches the real record the moment it opens.
-      data: { kind: 'task-assigned', taskId: consignmentId },
-    },
-  ]);
-}
-
-/**
- * Tell a driver a job has come OFF their run.
- *
- * The mirror of the one above, and it earns its place: without it a driver keeps
- * driving to a pickup that dispatch moved to someone else an hour ago. They
- * cannot even discover it themselves — the order stops being theirs the instant
- * it is reassigned, so opening it answers 403 and the list simply shows one job
- * fewer, with nothing to say which.
- *
- * `taskIds`, never `taskId`: there is no longer a record this driver may open, so
- * the tap lands on their work list rather than on a screen that would 403. The ids
- * only tell the app which rows to drop.
- */
-function notifyUnassigned(driverId: string, orderNo: string, consignmentId: string) {
-  return notifyUnassignedBulk(driverId, [orderNo], [consignmentId]);
-}
-
-/**
- * Serialised `taskIds` above this many bytes are left out of a push. Expo and APNs
- * cap the whole message at 4KB, and a bulk unassign may take up to 200 orders off
- * one driver; without the ids the app simply refetches its list.
- */
-const PUSH_TASK_IDS_BUDGET = 2_500;
-
-/**
- * The batch counterpart of `notifyUnassigned` — one message per driver, whatever
- * the count, for the same reason as `notifyAssignedBulk`. Fire-and-forget.
- */
-async function notifyUnassignedBulk(driverId: string, orderNos: string[], ids: string[]) {
-  if (ids.length === 0) return;
-  const token = await repo.findDriverPushToken(driverId);
-  if (!token) return;
-
-  const n = orderNos.length;
-  // `PushMessage.data` is typed string-to-string, but Expo delivers the JSON object
-  // exactly as sent, arrays included.
-  const data = {
-    kind: 'task-removed',
-    ...(JSON.stringify(ids).length <= PUSH_TASK_IDS_BUDGET ? { taskIds: ids } : {}),
-  } as unknown as Record<string, string>;
-
-  await sendPush([
-    {
-      to: token,
-      title: n === 1 ? 'Job removed from your run' : `${n} jobs removed from your run`,
-      body:
-        n === 1
-          ? `${orderNos[0]} is no longer yours. Check your jobs before you set off.`
-          : 'Open the app to see your updated run.',
-      data,
-    },
-  ]);
-}
-
-/** One row of a bulk response that did not go through, and why. */
-interface BulkFailure {
-  id: string;
-  orderNo: string | null;
-  code: string;
-  message: string;
-}
-
-/** Orders a batch took off one driver's run, kept for a single push. */
-interface RemovedJobs {
-  orderNos: string[];
-  ids: string[];
-}
-
-function noteRemoved(
-  removed: Map<string, RemovedJobs>,
-  driverId: string,
-  orderNo: string,
-  id: string,
-) {
-  const jobs = removed.get(driverId);
-  if (jobs) {
-    jobs.orderNos.push(orderNo);
-    jobs.ids.push(id);
-  } else {
-    removed.set(driverId, { orderNos: [orderNo], ids: [id] });
-  }
-}
-
-/** One push per driver who lost work in a batch. */
-function notifyRemovedJobs(removed: Map<string, RemovedJobs>) {
-  for (const [driverId, jobs] of removed) {
-    void notifyUnassignedBulk(driverId, jobs.orderNos, jobs.ids);
-  }
-}
-
-export async function assignDriver(
-  consignmentId: string,
-  input: AssignDriverInput,
-  actor: Actor,
-  /**
-   * False when the caller sends its own summary instead.
-   *
-   * Notifying per order from a loop would buzz a driver ten times for one action
-   * by a dispatcher. (`assignDriverBulk` goes through `commitAssignment` directly,
-   * because it also needs to know whose run each order left.)
-   */
-  notify = true,
-) {
-  const { order, previousDriverId } = await commitAssignment(consignmentId, input, actor);
-
-  if (notify) {
-    void notifyAssigned(input.driverId, order.orderNo, consignmentId);
-    // A swap is two events, not one. The driver losing the job needs telling at
-    // least as much as the one gaining it.
-    if (previousDriverId) void notifyUnassigned(previousDriverId, order.orderNo, consignmentId);
-  }
-
-  // Not a notification but state: a swapped order leaves the old driver's plan too.
-  if (previousDriverId) await dropStopsForOrders([consignmentId]);
-
-  return order;
-}
-
-/**
- * Everything an assignment changes, up to and including the commit, and nothing
- * that tells anyone about it. `previousDriverId` is set exactly when this was a
- * swap.
- */
-async function commitAssignment(consignmentId: string, input: AssignDriverInput, actor: Actor) {
+export async function assignDriver(consignmentId: string, input: AssignDriverInput, actor: Actor) {
   const existing = await repo.findForUpdate(consignmentId);
   if (!existing) throw AppError.notFound('Consignment not found');
 
-  const driver = await repo.findDriverById(input.driverId);
-  if (!driver) throw AppError.badRequest('Unknown driver');
-  if (!driver.active) throw AppError.badRequest(`Driver "${driver.name}" is inactive`);
-
-  /*
-   * A driver who has not clocked on cannot be given work — they are not carrying
-   * the app, so they will never see the job and dispatch cannot see where they are.
-   *
-   * This is the enforcement; the console greying out off-shift drivers is only
-   * presentation, and anything talking to the API directly ignores it.
-   *
-   * A conflict rather than a bad request: the id is perfectly valid and the same
-   * call succeeds the moment they clock on, which is exactly what 409 means. It
-   * also applies to a swap — moving a job onto someone who went home is the same
-   * mistake as assigning it there in the first place.
-   *
-   * Note this deliberately does NOT touch orders already assigned to a driver who
-   * later clocks off. Work in progress must not evaporate at the end of a shift.
-   */
-  if (!driver.onShift) {
-    throw AppError.conflict(
-      `Driver "${driver.name}" is off shift — they must clock on before taking new work`,
-    );
-  }
-
-  const isFreshAssignment = existing.status === ConsignmentStatus.UNASSIGNED;
-  const isReassignment = existing.status === ConsignmentStatus.ASSIGNED;
-
-  if (!isFreshAssignment && !isReassignment) {
-    throw AppError.conflict(
-      `The driver can no longer be changed once the order is ${STATUS_LABELS[existing.status]}`,
-    );
-  }
-
-  if (isReassignment && existing.driverId === driver.id) {
-    throw AppError.conflict(`Already assigned to ${driver.name}`);
-  }
-
-  if (isFreshAssignment && !canTransition(existing.status, ConsignmentStatus.ASSIGNED, 'ASSIGNMENT')) {
-    throw AppError.conflict('That status change is not allowed');
-  }
-
-  /*
-   * A customer cancellation on file blocks giving the order to anyone — fresh
-   * assign, swap and bulk assign alike, since all three commit through here. It
-   * never changes the status (there is no CANCELLED); "Reinstate" in the Ops Log
-   * withdraws it. Unassign is deliberately NOT blocked: taking a driver off a
-   * cancelled job is exactly what dispatch should do next.
-   *
-   * Checked after the driver and status guards on purpose: a CANCELLATION_ON_FILE
-   * answer then means the cancellation is the only thing in the way, so the
-   * console's "Reinstate & assign" retry can succeed rather than reinstating an
-   * order that would still be refused for another reason.
-   */
-  const cancellation = await repo.findStandingCancellation(consignmentId);
-  if (cancellation) {
-    throw new AppError(
-      409,
-      'CANCELLATION_ON_FILE',
-      `Cancelled by customer ${businessStamp(cancellation.createdAt)} (${cancellation.authorName}). Reinstate it in the Ops Log before assigning.`,
-    );
-  }
-
-  const previousDriver = existing.driverId
-    ? await repo.findDriverById(existing.driverId)
-    : null;
+  const [driver, standing, previous] = await Promise.all([
+    repo.findDriverById(input.driverId),
+    repo.findStandingCancellation(consignmentId),
+    existing.driverId ? repo.findDriverById(existing.driverId) : null,
+  ]);
+  const refusal = assignRefusal(existing, driver, standing);
+  // A missing driver is always refused; the second half is for the compiler.
+  if (refusal || !driver) throw refusal ?? AppError.badRequest('Unknown driver');
 
   await repo.changeStatusTx({
     id: consignmentId,
     expected: existing.status,
+    expectedDriverId: existing.driverId,
     next: ConsignmentStatus.ASSIGNED,
     actorId: actor.id,
     actorEmail: actor.email,
     driverId: driver.id,
     extraData: {
       driverId: driver.id,
-      ...(isFreshAssignment ? { assignedAt: new Date() } : {}),
+      ...(existing.status === ConsignmentStatus.UNASSIGNED ? { assignedAt: new Date() } : {}),
     },
-    note:
-      input.note ??
-      (previousDriver
-        ? `Reassigned from ${previousDriver.name} to ${driver.name}`
-        : `Assigned to ${driver.name}`),
+    note: assignNote(previous, driver, input.note),
     conflictMessage: 'The order changed while you were assigning it, please retry',
   });
 
-  const order = await getConsignment(consignmentId);
-  return { order, previousDriverId: existing.driverId };
+  // A swap is two events, not one. The driver losing the job needs telling at least
+  // as much as the one gaining it.
+  await afterLeavingDrivers([{ ...existing, previousDriverId: existing.driverId }]);
+  void notifyAssigned(driver.id, existing);
+
+  return getConsignment(consignmentId);
 }
 
 /** Detach the driver and return the order to the dispatcher's queue. */
-export async function unassignDriver(
-  consignmentId: string,
-  actor: Actor,
-  /** False when the caller sends its own summary instead, as the bulk path does. */
-  notify = true,
-) {
-  const { order, previousDriverId, orderNo } = await commitUnassignment(consignmentId, actor);
-
-  if (notify && previousDriverId) void notifyUnassigned(previousDriverId, orderNo, consignmentId);
-
-  // Always, notify or not: an order back in the queue is on nobody's planned route.
-  await dropStopsForOrders([consignmentId]);
-
-  return order;
-}
-
-/**
- * Unassign many orders — the mirror of `assignDriverBulk`, with the same
- * partial-success contract, the same sequential loop, and one push per driver
- * who lost work rather than one per order.
- */
-export async function unassignDriverBulk(input: BulkUnassignInput, actor: Actor) {
-  const ids = [...new Set(input.consignmentIds)];
-
-  const known = await repo.findOrderNumbers(ids);
-  const orderNoOf = new Map(known.map((c) => [c.id, c.orderNo]));
-
-  const unassigned: string[] = [];
-  const failed: BulkFailure[] = [];
-  const removed = new Map<string, RemovedJobs>();
-
-  try {
-    for (const id of ids) {
-      try {
-        const { order, previousDriverId, orderNo } = await commitUnassignment(id, actor);
-        unassigned.push(order.id);
-        if (previousDriverId) noteRemoved(removed, previousDriverId, orderNo, order.id);
-      } catch (err) {
-        if (!(err instanceof AppError)) throw err;
-        failed.push({
-          id,
-          orderNo: orderNoOf.get(id) ?? null,
-          code: err.code,
-          message: err.message,
-        });
-      }
-    }
-  } finally {
-    // One route clean-up for the batch, and in a finally for the same reason as
-    // in `assignDriverBulk`: every order above committed on its own.
-    if (unassigned.length > 0) await dropStopsForOrders(unassigned);
-    // Pushes for whatever committed, even if an unexpected error cut the loop short.
-    if (removed.size > 0) notifyRemovedJobs(removed);
-  }
-
-  return {
-    unassigned,
-    failed,
-    counts: { requested: ids.length, unassigned: unassigned.length, failed: failed.length },
-  };
-}
-
-/**
- * Everything an unassignment changes, up to and including the commit, and nothing
- * that tells anyone about it.
- */
-async function commitUnassignment(consignmentId: string, actor: Actor) {
+export async function unassignDriver(consignmentId: string, actor: Actor) {
   const existing = await repo.findForUpdate(consignmentId);
   if (!existing) throw AppError.notFound('Consignment not found');
 
-  if (existing.status !== ConsignmentStatus.ASSIGNED) {
-    throw existing.status === ConsignmentStatus.UNASSIGNED
-      ? AppError.conflict('No driver is assigned to this order')
-      : AppError.conflict(
-          `The driver cannot be removed once the order is ${STATUS_LABELS[existing.status]}`,
-        );
-  }
+  const refusal = unassignRefusal(existing);
+  if (refusal) throw refusal;
 
   const driver = existing.driverId ? await repo.findDriverById(existing.driverId) : null;
 
   await repo.changeStatusTx({
     id: consignmentId,
     expected: ConsignmentStatus.ASSIGNED,
+    expectedDriverId: existing.driverId,
     next: ConsignmentStatus.UNASSIGNED,
     actorId: actor.id,
     actorEmail: actor.email,
     driverId: existing.driverId,
     extraData: { driverId: null, assignedAt: null },
-    note: driver ? `Unassigned from ${driver.name}` : 'Driver removed',
+    note: unassignNote(driver),
     conflictMessage: 'The order changed while you were unassigning it, please retry',
   });
 
-  const order = await getConsignment(consignmentId);
-  return { order, previousDriverId: existing.driverId, orderNo: order.orderNo };
+  await afterLeavingDrivers([{ ...existing, previousDriverId: existing.driverId }]);
+
+  return getConsignment(consignmentId);
 }
 
+/**
+ * Unassign many orders — the mirror of `assignDriverBulk`, with the same
+ * partial-success contract, the same single transaction, and one push per driver
+ * who lost work rather than one per order.
+ */
+export async function unassignDriverBulk(input: BulkUnassignInput, actor: Actor) {
+  const { unassigned, refused } = await repo.unassignOrders({
+    ids: input.consignmentIds,
+    actorId: actor.id,
+    actorEmail: actor.email,
+  });
+
+  await afterLeavingDrivers(unassigned);
+
+  return {
+    unassigned: unassigned.map((order) => order.id),
+    failed: refused,
+    counts: {
+      requested: unassigned.length + refused.length,
+      unassigned: unassigned.length,
+      failed: refused.length,
+    },
+  };
+}
+
+/** Longest value printed in an edit's note, so one long text cannot push the rest out of it. */
+const NOTE_VALUE_MAX = 200;
+/** `consignment_notes_body_check`. */
+const NOTE_BODY_MAX = 2000;
+
+/** A field as an Ops Log line shows it: on one line, and never blank. */
+function noteValue(v: string | null | undefined): string {
+  return v?.replace(/\s+/g, ' ').trim() || '—';
+}
+
+function pinText(lat: number | null, lng: number | null): string | null {
+  return lat === null || lng === null ? null : `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+}
+
+/** Everything the order form can change except the items, under the form's own names. */
+function editedFields(s: repo.EditSnapshot): Array<[label: string, value: string | null]> {
+  return [
+    ['Customer', `${s.client.name} (${s.client.code})`],
+    ['External ID', s.clientReference],
+    ['Service level', s.serviceLevel?.name ?? null],
+    ['Freight item', s.freightItem?.name ?? null],
+    ['Additional services', s.services.map((x) => x.additionalService.name).join(', ')],
+    ['Type', TASK_TYPE_LABELS[s.taskType]],
+    ['Priority', PRIORITY_LABELS[s.priority]],
+    ['Pickup from', businessStamp(s.pickupAfter)],
+    ['Pickup until', businessStamp(s.pickupBefore)],
+    ['Delivery from', businessStamp(s.deliverAfter)],
+    ['Delivery until', businessStamp(s.deliverBefore)],
+    ['Sender name', s.senderName],
+    ['Sender phone', s.senderPhone],
+    ['Sender email', s.senderEmail],
+    ['Pickup address', s.senderLine1],
+    ['Pickup city', s.senderCity],
+    ['Pickup province', s.senderProvince],
+    ['Pickup postal code', s.senderPostcode],
+    ['Pickup pin', pinText(s.senderLat, s.senderLng)],
+    ['Pickup notes', s.senderInstructions],
+    ['Receiver name', s.receiverName],
+    ['Receiver phone', s.receiverPhone],
+    ['Receiver email', s.receiverEmail],
+    ['Delivery address', s.receiverLine1],
+    ['Delivery city', s.receiverCity],
+    ['Delivery province', s.receiverProvince],
+    ['Delivery postal code', s.receiverPostcode],
+    ['Delivery pin', pinText(s.receiverLat, s.receiverLng)],
+    ['Delivery notes', s.receiverNotes],
+    ['Booking note', s.generalNote],
+  ];
+}
+
+/** `2 × USB-C cable, ref LKA001450626, 0.26 lb, 10 × 7 × 5 in` */
+function itemText(i: repo.EditSnapshot['items'][number]): string {
+  const dims = [i.lengthIn, i.widthIn, i.heightIn];
+  return [
+    `${i.qty} × ${i.description}`,
+    i.barcode ? `ref ${i.barcode}` : null,
+    i.weightLb === null ? null : `${Number(i.weightLb)} lb`,
+    dims.every((d) => d === null)
+      ? null
+      : `${dims.map((d) => (d === null ? '?' : Number(d))).join(' × ')} in`,
+  ]
+    .filter((part) => part !== null)
+    .join(', ');
+}
+
+/**
+ * One `Label: old → new` line per field an edit really changed.
+ *
+ * Both sides are read from the database, not taken from the request: the form
+ * always sends every field, and what is stored can differ from what was sent.
+ */
+function changedLines(before: repo.EditSnapshot, after: repo.EditSnapshot): string[] {
+  const clip = (v: string) => (v.length > NOTE_VALUE_MAX ? `${v.slice(0, NOTE_VALUE_MAX - 1)}…` : v);
+  const lines: string[] = [];
+  const compare = (label: string, from: string | null | undefined, to: string | null | undefined) => {
+    const a = noteValue(from);
+    const b = noteValue(to);
+    if (a !== b) lines.push(`${label}: ${clip(a)} → ${clip(b)}`);
+  };
+
+  const now = editedFields(after);
+  editedFields(before).forEach(([label, value], i) => compare(label, value, now[i][1]));
+
+  const itemsNow = new Map(after.items.map((i) => [i.id, i]));
+  for (const item of before.items) {
+    const kept = itemsNow.get(item.id);
+    compare('Item', itemText(item), kept && itemText(kept));
+    itemsNow.delete(item.id);
+  }
+  for (const added of itemsNow.values()) compare('Item', null, itemText(added));
+
+  return lines;
+}
+
+/**
+ * Edit an order, at any status.
+ *
+ * Until the run starts it is a draft and an edit is just an edit. After that it is
+ * a correction to work under way, or to history, so the operator says why: the
+ * reason and what changed go into the Ops Log in the same transaction, and the
+ * driver is told if the job is still theirs to do.
+ */
 export async function updateConsignment(
   id: string,
   input: UpdateConsignmentInput,
@@ -1187,12 +1367,12 @@ export async function updateConsignment(
   const existing = await repo.findForUpdate(id);
   if (!existing) throw AppError.notFound('Consignment not found');
 
-  // Once a driver is en route the record is operational history, not a draft.
-  if (!isEditable(existing.status)) {
-    throw AppError.conflict(
-      `A consignment in status ${STATUS_LABELS[existing.status]} can no longer be edited`,
-    );
-  }
+  const requireReason = (status: ConsignmentStatus) => {
+    if (!isBeforeStart(status) && !input.editReason) {
+      throw new AppError(400, 'EDIT_REASON_REQUIRED', 'Say why this order is being changed');
+    }
+  };
+  requireReason(existing.status);
 
   // Moving the order to another client: the target must exist and be active, the
   // same checks a create makes. The order number keeps its original prefix — it
@@ -1231,9 +1411,14 @@ export async function updateConsignment(
   const data: Prisma.ConsignmentUpdateInput = { lastUpdatedByUserId: actor.id };
 
   if (clientId !== existing.clientId) data.client = { connect: { id: clientId } };
+  // The form always sends the level. The order's own is not checked again: one that
+  // was retired since must not block correcting the rest of the order.
   if (input.serviceLevelId === null) {
     data.serviceLevel = { disconnect: true };
-  } else if (input.serviceLevelId !== undefined) {
+  } else if (
+    input.serviceLevelId !== undefined &&
+    input.serviceLevelId !== existing.serviceLevelId
+  ) {
     const level = await resolveServiceLevel(input.serviceLevelId);
     data.serviceLevel = { connect: { id: level.id } };
   }
@@ -1259,7 +1444,7 @@ export async function updateConsignment(
   const serviceIds =
     input.additionalServiceIds === undefined
       ? null
-      : await resolveServices(input.additionalServiceIds);
+      : await resolveServices(input.additionalServiceIds, await repo.findServiceIds(id));
 
   // A moved pin voids the stored distance in the same write, so a stale figure
   // can never be billed; it is measured again just after. (A block sent
@@ -1269,24 +1454,67 @@ export async function updateConsignment(
     lat: number | null,
     lng: number | null,
   ) => sent !== undefined && ((sent.lat ?? null) !== lat || (sent.lng ?? null) !== lng);
-  const pinsMoved =
-    pinMoved(input.sender, existing.senderLat, existing.senderLng) ||
-    pinMoved(input.receiver, existing.receiverLat, existing.receiverLng);
+  const receiverMoved = pinMoved(input.receiver, existing.receiverLat, existing.receiverLng);
+  const pinsMoved = receiverMoved || pinMoved(input.sender, existing.senderLat, existing.senderLng);
   if (pinsMoved) data.billableDistanceM = null;
 
-  await repo.updateConsignmentTx({
+  const author = input.editReason ? await repo.findNoteAuthor(actor.id) : null;
+  const before = (await isStopOnPhone(existing)) ? await repo.findFullById(id) : null;
+
+  const edit = await repo.updateConsignmentTx({
     id,
     data,
     items: input.items?.map((i) => ({ id: i.id, columns: itemColumns(i) })),
+    // Replaces the whole set, including with nothing: the form sends the
+    // tick-list as it stands, so an empty array legitimately means "none left".
+    serviceIds,
+    guard: requireReason,
+    noteFor: (status, before, after) => {
+      const lines = changedLines(before, after);
+      if (lines.length === 0) return null;
+      return {
+        kind: 'NOTE',
+        body: [`Edited while ${STATUS_LABELS[status]}: ${input.editReason}`, ...lines]
+          .join('\n')
+          .slice(0, NOTE_BODY_MAX),
+        statusAtWrite: status,
+        driverIdAtWrite: before.driver?.id ?? null,
+        driverNameAtWrite: before.driver?.name ?? null,
+        authorUserId: actor.id,
+        authorName: author?.name.trim() || actor.email,
+        authorRole: author?.role ?? actor.role ?? 'operator',
+      };
+    },
   });
 
-  // Replaces the whole set, including with nothing: the form sends the
-  // tick-list as it stands, so an empty array legitimately means "none left".
-  if (serviceIds !== null) await repo.replaceServices(id, serviceIds);
-
   if (pinsMoved) void refreshBillableDistance(id);
+  if (receiverMoved) await moveStopPin(id);
 
-  return getConsignment(id);
+  const after = await repo.findFullById(id);
+  if (!after) throw AppError.notFound('Consignment not found');
+
+  // Nothing to tell anyone when the save changed nothing, once the run is over, or
+  // before it starts, unless the order is already a stop on the driver's phone.
+  const changed = edit.logged || (before !== null && changedLines(before, after).length > 0);
+  if (changed && edit.driverId && isOpen(edit.status)) {
+    void notifyJobsChanged(edit.driverId, { gained: [], updated: [after] });
+  }
+
+  return toDetail(after);
+}
+
+/** Whether an order not started yet is on its driver's phone as a stop of a route he was sent. */
+async function isStopOnPhone(order: {
+  id: string;
+  status: ConsignmentStatus;
+  driverId: string | null;
+}): Promise<boolean> {
+  if (order.status !== ConsignmentStatus.ASSIGNED || !order.driverId) return false;
+  const onSentRoute = await repo.countWhere({
+    id: order.id,
+    routeStops: { some: { route: { status: 'ACTIVE', sentAt: { not: null } } } },
+  });
+  return onSentRoute > 0 && !(await ordersNotOnPhones([order.driverId])).has(order.id);
 }
 
 /**
@@ -1351,20 +1579,4 @@ export async function listServicesForClient(clientId: string, serviceLevelId: st
       .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name))
       .map((l) => ({ id: l.id, name: l.name })),
   };
-}
-
-/** The batch counterpart of `notifyAssigned` — one message, whatever the count. */
-async function notifyAssignedBulk(driverId: string, count: number) {
-  const token = await repo.findDriverPushToken(driverId);
-  if (!token) return;
-
-  await sendPush([
-    {
-      to: token,
-      title: count === 1 ? 'New job assigned' : `${count} new jobs assigned`,
-      body: 'Open the app to see your run.',
-      // No id: the tap opens the list, because there is no single job to open.
-      data: { kind: 'tasks-assigned' },
-    },
-  ]);
 }

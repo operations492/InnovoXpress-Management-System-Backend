@@ -38,6 +38,8 @@ export class RoutingUnavailableError extends Error {
   constructor(
     message: string,
     readonly cause?: unknown,
+    /** Why, when the caller can say more than "try again". */
+    readonly reason?: 'BUDGET' | 'TIMEOUT',
   ) {
     super(message);
     this.name = 'RoutingUnavailableError';
@@ -537,13 +539,4 @@ export async function optimiseTrip(
       };
     },
   );
-}
-
-/**
- * Charge one call to today's `GOOGLE_ROUTES_DAILY_BUDGET` from outside this file —
- * the Route Optimization client (`routing.optimization.ts`) spends from the same budget.
- * Throws `RoutingUnavailableError` once the budget is spent.
- */
-export function chargeRoutingCall(): void {
-  chargeOne();
 }

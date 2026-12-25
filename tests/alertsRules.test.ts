@@ -2,6 +2,9 @@ import { describe, it, expect } from 'vitest';
 import {
   wantedAlerts,
   lateMinutesFor,
+  pickupPin,
+  placeKey,
+  waitKey,
   type OrderSnap,
   type DriverSnap,
 } from '../src/modules/alerts/alerts.rules.js';
@@ -24,8 +27,21 @@ function order(p: Partial<OrderSnap> = {}): OrderSnap {
 }
 
 function driver(p: Partial<DriverSnap> = {}): DriverSnap {
-  return { driverId: 'd1', orderIds: ['c1'], lastPositionAt: at(-1), lastTapAt: at(-30), ...p };
+  return {
+    driverId: 'd1',
+    onShift: true,
+    shiftStartedAt: null,
+    shiftEndedAt: null,
+    orderIds: ['c1'],
+    lastPositionAt: at(-1),
+    lastTapAt: at(-30),
+    ...p,
+  };
 }
+
+/** Signed out 20 minutes ago. */
+const signedOut = (p: Partial<DriverSnap> = {}) =>
+  driver({ onShift: false, shiftStartedAt: at(-300), shiftEndedAt: at(-20), ...p });
 
 const rules = (orders: OrderSnap[], drivers: DriverSnap[] = []) =>
   wantedAlerts({ orders, drivers }, NOW).map((w) => `${w.rule}:${w.severity}`);
@@ -129,6 +145,233 @@ describe('Driver location not received', () => {
     expect(w.facts.orderIds).toEqual(['c9', 'c2']);
     expect(w.dedupKey).toBe(`DRIVER_SILENT:d1:${at(-15).toISOString()}`);
   });
+
+  it('counts from the start of the shift, so signing back in is not an alarm', () => {
+    const old = { lastPositionAt: at(-900), lastTapAt: at(-901) };
+    expect(rules([], [driver({ ...old, shiftStartedAt: at(-9) })])).toEqual([]);
+    expect(rules([], [driver({ ...old, shiftStartedAt: at(-10) })])).toEqual(['DRIVER_SILENT:WARNING']);
+    // A phone that never sent anything at all is measured from there too.
+    const nothing = { lastPositionAt: null, lastTapAt: null };
+    expect(rules([], [driver({ ...nothing, shiftStartedAt: at(-20) })])).toEqual(['DRIVER_SILENT:CRITICAL']);
+    expect(rules([], [driver(nothing)])).toEqual([]);
+  });
+
+  it('is skipped while the driver is off shift', () => {
+    expect(rules([], [signedOut({ lastPositionAt: at(-900), lastTapAt: null })])).toEqual([]);
+  });
+});
+
+describe('Driver signed out', () => {
+  const job = (p: Partial<OrderSnap>) => order({ status: 'ASSIGNED', driverId: 'd1', ...p });
+  const alertsFor = (orders: OrderSnap[], drivers = [signedOut({ orderIds: [] })]) =>
+    wantedAlerts({ orders, drivers }, NOW).filter((w) => w.rule === 'DRIVER_SIGNED_OUT');
+  const severities = (orders: OrderSnap[]) => alertsFor(orders).map((w) => w.severity);
+
+  it('warns from an hour before the pickup, for a driver with only assigned jobs', () => {
+    expect(severities([job({ pickupAfter: at(61) })])).toEqual([]);
+    expect(severities([job({ pickupAfter: at(60) })])).toEqual(['WARNING']);
+  });
+
+  it('is Critical once a pickup window is open, or a job is started whatever its times', () => {
+    expect(severities([job({ pickupAfter: at(0) })])).toEqual(['CRITICAL']);
+    const later = { pickupAfter: at(500), pickupBefore: at(600), deliverBefore: at(700) };
+    expect(severities([job(later)])).toEqual([]);
+    expect(severities([job({ ...later, status: 'EN_ROUTE_TO_PICKUP' })])).toEqual(['CRITICAL']);
+  });
+
+  it('is silent for a driver on shift, and for work that has ended or is not theirs', () => {
+    expect(alertsFor([job({ pickupAfter: at(20) })], [driver({ orderIds: [] })])).toEqual([]);
+    expect(severities([job({ status: 'DELIVERED' }), job({ status: 'FAILED' }), job({ status: 'CANCELLED' })])).toEqual(
+      [],
+    );
+    expect(severities([order(), job({ driverId: 'd2' })])).toEqual([]);
+  });
+
+  it('is one alert per driver: started jobs first, the same list whatever order they are read in', () => {
+    const jobs = [
+      job({ id: 'b', pickupAfter: at(10) }),
+      job({ id: 'a', pickupAfter: at(10) }),
+      job({ id: 'z', status: 'PICKED_UP', deliverBefore: at(100) }),
+      job({ id: 'y', status: 'AT_PICKUP', deliverBefore: at(50) }),
+    ];
+    const found = alertsFor(jobs);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({
+      consignmentId: 'y',
+      driverId: 'd1',
+      dedupKey: `DRIVER_SIGNED_OUT:d1:${at(-20).toISOString()}`,
+      facts: { signedOutAt: at(-20).toISOString(), orderIds: ['y', 'z', 'a', 'b'] },
+    });
+    expect(alertsFor([...jobs].reverse())).toEqual(found);
+  });
+
+  it('dismissing one never silences the next sign-out, and a dismissed Warning still turns Critical', () => {
+    const [first] = alertsFor([job({ pickupAfter: at(20) })]);
+    const dismissed = [{ dedupKey: first.dedupKey, severity: first.severity, dismissedAt: at(-2) }];
+    expect(planSweep([first], [], dismissed, NOW).create).toEqual([]);
+
+    const again = alertsFor([job({ pickupAfter: at(20) })], [signedOut({ shiftEndedAt: at(-1) })]);
+    expect(planSweep(again, [], dismissed, NOW).create).toHaveLength(1);
+
+    const worse = alertsFor([job({ pickupAfter: at(0) })]);
+    expect(planSweep(worse, [], dismissed, NOW).create).toHaveLength(1);
+  });
+
+  it('still speaks for a driver off shift with no sign-out time on record', () => {
+    const [w] = alertsFor([job({ pickupAfter: at(20) })], [signedOut({ shiftEndedAt: null })]);
+    expect(w).toMatchObject({ dedupKey: 'DRIVER_SIGNED_OUT:d1:never', facts: { signedOutAt: null } });
+  });
+});
+
+describe('Long wait at a stop', () => {
+  const DOCK = '43.6532,-79.3832';
+  const waiting = (id: string, arrived: number, p: Partial<OrderSnap> = {}) =>
+    order({
+      id,
+      status: 'AT_PICKUP',
+      driverId: 'd1',
+      pickupAfter: at(-120),
+      pickupBefore: at(200),
+      deliverBefore: at(300),
+      arrivedAt: at(arrived),
+      place: DOCK,
+      ...p,
+    });
+  const waits = (orders: OrderSnap[], now = NOW, dismissedAt?: Date) =>
+    wantedAlerts(
+      { orders, drivers: [], waitsDismissedAt: new Map(dismissedAt && [[waitKey(orders[0])!, dismissedAt]]) },
+      now,
+    ).filter((w) => w.rule === 'LONG_WAIT');
+
+  it('warns once, 30 minutes after the first arrival, for 25 orders at one stop', () => {
+    const load = Array.from({ length: 25 }, (_, i) => waiting(`c${String(i).padStart(2, '0')}`, i === 7 ? -30 : -29));
+    const [w, ...rest] = waits(load);
+    expect(rest).toEqual([]);
+    expect(w).toMatchObject({
+      severity: 'WARNING',
+      driverId: 'd1',
+      consignmentId: 'c07',
+      dedupKey: `LONG_WAIT:d1:PICKUP:${DOCK}`,
+      facts: { stop: 'PICKUP', waitingSince: at(-30).toISOString() },
+    });
+    expect(w.facts.orderIds).toHaveLength(25);
+    expect(waits([...load].reverse())).toEqual([w]);
+    expect(waits(load, at(-1))).toEqual([]);
+  });
+
+  it('needs an arrival, and ends with the proof', () => {
+    expect(waits([waiting('a', -40, { arrivedAt: null })])).toEqual([]);
+    expect(waits([waiting('a', -40, { status: 'PICKED_UP' })])).toEqual([]);
+  });
+
+  it('is separate per driver, per stop and per leg', () => {
+    const found = waits([
+      waiting('a', -40),
+      waiting('b', -40, { place: '43.7000,-79.4000' }),
+      waiting('c', -40, { status: 'AT_DELIVERY' }),
+      waiting('d', -40, { driverId: 'd2' }),
+    ]);
+    expect(found).toHaveLength(4);
+    expect(found.map((w) => w.facts.stop)).toEqual(['PICKUP', 'PICKUP', 'DELIVERY', 'PICKUP']);
+  });
+
+  it('a place is a pin to about 10 m; an order without a pin is its own place', () => {
+    expect(placeKey('x', 43.65321, -79.38319)).toBe(DOCK);
+    expect(placeKey('x', null, -79.4)).toBe('x');
+  });
+
+  it('signing some of the orders keeps the same alert, quietly', () => {
+    const [w] = waits([waiting('a', -40), waiting('b', -39)]);
+    const open: OpenAlertRow[] = [
+      {
+        id: 'A',
+        rule: w.rule,
+        severity: w.severity,
+        status: 'OPEN',
+        dedupKey: w.dedupKey,
+        consignmentId: 'a',
+        notifiedAt: at(-10),
+        claimedAt: null,
+        snoozedUntil: null,
+        facts: w.facts,
+      },
+    ];
+    const plan = planSweep(waits([waiting('b', -39)]), open, [], NOW);
+    expect(plan).toMatchObject({ create: [], resolve: [], escalate: [], wake: [] });
+    expect(plan.refresh).toEqual([
+      { id: 'A', facts: { stop: 'PICKUP', waitingSince: at(-39).toISOString(), orderIds: ['b'] } },
+    ]);
+    expect(planSweep([], open, [], NOW).resolve).toEqual([{ id: 'A', resolution: 'AUTO' }]);
+  });
+
+  it('a dismissal holds for this load, not for the next one at the same dock', () => {
+    const load = [waiting('a', -40), waiting('b', -39)];
+    expect(waits(load, NOW, at(-5))).toEqual([]);
+    expect(waits(load, at(500), at(-5))).toEqual([]);
+
+    const [next] = waits([waiting('q', 200)], at(240), at(-5));
+    expect(next.dedupKey).toBe(waits(load)[0].dedupKey);
+  });
+
+  it('an order left behind and dismissed is out of the next alert at that dock, and does not keep it open', () => {
+    const behind = waiting('old', -900);
+    // The new load has not waited long enough to speak for itself yet.
+    expect(waits([behind, waiting('new', -29)], NOW, at(-600))).toEqual([]);
+    const [w] = waits([behind, waiting('new', -30)], NOW, at(-600));
+    expect(w).toMatchObject({
+      consignmentId: 'new',
+      facts: { waitingSince: at(-30).toISOString(), orderIds: ['new'] },
+    });
+    // The new load is signed.
+    expect(waits([behind], NOW, at(-600))).toEqual([]);
+  });
+
+  describe('another load while the alert of an earlier one is still open', () => {
+    const behind = waiting('old', -900);
+    const openRow = (p: Partial<OpenAlertRow> = {}): OpenAlertRow => {
+      const [w] = waits([behind]);
+      return {
+        id: 'A',
+        rule: w.rule,
+        severity: w.severity,
+        status: 'OPEN',
+        dedupKey: w.dedupKey,
+        consignmentId: 'old',
+        notifiedAt: at(-870),
+        claimedAt: null,
+        snoozedUntil: null,
+        facts: w.facts,
+        ...p,
+      };
+    };
+    const wakes = (row: OpenAlertRow, arrived: number) =>
+      planSweep(waits([behind, waiting('new', arrived)]), [row], [], NOW).wake;
+
+    it('is announced again once that load has waited 30 minutes too, claimed or not', () => {
+      const claimed = openRow({ status: 'CLAIMED', claimedAt: at(-860) });
+      for (const row of [openRow(), claimed]) {
+        expect(wakes(row, -29)).toEqual([]);
+        expect(wakes(row, -30)).toEqual(['A']);
+      }
+    });
+
+    it('is not when it was announced or taken on after that load arrived, or is snoozed', () => {
+      expect(wakes(openRow({ notifiedAt: at(-20) }), -30)).toEqual([]);
+      expect(wakes(openRow({ status: 'CLAIMED', claimedAt: at(-20) }), -30)).toEqual([]);
+      expect(wakes(openRow({ status: 'SNOOZED', snoozedUntil: at(5) }), -30)).toEqual([]);
+    });
+  });
+
+  it('a route collects around its start in one stop, wherever the pins were placed', () => {
+    const start = { lat: 43.6532, lng: -79.3832 };
+    const near = { lat: 43.6541, lng: -79.3832 }; // 100 m
+    const far = { lat: 43.6632, lng: -79.3832 }; // 1.1 km
+    const none = { lat: null, lng: null };
+    expect(pickupPin(near, start)).toEqual(start);
+    expect(pickupPin(none, start)).toEqual(start);
+    expect(pickupPin(far, start)).toEqual(far);
+    expect(pickupPin(near, undefined)).toEqual(near);
+  });
 });
 
 describe('lateMinutesFor', () => {
@@ -149,6 +392,8 @@ describe('planSweep', () => {
     status: 'OPEN',
     dedupKey: want[0].dedupKey,
     consignmentId: 'c1',
+    notifiedAt: at(-1),
+    claimedAt: null,
     snoozedUntil: null,
     facts: {},
     ...p,
@@ -164,6 +409,24 @@ describe('planSweep', () => {
     expect(planSweep(want, [row({ severity: 'WARNING' })], [], NOW).escalate).toEqual([
       { id: 'a1', severity: 'CRITICAL' },
     ]);
+  });
+
+  it('lowers a Critical that is only a Warning now, quietly', () => {
+    const warning = wantedAlerts({ orders: [order({ pickupAfter: at(20) })], drivers: [] }, NOW);
+    const open = row({ dedupKey: warning[0].dedupKey });
+    expect(planSweep(warning, [open], [], NOW)).toEqual({
+      create: [],
+      escalate: [],
+      wake: [],
+      refresh: [{ id: 'a1', facts: {}, severity: 'WARNING' }],
+      resolve: [],
+    });
+    // Unless that Warning was dismissed before it got worse: then it is quiet again.
+    const dismissed = [{ dedupKey: open.dedupKey, severity: 'WARNING' as const }];
+    expect(planSweep(warning, [open], dismissed, NOW)).toMatchObject({
+      refresh: [],
+      resolve: [{ id: 'a1', resolution: 'AUTO' }],
+    });
   });
 
   it('wakes a snooze that ran out while the problem holds, not one still running', () => {

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { Priority, TaskType } from '@prisma/client';
-import { MAX_BULK_ASSIGN } from './bulkAssign.schema.js';
+import { MAX_BULK_ASSIGN, MAX_ROUTE_BATCH } from './bulkAssign.schema.js';
+import { fixSchema } from './driver.schema.js';
 
 /**
  * Every object here is `.strict()`: unknown keys are a 400, not a silent drop.
@@ -9,7 +10,18 @@ import { MAX_BULK_ASSIGN } from './bulkAssign.schema.js';
  * status change, receive 200, and have nothing happen.
  */
 
-const trimmed = (max: number) => z.string().trim().max(max);
+/**
+ * A NUL is the one character Postgres refuses, and an old system's export can hold one.
+ * Refused here it is that row's fault only: an import looks all its rows up in one query.
+ */
+const trimmed = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .refine((text) => !text.includes('\0'), {
+      message: 'Has a hidden character that cannot be saved. Clear it and type it again',
+    });
 
 /**
  * Address text is deliberately unvalidated beyond a length bound.
@@ -171,6 +183,12 @@ export const updateConsignmentSchema = z
     generalNote: trimmed(2000).nullable().optional(),
     /** Omit to leave items untouched; supply to replace the set by id. */
     items: z.array(itemSchema).min(1).optional(),
+    /**
+     * Why an order that has already started is being changed. Optional here
+     * because only the service knows the order's status: it demands one from
+     * EN_ROUTE_TO_PICKUP on, and ignores it before that.
+     */
+    editReason: trimmed(500).min(3, 'Say why this order is being changed').optional(),
   })
   .strict();
 
@@ -242,17 +260,21 @@ export type BulkUnassignInput = z.infer<typeof bulkUnassignSchema>;
  * Bulk status change — one manual step for many orders at once (a route run:
  * "Start route", "Arrived at pickup", "Start deliveries"). The SAME status enum
  * and note rule as `changeStatusSchema`, taken from its shape so the two can never
- * drift: PICKED_UP and DELIVERED stay unreachable here too. Same bound as the
- * other bulk endpoints.
+ * drift: PICKED_UP and DELIVERED stay unreachable here too.
+ *
+ * `occurredAt` and `fix` say when and where the driver tapped, for a step the phone
+ * sends once it has signal. Absent on every app before 1.2.0: the step is then taken now.
  */
 export const statusBulkSchema = z
   .object({
     consignmentIds: z
       .array(z.string().min(1))
       .min(1, 'Select at least one order')
-      .max(MAX_BULK_ASSIGN, `At most ${MAX_BULK_ASSIGN} orders at a time`),
+      .max(MAX_ROUTE_BATCH, `At most ${MAX_ROUTE_BATCH} orders at a time`),
     status: changeStatusSchema.shape.status,
     note: changeStatusSchema.shape.note,
+    occurredAt: z.coerce.date().optional(),
+    fix: fixSchema.optional(),
   })
   .strict();
 
@@ -263,7 +285,8 @@ export type StatusBulkInput = z.infer<typeof statusBulkSchema>;
  * uploaded in the console). Each row is deliberately `unknown` here: the
  * service validates rows one by one against `createConsignmentSchema`, so one
  * bad row is reported against its index instead of 400-ing the whole batch.
- * 200 rows keeps the request well inside the 1 MB JSON body limit.
+ * 200 rows keeps the request well inside the 1 MB JSON body limit; it bounds one
+ * request, not one file, which the console sends in parts.
  */
 export const MAX_IMPORT_ROWS = 200;
 
@@ -273,7 +296,42 @@ export const importConsignmentsSchema = z
       .array(z.unknown())
       .min(1, 'Add at least one row')
       .max(MAX_IMPORT_ROWS, `At most ${MAX_IMPORT_ROWS} rows at a time`),
+    /**
+     * One random id per row, in the order of `rows`, kept by the console for every
+     * retry: a row whose key already made an order is answered with that order.
+     * Optional, because a console opened before this existed sends none.
+     */
+    keys: z.array(z.string().trim().min(8).max(100)).optional(),
+  })
+  .strict()
+  .refine((v) => !v.keys || (v.keys.length === v.rows.length && new Set(v.keys).size === v.keys.length), {
+    message: 'Send one different key per row',
+    path: ['keys'],
+  });
+
+export type ImportConsignmentsInput = z.infer<typeof importConsignmentsSchema>;
+
+/**
+ * Delivery pins the console found after the orders were created. Province and
+ * postcode come from the same lookup and fill only what the sheet left empty: the
+ * postcode decides the price zone.
+ */
+export const pinsBulkSchema = z
+  .object({
+    pins: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1),
+            pin,
+            province: trimmed(80).optional(),
+            postcode: trimmed(20).optional(),
+          })
+          .strict(),
+      )
+      .min(1, 'Send at least one pin')
+      .max(MAX_IMPORT_ROWS, `At most ${MAX_IMPORT_ROWS} pins at a time`),
   })
   .strict();
 
-export type ImportConsignmentsInput = z.infer<typeof importConsignmentsSchema>;
+export type PinsBulkInput = z.infer<typeof pinsBulkSchema>;

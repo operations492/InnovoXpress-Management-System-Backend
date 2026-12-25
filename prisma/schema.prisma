@@ -14,10 +14,10 @@ datasource db {
 // Enums
 // ---------------------------------------------------------------------------
 
-/// The operational lifecycle. Forward-only, linear.
+/// The operational lifecycle. For a driver it is forward-only and linear, and
 /// PICKED_UP and DELIVERED are reachable ONLY by uploading a proof of delivery —
-/// see src/constants/statusFlow.ts. Exception states (CANCELLED / FAILED) are a
-/// deliberate omission and can be appended later without a breaking change.
+/// see src/constants/statusFlow.ts. An operator can set any status, with a
+/// reason (POST /api/consignments/override-status).
 enum ConsignmentStatus {
   UNASSIGNED // logged, no driver yet
   ASSIGNED // driver attached, run not started
@@ -27,6 +27,8 @@ enum ConsignmentStatus {
   EN_ROUTE_TO_DELIVERY // driver moving to the receiver
   AT_DELIVERY // driver arrived at the receiver
   DELIVERED // delivery proof captured — terminal
+  FAILED // closed off without a delivery; set by an operator only
+  CANCELLED // called off by the customer; set by an operator only
 }
 
 enum PodLeg {
@@ -390,10 +392,9 @@ model User {
   /// exactly right for a browser-only operator.
   pushToken String?
 
-  /// A driver's app password, sealed (AES-256-GCM, src/utils/secretBox.ts) so an
-  /// admin can read it back on the Drivers page; the key is only in the server's
-  /// environment. Null for staff, and for drivers whose password predates this.
-  /// Added by prisma/sql/driverAppPassword.sql.
+  /// No longer used: nothing reads or writes it. It held a sealed copy of a
+  /// driver's app password, emptied by prisma/sql/clearDriverPasswords.sql. The
+  /// column stays so that `prisma db push` has nothing to drop.
   appPasswordEnc String?
 
   /// Where this person's profile photo sits in the private `avatars` bucket —
@@ -448,8 +449,8 @@ model Consignment {
   client   Client @relation(fields: [clientId], references: [id], onDelete: Restrict)
 
   /// Restrict (not SetNull): the consignments_driver_status_agree CHECK constraint
-  /// requires driverId to be non-null for every non-UNASSIGNED order, so silently
-  /// nulling a driver would corrupt in-flight work.
+  /// requires driverId to be non-null for every open order except UNASSIGNED, so
+  /// silently nulling a driver would corrupt in-flight work.
   driverId String?
   driver   Driver? @relation(fields: [driverId], references: [id], onDelete: Restrict)
 
@@ -512,6 +513,10 @@ model Consignment {
   /// prisma/sql/billableDistance.sql.
   billableDistanceM Int?
 
+  /// Barcodes an edit took off this order once it had a driver: they are still on
+  /// the parcel, so a scan of one still matches. Added by proofHistory.sql.
+  formerScanCodes String[] @default([])
+
   // --- scheduling ---
   /// Four planning windows, all REQUIRED and all ordered by CHECK constraints:
   /// pickupBefore >= pickupAfter, deliverBefore >= deliverAfter, and
@@ -532,6 +537,11 @@ model Consignment {
   generalNote         String?
   createdByUserId     String?
   lastUpdatedByUserId String?
+
+  /// Retry key of an imported row: a random id the console makes when it reads the
+  /// file, one per row, so a block sent twice creates its orders once. Null for
+  /// every other order, and never returned by the API. Added by bulkOrders.sql.
+  importKey String? @unique
 
   /// DEPRECATED — superseded by the `documents` relation (`OrderDocument`), which
   /// can carry two kinds of document and say which stop each applies to. Nothing
@@ -562,6 +572,8 @@ model Consignment {
   /// Ops Log: internal notes (operators/admins only). Back-relation only;
   /// never part of the consignment detail or any driver payload.
   opsNotes       ConsignmentNote[]
+  /// Chat with the driver, created when somebody first opens it.
+  chat           ChatConversation?
 
   @@unique([clientId, clientReference])
   @@index([clientId, status])
@@ -610,8 +622,9 @@ model Item {
 // Proof of delivery  (schema only in Feature 1 — endpoints land with Feature 3)
 // ---------------------------------------------------------------------------
 
-/// One row per leg. Files live in Supabase Storage under deterministic paths;
-/// only the object paths are stored here.
+/// One CURRENT row per leg (supersededAt null), plus the ones a correction
+/// replaced, which are kept. Files live in Supabase Storage; only the object
+/// paths are stored here.
 model ProofOfDelivery {
   id            String      @id @default(cuid())
   consignmentId String
@@ -644,9 +657,10 @@ model ProofOfDelivery {
   /// column were never counted.
   itemCount Int?
 
-  /// Where the driver's phone was, copied from `driver_positions` inside the
-  /// capture transaction. The app sends no coordinate — this is the position it
-  /// has been reporting all shift anyway.
+  /// Where the driver's phone was: the position it sends with a proof taken
+  /// without signal (app 1.2.0), else a copy of `driver_positions` made inside
+  /// the capture transaction. Empty for a late proof that brings no position: by
+  /// then the live one is from somewhere else.
   ///
   /// Snapshotted rather than joined, because nothing can answer this later: the
   /// live row is overwritten within seconds, and no GPS history is kept.
@@ -680,12 +694,31 @@ model ProofOfDelivery {
   /// (CHECKs in routeRun.sql).
   scanMethod String?
   /// Shared by every proof captured in one batch pickup — one signature and one
-  /// photo for many orders, each still with its own row and its own copy of the
-  /// files. The partial index on it lives in routeRun.sql only.
+  /// photo for many orders, each still with its own row. The files are stored once
+  /// and shared by those rows. The partial index on it lives in routeRun.sql only.
   batchId    String? @db.Uuid
 
-  @@unique([consignmentId, leg])
+  /// Null = the current proof for this leg. Set when an operator moved the order
+  /// back, or when the proof arrived after dispatch had changed the order. The
+  /// "one current per leg" partial unique index lives in proofHistory.sql, which
+  /// Prisma cannot express, so read with `supersededAt: null`, never by leg alone.
+  supersededAt     DateTime?
+  supersededReason String?
+
+  /// Null for a proof sent while its stop was open, or sent later with the time it
+  /// was taken. 'HISTORY' for one that arrived after dispatch had moved the order and
+  /// was never the proof of the stop; 'COUNTED' for one that is, but was sent without
+  /// its time (an app from before 1.2.0). No waiting is charged for either. Values
+  /// checked in proofHistory.sql.
+  lateAs String?
+
+  /// For a 'HISTORY' proof: the phone said when it was signed. If dispatch brings it
+  /// back it is then an ordinary proof (`lateAs` null) and its waiting is charged.
+  lateTimeKnown Boolean @default(false)
+
+  @@unique([consignmentId, leg, idempotencyKey])
   @@index([consignmentId])
+  @@index([capturedAt])
   @@map("proofs_of_delivery")
 }
 
@@ -710,6 +743,10 @@ model TrackingEvent {
   actorUserId String?
   actorEmail  String?
   note        String?
+
+  /// An operator set this step by hand (proofHistory.sql). Such a step is not a
+  /// tap by the driver, and is never shown to them.
+  isOverride Boolean @default(false)
 
   recordedAt DateTime @default(now())
 
@@ -743,6 +780,7 @@ model OrderCounter {
 enum ChatConversationType {
   DIRECT
   SPACE
+  ORDER
 }
 
 enum ChatMemberRole {
@@ -755,7 +793,8 @@ enum ChatMessageType {
   SYSTEM
 }
 
-/// One chat thread: either a 1:1 DIRECT message or a named SPACE.
+/// One chat thread: a 1:1 DIRECT message, a named SPACE, or the thread inside
+/// one consignment (ORDER).
 model ChatConversation {
   id   String               @id @default(cuid())
   type ChatConversationType
@@ -769,6 +808,15 @@ model ChatConversation {
   /// treats NULLs as distinct, so unlimited spaces coexist while any pair of
   /// people can only ever have one DM.
   directKey String? @unique
+
+  /// ORDER only, and one thread per order. Its one ChatMember is the driver who
+  /// holds the order now; any operator may read and write without being a member.
+  consignmentId String?      @unique
+  consignment   Consignment? @relation(fields: [consignmentId], references: [id], onDelete: Cascade)
+
+  /// ORDER only: how far the operators have read, shared by all of them. NULL
+  /// means "never opened".
+  opsLastReadAt DateTime?
 
   createdById   String
   lastMessageAt DateTime?
@@ -869,12 +917,19 @@ model Route {
   driverId String
   driver   Driver @relation(fields: [driverId], references: [id], onDelete: Cascade)
 
-  /// Superseded rather than deleted: last week's plan is still worth being able
-  /// to look at. A partial unique index enforces one ACTIVE route per driver.
+  /// A driver may have several ACTIVE routes. One closes by itself: COMPLETED when
+  /// every stop on it is delivered, SUPERSEDED when it is cancelled or has no stops
+  /// left. Never deleted: last week's plan is still worth being able to look at.
   status  RouteStatus @default(ACTIVE)
   /// Optimistic concurrency. Two dispatchers reordering one driver's route must
   /// not silently overwrite each other — the second gets a 409.
   version Int         @default(1)
+
+  /// 1, 2, 3... for this driver on `routeDate`. Never reused, so cancelling Route 2
+  /// leaves Route 3 as Route 3. Null only on a route from before multiRoute.sql.
+  routeNo   Int?
+  /// The business calendar day the route was made.
+  routeDate DateTime? @db.Date
 
   /// Where the driver collects everything. Mandatory: a run has to start somewhere.
   startLat   Float
@@ -891,6 +946,9 @@ model Route {
   /// ends up doubling back and stops trusting the app.
   sequenceSource SequenceSource @default(OPTIMISED)
   optimisedAt    DateTime?
+  /// How the order is chosen: meet the Deliver before times first (true), or only the
+  /// least driving time (false).
+  meetDeadlines  Boolean        @default(false)
 
   /// Totals of the last calculation (see calculatedVersion).
   plannedDistanceM Float?
@@ -912,6 +970,9 @@ model Route {
   sentAt      DateTime?
   sentById    String?
   sentVersion Int?
+  /// The first Send. `sentAt` moves on every Resend, so it cannot say which route a
+  /// phone has been working on. Applied by multiRoute.sql.
+  firstSentAt DateTime?
   /// `[{consignmentId,lat,lng}]` in the order last sent.
   sentStops   Json?
   /// `[[lat,lng],...]` road line as it stood when last sent — the
@@ -925,6 +986,7 @@ model Route {
   stops RouteStop[]
 
   @@unique([driverId, clientKey])
+  @@unique([driverId, routeDate, routeNo])
   @@index([driverId, status])
   @@map("routes")
 }
@@ -958,6 +1020,7 @@ model RouteStop {
 enum RouteStatus {
   ACTIVE
   SUPERSEDED
+  COMPLETED
 }
 
 enum SequenceSource {
@@ -1056,7 +1119,11 @@ model OrderDocumentSignature {
   /// Null on signatures captured before the name was asked for.
   signerName String?
 
-  @@unique([documentId, leg])
+  /// Null = the current signature for this leg. Archived together with the
+  /// proof of the same stop, with the same timestamp. The "one current per leg"
+  /// partial unique index lives in proofHistory.sql.
+  supersededAt DateTime?
+
   @@index([documentId])
   @@map("order_document_signatures")
 }
@@ -1837,7 +1904,8 @@ model PriceLog {
 /// resolved by the checker; claimed, snoozed or dismissed by operators.
 model Alert {
   id             String       @id @default(cuid())
-  /// NEEDS_DRIVER | NOT_STARTED | LATE_PICKUP | LATE_DELIVERY | DRIVER_SILENT
+  /// NEEDS_DRIVER | NOT_STARTED | LATE_PICKUP | LATE_DELIVERY | DRIVER_SILENT |
+  /// DRIVER_SIGNED_OUT | LONG_WAIT
   rule           String
   /// WARNING | CRITICAL
   severity       String

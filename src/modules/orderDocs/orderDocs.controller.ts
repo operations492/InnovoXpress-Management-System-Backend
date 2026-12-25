@@ -30,10 +30,14 @@ function legOf(req: Request): PodLeg {
  * Who is signing. A driver signing their own stop is the normal case; an
  * operator signing on the phone's behalf happens when paperwork is faxed back to
  * the office, so both ids are recorded and either may be null.
+ *
+ * The role decides, not the link: a driver promoted to operator keeps their
+ * `driverId`, and must not be taken for a driver who no longer has the order.
  */
 function actorOf(req: Request) {
   if (!req.user) throw AppError.unauthorized();
-  return { userId: req.user.id, driverId: req.user.driverId ?? null };
+  const { id, role, driverId } = req.user;
+  return { userId: id, driverId: role === 'driver' ? driverId : null };
 }
 
 function send(res: Response, body: unknown) {
@@ -59,6 +63,7 @@ export const remove = asyncHandler(async (req, res) => {
 });
 
 export const sign = asyncHandler(async (req, res) => {
+  const { signerName, occurredAt } = req.body as DocSignBody;
   send(
     res,
     await service.sign(
@@ -67,7 +72,8 @@ export const sign = asyncHandler(async (req, res) => {
       legOf(req),
       req.file,
       actorOf(req),
-      (req.body as DocSignBody).signerName,
+      signerName,
+      occurredAt,
     ),
   );
 });

@@ -1,28 +1,36 @@
+import { randomUUID } from 'node:crypto';
 import type { PodLeg } from '@prisma/client';
 import { POD_BUCKET, supabase } from '../../config/supabase.js';
 import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
 
 /**
- * Object paths are DETERMINISTIC: pod/{consignmentId}/{LEG}/photo.{ext}
+ * A NEW name on every call: pod/{folder}/{LEG}/photo-{random}.{ext}
  *
- * Not a random name per attempt. This is the decision that keeps storage clean:
- * a failed or abandoned upload leaves at most two stale objects per leg, which
- * the next successful attempt overwrites. With random names, every retry would
- * leave permanent garbage nobody can attribute to anything.
+ * The folder is the consignment's id, or `batch-{batchId}` for the one photo and
+ * signature many orders share. Always these two levels: the seed's clean-up walks them.
  *
- * The cost is that paths are guessable — which is precisely why the bucket is
- * private and reads go through short-lived signed URLs.
+ * A stop can have more than one proof: the current one, and those a correction
+ * replaced. With one fixed name per stop the second capture would overwrite the
+ * photo of the first, and the history would show the wrong picture.
+ *
+ * The cost is that an upload whose row was never written must be removed by the
+ * caller, because no later attempt will land on the same name.
  */
 export function objectPath(
-  consignmentId: string,
+  folder: string,
   leg: PodLeg,
   kind: 'photo' | 'signature',
   ext: string,
 ): string {
-  return `${consignmentId}/${leg}/${kind}.${ext}`;
+  return `${folder}/${leg}/${kind}-${randomUUID()}.${ext}`;
 }
 
+/**
+ * A failure here is the storage's, never the file's: the bytes were checked before.
+ * So it is a 503, which says "try again". On a 400 the phone gives up and deletes
+ * the only copy of the proof.
+ */
 export async function uploadObject(
   path: string,
   body: Buffer,
@@ -30,11 +38,16 @@ export async function uploadObject(
 ): Promise<void> {
   const { error } = await supabase.storage.from(POD_BUCKET).upload(path, body, {
     contentType,
-    upsert: true,
+    // Names are unique, so a clash would be a bug; never write over evidence.
+    upsert: false,
   });
 
   if (error) {
-    throw AppError.badRequest(`Could not store the proof file: ${error.message}`);
+    throw new AppError(
+      503,
+      'STORAGE_UNAVAILABLE',
+      `Could not store the proof file: ${error.message}`,
+    );
   }
 }
 

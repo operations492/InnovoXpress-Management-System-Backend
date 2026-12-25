@@ -55,10 +55,14 @@ export const BOLD = 'Helvetica-Bold';
  * The Innovo logo (the same file as the console's), read once at start-up.
  * Three levels up is backend/ both from src/modules/documents (tsx) and from
  * dist/modules/documents (production), which is where assets/ lives.
+ *
+ * Text, not a Buffer: pdfkit stores an image given as text once per document, and a Buffer
+ * again on every page. On the labels of a large route that was most of the file.
  */
-const LOGO: Buffer | null = (() => {
+const LOGO: string | null = (() => {
   try {
-    return readFileSync(fileURLToPath(new URL('../../../assets/logo.png', import.meta.url)));
+    const file = fileURLToPath(new URL('../../../assets/logo.png', import.meta.url));
+    return `data:image/png;base64,${readFileSync(file, 'base64')}`;
   } catch {
     return null;
   }

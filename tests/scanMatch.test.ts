@@ -5,7 +5,9 @@ import {
   matchScan,
   pieceCount,
   pieceCode,
+  retiredScanCodes,
   type ScanKeys,
+  type ScannableOrder,
 } from '../src/utils/scanMatch.js';
 import {
   pieceCount as renderPieceCount,
@@ -67,6 +69,28 @@ describe('matchScan', () => {
     expect(matchScan('DZ-99812', KEYS)).toEqual({ via: 'CLIENT_REF', piece: null });
   });
 
+  // Plan, Problem 7: labels can be printed with the External ID.
+  it('matches a piece label printed with the client reference as PIECE', () => {
+    expect(matchScan('DZ-99812-001', KEYS)).toEqual({ via: 'PIECE', piece: 1 });
+    expect(matchScan(' dz-99812-003 ', KEYS)).toEqual({ via: 'PIECE', piece: 3 });
+  });
+
+  it('holds those labels to the same piece numbers as ours', () => {
+    expect(matchScan('DZ-99812-000', KEYS)).toBeNull();
+    expect(matchScan('DZ-99812-004', KEYS)).toBeNull();
+    expect(matchScan('DZ-99812-02', KEYS)).toBeNull();
+    expect(matchScan('DZ-99812-0002', KEYS)).toBeNull();
+    expect(matchScan('DZ-99812-', KEYS)).toBeNull();
+  });
+
+  it('prefers the bare reference of one order over a piece of it', () => {
+    // An External ID that itself ends like a piece number.
+    const keys: ScanKeys = { ...KEYS, clientReference: 'PO-1001-002' };
+    expect(matchScan('PO-1001-002', keys)).toEqual({ via: 'CLIENT_REF', piece: null });
+    expect(matchScan('PO-1001-002-001', keys)).toEqual({ via: 'PIECE', piece: 1 });
+    expect(matchScan('PO-1001-001', keys)).toBeNull();
+  });
+
   it('ignores a client reference equal to the order number (it is ORDER)', () => {
     const keys: ScanKeys = { ...KEYS, clientReference: 'drz-20261215-0007' };
     expect(matchScan('DRZ-20261215-0007', keys)).toEqual({ via: 'ORDER', piece: null });
@@ -123,6 +147,35 @@ describe('pieceCount', () => {
   it('caps at 100', () => {
     expect(pieceCount({ items: [{ qty: 100 }] })).toBe(100);
     expect(pieceCount({ items: [{ qty: 80 }, { qty: 70 }] })).toBe(100);
+  });
+});
+
+describe('retiredScanCodes', () => {
+  const order = (over: Partial<ScannableOrder> = {}): ScannableOrder => ({
+    orderNo: 'DRZ-20261215-0007',
+    clientReference: 'PO-1',
+    formerScanCodes: [],
+    items: [{ barcode: 'SKU-A1', qty: 2 }],
+    ...over,
+  });
+
+  it('keeps every code of a parcel labelled with an External ID that was changed', () => {
+    expect(retiredScanCodes(order(), order({ clientReference: 'PO-2' }))).toEqual([
+      'PO-1',
+      'PO-1-001',
+      'PO-1-002',
+    ]);
+  });
+
+  it('keeps the piece codes a smaller quantity takes away, in both numbers', () => {
+    const after = order({ items: [{ barcode: 'SKU-A1', qty: 1 }] });
+    expect(retiredScanCodes(order(), after)).toEqual(['DRZ-20261215-0007-002', 'PO-1-002']);
+  });
+
+  it('adds nothing when no code went away, or for an order without an External ID', () => {
+    expect(retiredScanCodes(order(), order())).toEqual([]);
+    const none = order({ clientReference: null });
+    expect(retiredScanCodes(none, order({ clientReference: 'PO-2' }))).toEqual([]);
   });
 });
 

@@ -38,33 +38,36 @@ Everything below is real and shipped. Nothing here is a plan.
 
 | Area | What exists |
 |---|---|
-| Orders | Create, list, read, edit (while not yet moving), change client, change service level, keyed item editing |
-| Assignment | Assign, swap, unassign (`ASSIGNED` only), bulk assign and bulk unassign (`POST /unassign-bulk`) with partial success; off-shift drivers refused; the previous driver gets a `task-removed` push (grouped per driver in bulk) and the order auto-drops from their planned route |
-| Lifecycle | Eight states, forward only; the two "goods changed hands" states reachable only by uploading proof |
-| Proof of delivery | Photo + signature per leg, magic-byte checked, in private Supabase Storage, idempotent retries, admin replace |
+| Orders | Create, list, read, edit (at any status; a started order needs `editReason`), change client, change service level, keyed item editing |
+| Assignment | Assign, swap, unassign (`ASSIGNED` only), bulk assign and bulk unassign (`POST /unassign-bulk`) with partial success, up to 500 orders, each bulk call one transaction with a fixed number of statements; off-shift drivers refused; the previous driver gets a `task-removed` push (grouped per driver in bulk) and the order auto-drops from their planned route |
+| Lifecycle | Eight steps, forward only for a driver; the two "goods changed hands" steps reachable for them only by uploading proof. Plus `FAILED` and `CANCELLED` |
+| Change status | An operator sets any of the ten statuses on 1–200 orders, with a reason (`POST /api/consignments/override-status`, partial success). Proofs that no longer count are archived, never deleted. README §4.5 |
+| Proof of delivery | Photo + signature per leg, magic-byte checked, in private Supabase Storage, idempotent retries, admin replace, earlier proofs kept (`supersededAt`), a late proof from an offline phone always accepted (README §4.6) |
 | Release letter | Optional document per order (PDF or image), uploaded by operators, readable by the assigned driver on a signed link |
-| POD coordinates | Every proof keeps the driver's live position and its device fix time, snapshotted at capture — the phone sends nothing new |
-| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded, with the pickup and delivery proof (signature, name, time) printed at fixed spots once captured; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request |
+| POD coordinates | Every proof keeps where it was taken and the device's time of that position: what app 1.2.0 sends with a proof made without signal, else the driver's live position, snapshotted at capture |
+| Working without signal | App 1.2.0 sends steps, proofs and document signatures later, with `occurredAt` and `fix` (`utils/lateTap.ts`): the tap's own time is recorded and its wait billed, a repeat is `alreadyDone`, and what dispatch took back since goes to history. Without `occurredAt` nothing is different. README §4.6, §4.18 |
+| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded, with the pickup and delivery proof (signature, name, time) printed at fixed spots once captured; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request. `LABELS_USE_EXTERNAL_ID` (default `false`) puts an order's External ID in the bars and as the large number; ours when it is over 28 characters, not plain ASCII, or on another open order. Switch on only when every driver has app 1.1.0 |
 | Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
 | GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
-| Planned routes | One active plan per driver; sequence and line saved, reads never call Google (`POST /:id/recalculate` redraws); reorder with optimistic locking; optimise preview; ordered one-way (no End → local NN + 2-opt picks the last stop, then one Google call with `fixedEnd`), toll-free and traffic-aware; drop pins within 15 m merge into one stop and > 25 merged stops is a 400 before any Google call; remove one stop; Draft → **Sent** (`POST /:id/send`, again to **Resend** after changes) with driver pushes; driver reads the last-sent order from `GET /api/routes/me`; unassigned or swapped orders auto-drop. Console **Assign & route** bulk-assigns, then routes |
+| Planned routes | **Several numbered routes per driver per day** (Route 1, 2, 3…; a number is never reused; an order is on one unfinished route at most). **Assign & route is one step** (`POST /api/routes/plan`: assign and route together or nothing, moves from other drivers or routes only when named in `moveIds`, a double click makes one route); add to an existing route; **Cancel route** (`DELETE /:id`: orders unassigned, or cancelled with a reason). No stop limit; planned by Google Route Optimization with "deliver before" as a soft deadline (`meetDeadlines`), late stops named in the answer. Sequence and line saved, reads never call Google. Draft → **Sent**, **Resend** after changes; orders of an unsent route are hidden from the phone. Closes itself as `COMPLETED`. New app reads `GET /mine` (all), older ones `GET /me` (one). README §4.10 |
 | Chat | Direct messages and spaces, attachments, keyset paging, read markers, per-user Realtime inbox, rate limit |
-| Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`) with a generated email (`{code}@DRIVER_LOGIN_DOMAIN`) and password; the password is kept AES-GCM sealed (`users.appPasswordEnc`, `utils/secretBox.ts`) so admins can read it back or generate a new one |
+| Order chat | One thread per order between dispatch and whoever drives it (`POST /api/consignments/:id/chat`, then the ordinary chat routes; type `ORDER`). The driver side follows the order, a new driver sees only what came after him, a closed order cannot be written to (409 `CHAT_CLOSED`), operators share one read mark, `chatUnread` on the lists. `ORDER_CHAT_ENABLED` (default `false`) switches both sides; on only when every driver has app 1.2.0. README §4.11 |
+| Users | Admin-only staff accounts on Supabase Auth. A driver and their app login are created together from the Drivers page (`POST /api/users/drivers`, operator+) with the email and password the operator types; `POST /api/users/drivers/:id/password` (operator+) sets a new one, creates a missing login, and refuses (403) an account whose role is not `driver`. Passwords live only in Supabase: nobody can read one back, and `users.appPasswordEnc` is unused. README §4.13 |
 | Service levels | Admin-managed list ("5 Ton Truck", "Expedite" …) referenced by orders |
 | Clients | Admin-only list (reads included) with a stored address, under Finance → Clients in the console (the console no longer prefills an order’s sender from it); operators may only search by phone and quick-create a customer from the quote window or the consignment form (generated code, no reserved name). **No walk-in**: every order and quote belongs to an existing, active customer (`clientId` required, 400 otherwise) |
 | Rate cards | Admin-only, like zone lists and invoices (§5). Shared price books: a card links to any number of customers (`rate_card_clients`), **one active card per customer per date**; a card may have no customers or no zone list yet; one seeded **Generic** card prices any job the customer's own card cannot; a `revision` bumped on every price change lets an invoice line say `cardChanged`; per-job rate terms (free km, $/km, free min, $/min) typed on invoice lines |
 | Quotes | Estimates from the customer's rate card, else the Generic card (Quick quote, order Quoted price tab, read-only tab in the order view); overrides need a reason; versions, locked from `EN_ROUTE_TO_PICKUP`; an invoice prices a quoted job from the quote; admin-only card/quoted switch per price row; immutable `price_log`; Finance → Quotes reports (admin-only; quoting itself is operator+) |
 | Discounts | One discount % (0–100, 2 dp) off the **total, after tax**, never a single row (`utils/discount.ts`). On a quote: operator-set with a reason, in `price_log`, locks with the quote. On an invoice: admin-only `PATCH { discountPct }` until approved; `grandTotal` is the amount payable. A quote's discount is not carried into the invoice |
-| Operator alerts (Phase 1) | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
-| Ops Log | Signed, timestamped, append-only internal notes per order (Note, Customer contact, Exception, Cancellation) at `/api/consignments/:id/notes`, operator+ only (drivers 403); resolve / withdraw ("Reinstate") / retract with a reason, nothing else; a standing customer cancellation refuses assignment (409 `CANCELLATION_ON_FILE`) and is skipped by the alerts sweep, without changing the status; list rows carry an `opsLog` summary and filter by `opsFlag` |
-| Route run | A driver works a Sent route from the app: bulk manual steps (`POST /api/consignments/status-bulk`, no role gate, a driver only for their own orders, partial success); load scan of our piece label / docket / the External ID / an item Reference (`utils/scanMatch.ts`, typed codes recorded `KEYED`); **one** signature + photo picks up every scanned order (`POST /api/consignments/pickup-batch`, `Idempotency-Key` required — each order still gets its own proof row and its own files, `batchId` shared); scan-to-deliver sends `scanCode` / `scanMethod` with the ordinary capture (409 `SCAN_MISMATCH`); `GET /api/consignments/labels.pdf?ids=` prints a route's labels in sequence; `/routes/me` gains the frozen `line`, `progress.pickedUp`, and per stop `pickupMode`, `sender`, `pieces`, `clientReference`, `itemCodes`. README §4.18 |
-| Excel import | Many orders from one spreadsheet: `POST /api/consignments/import` (operator+, `{ rows }` strict, 1–`MAX_IMPORT_ROWS` = 200), each row an ordinary create body validated one by one with `createConsignmentSchema` (a bad row never 400s the batch) and run sequentially through the ordinary `createConsignment` (order numbers follow row order; a duplicate External ID later in the file is caught); partial success like bulk assign (`created[]` / `failed[]` by 0-based row `index`, nothing rolls back); billable distance measured afterwards one order at a time (`opts.measureDistance: false`, then `refreshBillableDistances`). The console reads the file (SheetJS), auto-matches columns (`importFields.ts`) and geocodes each address with TomTom one at a time — still no server-side geocoding; an unpinned row is still created. README §4.19 |
+| Operator alerts | Needs a driver, Driver hasn't started, Late for pickup / delivery, Driver location not received, Driver signed out, Long wait at stop; completed pickups and deliveries (read from today's proofs) and unread order chats at `/api/alerts/updates`; 30 s sweep in the API process; claim / snooze / dismiss-with-reason; `ops:alerts` invalidations; alert events in Task History |
+| Ops Log | Signed, timestamped, append-only internal notes per order (Note, Customer contact, Exception, Cancellation) at `/api/consignments/:id/notes`, operator+ only (drivers 403); resolve / withdraw ("Reinstate") / retract with a reason, nothing else; a standing customer cancellation refuses assignment (409 `CANCELLATION_ON_FILE`) and is skipped by the alerts sweep; it also sets the order `CANCELLED`, and "Reinstate" reopens it; list rows carry an `opsLog` summary and filter by `opsFlag` |
+| Route run | A driver works a Sent route from the app: bulk manual steps (`POST /api/consignments/status-bulk`, no role gate, a driver only for their own orders, partial success); load scan of our piece label / docket / the External ID / an item Reference (`utils/scanMatch.ts`, typed codes recorded `KEYED`); **one** signature + photo picks up every scanned order (`POST /api/consignments/pickup-batch`, `Idempotency-Key` required — each order gets its own proof row, the files are stored once and shared, `batchId` shared); both bulk calls take up to 1,000 orders in one transaction; scan-to-deliver sends `scanCode` / `scanMethod` with the ordinary capture (409 `SCAN_MISMATCH`); `GET /api/consignments/labels.pdf?routeId=` prints a route's labels in sequence (`?ids=` for up to 95 chosen orders); the phone's route has the frozen `line`, `progress.pickedUp`, and per stop `pickupMode`, `sender`, `pieces`, `clientReference`, `itemCodes`. README §4.18 |
+| Excel import | Many orders from one spreadsheet: `POST /api/consignments/import` (operator+, `{ rows, keys? }` strict, 1–`MAX_IMPORT_ROWS` = 200 a request; the console sends 1,000 rows a file in requests of 100), each row an ordinary create body validated one by one (a bad row never 400s the batch), the good ones saved **together** in a fixed number of statements, and one by one only if that block is refused; order numbers follow row order, a duplicate External ID later in the file is caught; partial success (`created[]` / `failed[]` by 0-based row `index`). A row's key is stored (`importKey`), so sending rows again never makes an order twice. Billable distance measured afterwards, one order at a time. `POST /pins-bulk` brings the delivery pins found after creating and never replaces one. The console reads the file (SheetJS), auto-matches columns (`importFields.ts`), takes times and service level per row from optional columns and looks up addresses with TomTom — still no server-side geocoding; an unpinned row is still created. README §4.19 |
 | Reference | One call that fills every console dropdown |
 
-Not built, on purpose: no `CANCELLED` or `FAILED` status, no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
-no server-side geocoding, no push notifications. The frontend's finance pages are on the real API.
+Not built, on purpose: no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
+no server-side geocoding. The frontend's finance pages are on the real API.
 
 Printing grew out of a spike and is now real: `src/modules/documents/` serves
 `GET /api/consignments/:id/label.pdf` and `.../docket.pdf` with `pdfkit` and `bwip-js`. The original
@@ -85,18 +88,23 @@ uploads · `@supabase/supabase-js` for Storage and the Auth admin API · Vitest 
 database triggers). It is **not** used as PostgREST and **not** used for row-level authorization of
 application data — that lives in Express.
 
-**Google Routes** is the routing engine, reached with `GOOGLE_ROUTES_API_KEY`. It replaced self-hosted
+**Two Google products do the routing.** **Google Route Optimization** (`routing.optimization.ts`, a service
+account in `GOOGLE_APPLICATION_CREDENTIALS`) plans routes: order, road line, km, time and arrivals. It has
+no stop limit; Google charges per stop, so `ROUTE_OPTIMIZATION_DAILY_STOPS` (10,000 per business day) is
+its own stop valve. Everything else below is **Google Routes**.
+
+**Google Routes** ranks drivers and measures distances, reached with `GOOGLE_ROUTES_API_KEY`. It replaced self-hosted
 OSRM, so there is no local server and no map extract to maintain — and, unlike OSRM, it is **traffic
 aware**, which is why `meta.trafficAware` is now true. When it is unreachable, throttled, or the day's
 `GOOGLE_ROUTES_DAILY_BUDGET` is spent, every routing feature **degrades and says so** rather than
-failing, except creating a planned route, which returns 503 because there is no honest order to save.
+failing. Planning a route is the exception: when Route Optimization is unavailable it returns 503 and saves
+nothing, because there is no honest order to save.
 
 **It is metered, and that changes two things.** Every call is billed, and billed again per field
 requested via `X-Goog-FieldMask` — so `routing.google.ts` asks for the narrowest field set per question,
 caches answers behind a TTL (geometry for an hour, the driver matrix for a minute), shares in-flight
-duplicate requests, and refuses to spend past a daily call budget. It also moves at most
-`GOOGLE_ROUTES_MAX_WAYPOINTS` (**25**) intermediate stops where OSRM managed 100, so a planned route now
-caps at 25 drops rather than 95.
+duplicate requests, and refuses to spend past a daily call budget. Its 25-waypoint limit
+(`GOOGLE_ROUTES_MAX_WAYPOINTS`) does not touch planned routes any more.
 
 **No migrations directory.** Schema changes are `npm run db:push` (Prisma) followed by
 `npm run db:constraints`, which applies the hand-written SQL in `prisma/sql/` in a fixed order. See §7.
@@ -112,7 +120,8 @@ UNASSIGNED ──assign──► ASSIGNED ──manual──► EN_ROUTE_TO_PICK
 DELIVERED ◄──PROOF── AT_DELIVERY ◄──manual── EN_ROUTE_TO_DELIVERY ◄──manual── PICKED_UP
 ```
 
-Eight states, forward only. `src/constants/statusFlow.ts` is the single definition: every edge declares
+Eight steps, forward only **for a driver**; an operator may set any status by hand, with a reason, plus
+`FAILED` and `CANCELLED`, which are outside the path. `src/constants/statusFlow.ts` is the single definition: every edge declares
 **which mechanism** may traverse it — `ASSIGNMENT` (attach or detach a driver), `MANUAL` (the four
 travelling/arrived steps), or `POD` (uploading proof).
 
@@ -124,13 +133,17 @@ travelling/arrived steps), or `POD` (uploading proof).
   `ARRIVAL_TOO_FAR` / `ARRIVAL_NO_FIX` / `ARRIVAL_NO_PIN` (checked after the 409 transition gate).
   Operators and admins are never fenced — dispatch is the backup — and the tracking-event note
   records either `Arrived 120 m from pickup (±15 m GPS)` or `Marked by dispatch — driver was … away`.
-  The pure rule is `arrivalVerdict` in `src/utils/geo.ts`.
-- `PICKED_UP` and `DELIVERED` happen only inside the proof-upload transaction, so the status and the
-  stored proof can never disagree.
-- An order is **editable** only while `UNASSIGNED` or `ASSIGNED`. Once it has physically moved it is
-  operational history and `PUT` returns 409.
-- A database CHECK enforces `driverId IS NULL` **if and only if** `status = 'UNASSIGNED'`. "Assigned with
-  no driver" and "unassigned with a driver" are unrepresentable.
+  The pure rule is `arrivalVerdict` in `src/utils/geo.ts`. An Arrived sent later (`status-bulk` with
+  `occurredAt`) is judged at the time of the tap, by the `fix` the phone sent with it.
+- A driver reaches `PICKED_UP` and `DELIVERED` only inside the proof-upload transaction. An operator can
+  set them without one, so **a Delivered order may have no proof**.
+- **A stop has one current proof** (`supersededAt IS NULL`) and any number of archived ones. Every query
+  on `proofs_of_delivery` or `document_signatures` must say which it means.
+- **Editing** works at any status; past `ASSIGNED` it needs `editReason` and writes an Ops Log note.
+- Use `isOpen` / `isClosedOff` / `isBeforeStart` / `isQuoteOpen`, not `!== 'DELIVERED'`. A driver gets 403
+  on a `FAILED` or `CANCELLED` order: installed apps do not know those two.
+- A database CHECK enforces `driverId IS NULL` **if and only if** `status = 'UNASSIGNED'`, except for
+  `FAILED` / `CANCELLED`, which keep the driver they had or have none.
 
 ---
 
@@ -158,7 +171,8 @@ Confusing these is the usual source of security bugs here.
 file-wide `router.use(authenticate, requireMinRole('admin'))` per router; an operator gets 403.
 `GET /api/clients` and `GET /api/clients/:id` are admin too (client writes always were), with only
 `GET /api/clients/search` and `POST /api/clients/quick` left operator for the Quick quote and the
-consignment form. `/api/users` was already admin. Operators keep `/api/quotes` and
+consignment form. `/api/users` is admin too, except adding a driver and setting a driver's password.
+Operators keep `/api/quotes` and
 `/api/consignments/:id/quotes` (overrides with reasons, every change in quote versions and the immutable
 `price_log`), all of `/api/consignments/*` incl. `/services/:clientId` and `/distance`, `/api/reference`,
 GET reads of `/api/service-levels`, `/api/freight-items` and `/api/additional-services`, and drivers,
@@ -182,7 +196,7 @@ in `users.service`. `public.users` is a **profile** keyed by the same uuid holdi
 - `onShift` — clocked in, driver-set from the phone. `shiftStartedAt` / `shiftEndedAt` are the window of
   the current or last shift; `shiftEndedAt` is null exactly while a shift is open. There is **no** nightly
   auto clock-off (removed on purpose): a shift ends only when the driver clocks off or is deactivated.
-- Having a login — admin-set, once.
+- Having a login — operator-set, with the driver.
 
 **Assignment refuses an off-shift driver with a 409** (`assignDriver`, bulk assign, route creation). The
 console greying them out is presentation; the service is the enforcement. **Removing a driver means
@@ -206,10 +220,21 @@ routes → controller → service → repository → Prisma
 **Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · drivers · locations · map
 · pod · quotes · reference · documents · routes · routing · serviceLevels · users`.
 
-- **`routing`** owns the Google Routes client (`routing.google.ts`) and nothing else talks to the provider except
-  `routes`, which imports that client. Its two endpoints live under `/api/consignments/:id/...` because the
-  question is about an order.
-- **`routes`** owns planned runs at `/api/routes`.
+- **`routing`** owns both Google clients, `routing.google.ts` (ranking, distances) and
+  `routing.optimization.ts` (planned routes, used by `routes` only). Its two endpoints live under
+  `/api/consignments/:id/...` because the question is about an order.
+- **`routes`** owns planned runs at `/api/routes`. `routes.service` plans, reads, edits and sends one route;
+  `routes.dispatch.{service,repository}` do Assign & route and Cancel route, the actions that change orders
+  and a route in one transaction. Never import `routes.dispatch.*` from `consignments`: that is a circle.
+- **Lock order, everywhere: the driver's row, orders by id, routes by id, the order's chat** (`lockDriverTx`,
+  `lockOrdersTx`, `lockRoutesTx`, `syncOrderChatDriversTx`), and what was read before the locks is read again
+  under them. Another order can deadlock two operators working on the same driver. Lock orders with
+  `FOR NO KEY UPDATE` as `lockOrdersTx` does: `FOR UPDATE` deadlocks with an invoice being given the same orders.
+- **Any code that writes `consignments.driverId` calls `syncOrderChatDriversTx` in the same transaction**
+  (`chat.order.repository`), or a driver keeps reading the chat of an order that is no longer his. It is given
+  each order with the driver it had **before**; `changeStatusManyTx` does not call it for you.
+- **`chat.order.*`** is the chat inside an order; everything else in `chat` is as it was. Opening is mounted at
+  `/api/consignments/:id/chat`, **before** `/api/consignments`.
 - **`pod`** is mounted under `/api/consignments/:id/pod` with `mergeParams`.
 - **`locations`** has no routes file; its handlers are mounted by `drivers.routes.ts`.
 - **`quotes`** has three routers: `/api/quotes`, `/api/quote-reports`, and `/api/consignments/:id/quotes`
@@ -221,23 +246,30 @@ routes → controller → service → repository → Prisma
   **before** `/api/consignments`, operator+ on every route. `consignmentNotes.rules.ts` is pure (standing
   cancellation, open action, `can.*`, DTOs). The consignments module reads `consignment_notes` through
   its own repository (`findStandingCancellation`, `findOpsLogRows`) rather than importing the module.
-- **`alerts`** reads consignments, `driver_positions`, `tracking_events` and — only to skip orders with a
-  standing cancellation — `consignment_notes` through its own repository (read-only) and writes only
-  its three tables. `alerts.rules.ts` and `alerts.evaluate.ts` are pure;
+- **`alerts`** reads consignments, `drivers`, `driver_positions`, `tracking_events`, active `routes` with their
+  stops, today's proofs, the order chats and — only to skip orders with a standing cancellation —
+  `consignment_notes` through its own repository (read-only) and writes only its three tables.
+  `alerts.rules.ts`, `alerts.evaluate.ts` and `alerts.updates.ts` are pure;
   `alerts.checker.ts` is the 30 s sweep, **started from `server.ts` only** so importing the app in a
   test never starts a timer. No existing service calls into it.
 
 Cross-module imports that exist and are tolerated: `locations.service → drivers.repository`,
-`routes.service → routing.google`, `users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
+`users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
 order's billable distance is measured once, when it is logged),
 `documents.service → pod.storage` (the POD report embeds proof files; a second Supabase download
 helper aimed at the same bucket would be worse), `consignments.repository` has its own
 `findDriverById`, `signatureTemplates.service → orderDocs.storage` (template samples live in the order-docs
 bucket), `orderDocs.service → signatureTemplates.service` (`fieldsFor` / `templateSummary`: where a
-customer's signature boxes go on a signed copy). Do not add more.
-helper aimed at the same bucket would be worse), `consignments.service → routes.service`
-(`dropStopsForOrders`, so an unassigned or swapped order leaves its old driver's plan),
-`consignments.repository` has its own `findDriverById`. Do not add more.
+customer's signature boxes go on a signed copy). For routes: `consignments.service`,
+`consignments.override.service` and `pod.service → routes.service` (`dropStopsForOrders`, so an order that
+changed leaves its route; `moveStopPin`; `hiddenFromDriver`), `driverWork.service → routes.service`
+(`hiddenFromDriver`), `routes.repository` and `routes.dispatch.* → consignments` (locks, `assign.rules`,
+`notify`), `map.repository → consignments.repository` (`orderRouteSelect`), `pod.repository →
+consignments.repository` (`lockOrdersTx`, `changeStatusManyTx`). For an order's chat:
+`consignments.repository` and `consignments.override.repository → chat.order.repository`
+(`syncOrderChatDriversTx`; that file must not import them back), `consignments.service` and
+`driverWork.service → chat.order.service` (`chatUnreadOf`), `chat.order.service → routes.service`
+(`hiddenFromDriver`). `alerts.rules → routes.plan` (`pickupModeFor`, pure). Do not add more.
 
 **Request pipeline** (`src/app.ts`): CORS allowlist from `CORS_ORIGINS` (open in test) → JSON body limit
 1 MB → `GET /health` (runs `SELECT 1`) → the nine routers → `notFound` → `errorHandler`. Every error leaves
@@ -296,8 +328,11 @@ logged.
   times and price.
   Charged once if `pickupAfter` **or** `deliverBefore` falls after hours.
 - **Waiting is pickup + delivery combined**, free minutes taken off once per job (60 + 40 = 100, 50
-  free → 50 charged). A stop's wait runs from the newest "arrived" event to that stop's proof
-  (`pickedUpAt` / `deliveredAt` as fallback) — `waitsOf` in `pricing.service.ts`.
+  free → 50 charged). A stop's wait runs from the last "arrived" event at or before that stop's
+  current proof to the proof (`utils/stopWait.ts`, `waitsOf`). No proof, or one that came late without its
+  time (`lateAs`) → 0 minutes with a note; one that came late **with** its time is billed like any other,
+  also when dispatch brings it back from history (`lateTimeKnown`);
+  `pickedUpAt` / `deliveredAt` never stand in for it.
   `invoice_lines.waitMinutes` is the combined figure, `freeWaitMinutes` the allowance. There is no
   wait basis any more.
 - **Quotes are estimates and never touch the card.** A quote prices a job from the customer's rate card,
@@ -341,25 +376,37 @@ logged.
   GPS trail (`driver_locations`, `GET /:id/trail`, `LOCATION_RETENTION_DAYS`, `HISTORY_MIN_MOVE_M`,
   the prune job) was removed as unused: where a driver went can no longer be replayed. (Answering
   "where now" from that history once made liveness depend on movement — a parked courier vanished.)
-  `reset_driver_shifts()` takes its last fix from `driver_positions`, and the POD coordinate snapshot
-  is copied from the same live row, so neither lost anything.
-- **A planned route is a plan.** It records an intended visiting order and gates nothing. **The line
-  is saved and reads never call Google** (`routes.calculatedVersion` / `calculatedAt` / `plannedLine`,
-  `routeLine.sql`): only create, `POST /:id/recalculate { version }` (409 stale, 503 engine down) and a
-  reorder with `recalculate: true` (the optimise Apply) draw it. Once `version` moves past
-  `calculatedVersion` — a reorder, a × remove, an auto-drop — the read shows straight segments,
-  `accurate: false` and the last calculated km/time. **The computer suggests, the operator decides**:
-  optimise is a preview until the operator saves the order. **Auto-drop**: after any unassign or driver
-  swap, `routes.service.dropStopsForOrders` takes the stop off the old driver's ACTIVE route (renumber,
-  `version` +1, SUPERSEDED if empty; no push, no Google call, never throws).
-  A route is a **Draft** until sent (`routes.sentAt` / `sentById` / `sentVersion`, `routeDispatch.sql`;
-  old routes read as Draft). **Resending is manual**: reorders and removals push nothing; `POST /:id/send`
-  stores the `sentStops` snapshot and pushes `route-assigned` the first time, `route-updated` on a
-  resend. The driver reads only the last sent order via `GET /api/routes/me` (`requireDriver`, mounted
-  before the operator gate; no Google call because the phone polls it): the snapshot minus orders no
-  longer assigned to them, renumbered, `version = sentVersion`. Sending still enforces no order on the
-  server.
-- **Realtime is an invalidation, never data.** `dispatch:tasks` carries `{ id, op }` only. Realtime caches
+  `reset_driver_shifts()` takes its last fix from `driver_positions`, and a proof without a position of its
+  own copies the same live row, so neither lost anything.
+- **A planned route is a plan.** It records an intended visiting order and gates nothing (README §4.10).
+  A driver has several, each `routeNo` + `routeDate`; the number is taken under the driver's lock and never
+  given out again, a cancelled one included. **Work by route id, never by driver**: "the driver's route" no
+  longer means anything. `ACTIVE` is unfinished (any day), `COMPLETED` closes itself, `SUPERSEDED` was
+  cancelled or is empty.
+  **Nothing is half saved**: Google is asked before the transaction, then driver, orders and routes are
+  locked and checked again; a change meanwhile is a 409 (`ORDERS_CHANGED`, `ROUTE_CHANGED`) and saves
+  nothing. An order taken from another driver, or moved between routes after it was started, begins again at
+  `ASSIGNED`, or the old wait would be billed. A collected parcel never moves this way; that is a correction
+  with a reason (`override-status`).
+  **The line is saved and reads never call Google** (`calculatedVersion` / `calculatedAt` / `plannedLine`):
+  only plan, `POST /:id/recalculate { version }` and a reorder with `recalculate: true` (the optimise Apply)
+  draw it. Once `version` moves past `calculatedVersion` the read shows straight segments, `accurate: false`
+  and the last calculated km/time. **The computer suggests, the operator decides**: optimise is a preview.
+  **What the phone has** is the `sentStops` copy of the last Send, `version = sentVersion`, less orders that
+  are no longer his. An operator's edit (reorder, ×, Add) changes only the plan until **Resend**. When the
+  *order* goes (unassigned, swapped, failed, cancelled, moved to another route), its stop leaves the plan
+  and the copy at once (`dropStopsForOrders`, never throws, no Google call) and `sentVersion` keeps up, so
+  no Resend is needed. **Orders of an unsent route are hidden** from `/drivers/me/consignments`
+  (`hiddenFromDriver`) while they are still `ASSIGNED`. An app older than 1.1.0 shows one route: `GET /me`
+  gives it the same one (work under way first, then begun, then Sent first) until its work is done, and the
+  orders of the others wait.
+- **One operator action sends a driver at most one message**, a route message names the route's number, and
+  he is never told about work his phone did not list; when an action puts such work on his phone (× on an
+  unsent route), he is. A new action that touches both orders and a route must
+  send one push itself, not call two functions that each send one.
+- **Realtime is an invalidation, never data.** `dispatch:tasks` carries `{ id, op }`, plus `ids` when one
+  statement changed several orders (`bulkOrders.sql`: one message per **statement**, not per row), under
+  `map.task.changed`, or `order.chat.changed` for an order's chat. Order ids and nothing else. Realtime caches
   channel authorization for the life of a socket, so nothing worth stealing may ever ride a shared topic.
   The one exception is `dispatch:drivers`, which carries the full position because a refetch per ping
   would be slower than polling; it never carries anything about a consignment. Chat uses per-user topics
@@ -371,26 +418,35 @@ logged.
 - **Alerts are conditions, not messages.** One open alert per situation (partial unique index on
   `alerts."dedupKey"` where not resolved); the key includes the deadline and driver, so editing an
   order's times or reassigning it is a new situation. Silence is measured on **server receive time**
-  (`driver_positions.updatedAt`), never the phone's `recordedAt`. There is **no age cut-off**: an
-  order stuck for days alerts (an abandoned one is silenced by dismissing it with a reason, since
-  there is no CANCELLED status, or by a standing cancellation in the Ops Log, which the sweep skips).
+  (`driver_positions.updatedAt`), never the phone's `recordedAt`; a tap counts from when it was made, also
+  one sent later. A long wait is keyed on driver and stop, so its dismissal covers the orders that had
+  arrived by then, never the next load. There is **no age cut-off**: an
+  order stuck for days alerts (an abandoned one is silenced by dismissing it with a reason, or by
+  setting it Failed or Cancelled: the sweep reads open orders only).
   `ops:alerts` carries `{id, op}` only.
   The alert tables have no FKs to consignments/drivers on purpose: seed and test cleanup clear those.
-- **The Ops Log is append-only and never changes a status** (`consignment_notes`, README §4.17). A
+- **The Ops Log is append-only, and a cancellation moves the order** (`consignment_notes`, README §4.17):
+  writing one sets `CANCELLED`, Reinstate reopens it, each in one transaction with the note. A
   BEFORE UPDATE trigger allows only filling a close-out group (resolved / withdrawn / retracted) from
   all-null to all-set; the FK cascades on delete only because seed and test cleanup delete orders. A
   **standing cancellation** (CANCELLATION, not withdrawn, not retracted; one per order by a partial
-  unique index) makes `commitAssignment` refuse every assign — single, swap, bulk `failed[]` — with
-  409 `CANCELLATION_ON_FILE`; unassign stays allowed, and withdrawing it ("Reinstate") lifts the
-  guard. Drivers get 403 on every notes route; `GET /api/consignments/:id` never carries notes.
+  unique index) makes `assignRefusal` refuse every assign — single, swap, bulk `failed[]` — with
+  409 `CANCELLATION_ON_FILE` (Assign & route: `ORDERS_CHANGED`); a `CANCELLED` order cannot be unassigned either, and withdrawing it
+  ("Reinstate") lifts the guard. Drivers get 403 on every notes route; `GET /api/consignments/:id` never carries notes.
 - **A route run changes no rule, only how many orders one tap reaches** (README §4.18).
-  `status-bulk` and `pickup-batch` call the ordinary `changeStatus` / `captureProof` once per order and
-  report `failed[]` rather than rolling back — never one transaction across orders. A batch pickup is N
-  proof rows, each with its own copy of the files, sharing a `batchId` derived from the
-  `Idempotency-Key`; waiting is still billed per order, and the sequence still gates nothing. A scan
-  matches the order number, a piece label `{orderNo}-NNN` (`pieceCount` / `pieceCode` now live in
+  `status-bulk` and `pickup-batch` judge every order by the ordinary single-order rules, report refusals in
+  `failed[]`, and write those that pass in **one transaction** (up to 1,000 orders). An outage is a 5xx that
+  saves nothing, never a `failed[]` entry: **the phone deletes a proof it finds in `failed[]`**. A repeat
+  answers what the first send did, so a proof kept only as history is in `savedToHistory` again. With
+  `occurredAt` a step that is done already, or that dispatch took back since, is `alreadyDone`, never a
+  refusal: the phone's queue must get past it to the proof behind it. A batch
+  pickup is N proof rows sharing a `batchId` derived from the `Idempotency-Key` and **one** stored photo and
+  signature (`batch-{batchId}/PICKUP/`), so never delete a proof's files without checking who else points at
+  them (`removeUnreferenced`). Waiting is still billed per order, and the sequence still gates nothing. A scan
+  matches the order number, a piece label `{orderNo}-NNN` or `{External ID}-NNN` (`pieceCount` / `pieceCode` live in
   `utils/scanMatch.ts`), the `clientReference` or an item `barcode` — **a client's own barcode only
-  matches if it was saved as the External ID or an item Reference**. A driver naming an order that is
+  matches if it was saved as the External ID or an item Reference**. A code an edit takes off an order that has a
+  driver still matches (`formerScanCodes`): it is on the parcel. A driver naming an order that is
   missing or not theirs gets `FORBIDDEN` with `orderNo: null` for both, so ids cannot be probed.
 
 ---
@@ -415,10 +471,12 @@ logged.
   `prisma/seedGta.ts` (200 unassigned deliveries around Mississauga, `GTA-` prefix) and
   `prisma/seedBuildings.ts` (72 orders at 58 real GTA buildings geocoded to the building, `BLD-` prefix,
   with pickups, assignments and service levels). `npm run seed` deletes both.
-- **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `constraints.sql → chat.sql →
+- **SQL files run in a fixed order** via `prisma/applyConstraints.ts`: `orderStatuses.sql →
+  orderChatType.sql → constraints.sql → chat.sql →
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
   ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
-  → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql`
+  → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql
+  → multiRoute.sql → bulkOrders.sql`
   (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone; `routeRun.sql` is additive — POD
   `scanCode` / `scanMethod` / `batchId`, `routes.sentLine`). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
@@ -429,6 +487,15 @@ logged.
   customer and its orders were deleted; README §4.12). `dropDriverLocations.sql` drops the removed
   GPS trail table `driver_locations` and is **opt-in** the same way: only `npm run db:dropTrail`
   runs it, after the backend that no longer writes the trail is deployed.
+  **Run `db:constraints` before deploying this backend** (it reads the columns of `proofHistory.sql`,
+  `multiRoute.sql`, `bulkOrders.sql` and `chat.sql`) and once more after it, to number a route the old backend made in between. **Before
+  that, Send or cancel every unsent route**: its orders disappear from the phones. Then run
+  the opt-in `npm run db:backfillCancelled` once, after it is live. So too `npm run
+  db:clearDriverPasswords` (`clearDriverPasswords.sql`: empties the unused `users.appPasswordEnc`), once the
+  old backend has stopped, because that one still writes copies. **SQL, backend, console, phone app, in that
+  order, and no going back to an older backend once app 1.2.0 is out**: it answers `occurredAt` with a 400,
+  which a phone takes as final. And only one version of the backend may run the alerts checker on a database
+  (README "Operator alerts", Deploy).
   **Invoice pricing now queries `quotes`, so `quotes.sql` must be applied before deploying this
   backend** — without it every invoice price fails, quoted or not. The same goes for the additive
   `discounts.sql` (quote and invoice `discountPct` / `discountAmount`). `ratingV2.sql` swaps
@@ -457,11 +524,11 @@ logged.
   `pg` client that compares floats it read back needs the same.
 - **RLS is enabled with no policies on every application table, deliberately.** Supabase publishes
   `public` tables through PostgREST with a public key; this locks that door. The backend connects as
-  `postgres`, which bypasses RLS. The only policies are three SELECT policies on `realtime.messages`
-  (chat inbox, dispatch tasks, dispatch drivers). Linter notices about "RLS enabled, no policy" are the
+  `postgres`, which bypasses RLS. The only policies are four SELECT policies on `realtime.messages`
+  (chat inbox, dispatch tasks, dispatch drivers, ops alerts). Linter notices about "RLS enabled, no policy" are the
   intended state.
-- **All four storage buckets must stay private.** POD object paths are deterministic and guessable; chat
-  and driver-document paths are random. Reads go through short-lived signed URLs minted by the API.
+- **All four storage buckets must stay private.** Every object path has a random part, and
+  a proof never overwrites an earlier one. Reads go through short-lived signed URLs minted by the API.
 - **Never trust `Content-Type` on uploads** — magic bytes decide (`utils/imageSniff.ts`): PNG, JPEG, WebP.
 - **GeoJSON output is `lon,lat`; Leaflet wants `lat,lng`.** The flip happens once, in
   `routing.google.ts`. The client asks Google for `GEO_JSON_LINESTRING` rather than its default encoded
@@ -481,6 +548,11 @@ logged.
   it. `src/schemas/auth.schema.ts` still defines an unused `loginSchema`.
 - `/api/drivers/roster`, `/api/drivers/session`, `ALLOW_DRIVER_SELF_SELECT` (the password-free driver
   sign-in). `super_admin` role.
+- Generated or readable driver passwords: `GET /api/users/drivers/:id/credentials`, `utils/secretBox.ts`,
+  `utils/driverLogin.ts`, `DRIVER_LOGIN_DOMAIN`, `DRIVER_PASSWORD_KEY`.
+- One active route per driver: `routes_one_active_per_driver`, `DELETE /api/routes/driver/:driverId`,
+  `{ route }` from `GET /api/routes/driver/:driverId` (now `{ routes, nextRouteNo }`), and the stop limits
+  `ROUTE_MAX_STOPS` and `MAX_ROUTE_STOPS`. The console no longer assigns first and routes second.
 - `prisma/seedNust.ts` and the `NST-` prefix (replaced by `seedGta.ts`).
 - The GPS trail: `GET /api/drivers/:id/trail`, writes to `driver_locations` (the table itself goes with
   the opt-in `npm run db:dropTrail`), `LOCATION_RETENTION_DAYS`, `HISTORY_MIN_MOVE_M`, and the
@@ -505,7 +577,7 @@ logged.
 - Consignment items are real and match the API exactly. The console no longer shows fields or controls
   with no backend (COD, fee, team, building, bulk edit, order delete, toast-only buttons were removed);
   additional services on an order are real and persist to `consignment_services`.
-- Service Levels is the one finance-area page on the real API (`/api/service-levels`).
+- Every finance page is on the real API.
 - The dispatch map derives everything from one `/api/map/pins` payload; view rules live in
   `features/map/state/mapView.ts` with no React import.
 

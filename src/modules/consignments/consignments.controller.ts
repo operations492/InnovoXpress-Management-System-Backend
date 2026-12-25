@@ -2,12 +2,16 @@ import type { Request } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
 import { AppError } from '../../utils/httpError.js';
+import { isClosedOff } from '../../constants/statusFlow.js';
 import type {
   ListConsignmentsQuery,
   ServicesForClientQuery,
 } from '../../schemas/query.schema.js';
 import * as service from './consignments.service.js';
+import { overrideStatus as overrideStatusOf } from './consignments.override.service.js';
 import { previewBillableDistance } from './consignments.distance.js';
+
+type OrderDetail = Awaited<ReturnType<typeof service.getConsignment>>;
 
 function actorOf(req: Request): service.Actor {
   if (!req.user) throw AppError.unauthorized();
@@ -24,7 +28,21 @@ function idOf(req: Request): string {
 }
 
 /**
- * Strip the operators' internal note before an order reaches a driver.
+ * A step dispatch set by hand, or one in or out of Failed / Cancelled.
+ *
+ * The first carries the operator's reason, which is written for the office; the
+ * second names a status the installed apps have never heard of.
+ */
+function hiddenFromDriver(event: OrderDetail['timeline'][number]): boolean {
+  return (
+    event.isOverride ||
+    isClosedOff(event.toStatus) ||
+    (event.fromStatus !== null && isClosedOff(event.fromStatus))
+  );
+}
+
+/**
+ * Strip what is meant for the office before an order reaches a driver.
  *
  * `generalNote` is "Operator notes" in the console — written for the
  * operations team, not the person at the door. The assigned driver can reach
@@ -32,12 +50,18 @@ function idOf(req: Request): string {
  * redaction happens at the edge rather than trusting every app build to not
  * render it: a field that is sent can be read off the network by anyone.
  *
- * Pickup and drop notes are untouched — those are written FOR the driver.
+ * Pickup and drop notes are untouched — those are written FOR the driver. The
+ * invoice an order is on is finance's business, and corrections by dispatch are
+ * left out of the timeline (see `hiddenFromDriver`).
  */
-function forViewer(req: Request, dto: object): object {
+function forViewer(req: Request, dto: OrderDetail): object {
   if (req.user?.role !== 'driver') return dto;
-  const copy: Record<string, unknown> = { ...dto };
+  const copy: Record<string, unknown> = {
+    ...dto,
+    timeline: dto.timeline.filter((event) => !hiddenFromDriver(event)),
+  };
   delete copy.generalNote;
+  delete copy.invoiceNumber;
   return copy;
 }
 
@@ -52,7 +76,8 @@ export const list = asyncHandler(async (req, res) => {
 });
 
 export const getOne = asyncHandler(async (req, res) => {
-  res.status(200).json(forViewer(req, await service.getConsignment(idOf(req))));
+  const driverId = req.user?.role === 'driver' ? req.user.driverId : null;
+  res.status(200).json(forViewer(req, await service.viewConsignment(idOf(req), driverId)));
 });
 
 export const update = asyncHandler(async (req, res) => {
@@ -77,9 +102,19 @@ export const unassignBulk = asyncHandler(async (req, res) => {
   res.status(200).json(await service.unassignDriverBulk(req.body, actorOf(req)));
 });
 
+export const overrideStatus = asyncHandler(async (req, res) => {
+  // 200 for the same reason as assignBulk: partial success is a body to read.
+  res.status(200).json(await overrideStatusOf(req.body, actorOf(req)));
+});
+
 export const importConsignments = asyncHandler(async (req, res) => {
   // 200 for the same reason as assignBulk: some rows failing is a body to read.
-  res.status(200).json(await service.importConsignments(req.body.rows, actorOf(req)));
+  const { rows, keys } = req.body;
+  res.status(200).json(await service.importConsignments(rows, actorOf(req), keys));
+});
+
+export const pinsBulk = asyncHandler(async (req, res) => {
+  res.status(200).json(await service.fillReceiverPins(req.body, actorOf(req)));
 });
 
 export const statusBulk = asyncHandler(async (req, res) => {

@@ -1,6 +1,9 @@
-import { ConsignmentStatus, OrderDocumentKind, PodLeg } from '@prisma/client';
+import { ConsignmentStatus, OrderDocumentKind, PodLeg, type Prisma } from '@prisma/client';
 import { AppError } from '../../utils/httpError.js';
 import { sniffImage, sniffPdf } from '../../utils/imageSniff.js';
+import { isClosedOff, stepOf } from '../../constants/statusFlow.js';
+import { handoverTime, overruledSince } from '../../utils/lateTap.js';
+import { ARRIVED, visitEndedByDispatchAt } from '../../utils/stopWait.js';
 import type { DocFlagsInput } from '../../schemas/orderDoc.schema.js';
 import * as repo from './orderDocs.repository.js';
 import * as storage from './orderDocs.storage.js';
@@ -219,22 +222,65 @@ export async function setFlags(
  * Remove a document. Row first, then the objects: an orphaned file wastes a few
  * kilobytes, while a row pointing at a deleted object is a dead link on a phone.
  *
- * Its signatures go with it, by cascade. That is deliberate — a signature on a
- * document nobody can produce any more is not evidence of anything.
+ * Its signatures go with it, by cascade, the archived ones included. That is
+ * deliberate — a signature on a document nobody can produce any more is not
+ * evidence of anything.
  */
 export async function remove(consignmentId: string, kind: OrderDocumentKind) {
   const { doc } = await docOr404(consignmentId, kind);
 
-  await repo.deleteDoc(doc.id);
+  // Not `doc.signatures`: that holds the current ones only.
+  const deleted = await repo.deleteDoc(doc.id);
 
-  const paths = [doc.path];
-  for (const s of doc.signatures) {
+  const paths = [deleted.path];
+  for (const s of deleted.signatures) {
     paths.push(s.signaturePath);
     if (s.signedPath) paths.push(s.signedPath);
   }
   await storage.removeObjects(paths);
 
   return list(consignmentId);
+}
+
+type SignActor = { userId: string | null; driverId: string | null };
+
+/** Whether the order is still this driver's work. */
+const holds = (order: repo.OrderState, driverId: string) =>
+  order.driverId === driverId && !isClosedOff(order.status);
+
+/**
+ * Whether a signature arrives after dispatch took the work back: the order is
+ * failed or cancelled, the driver sending it no longer has it, or dispatch ended
+ * their visit by moving it back before the stop, or by filling the stop with an
+ * earlier signature. The normal case is a phone that was offline while the operator
+ * corrected the order.
+ *
+ * The same judgement as `decide` in pod.rules makes for the proof that follows
+ * from the same phone, so the two end up together. `signedAt` is when it was given,
+ * for a phone that says so.
+ */
+function isLate(
+  order: repo.OrderState,
+  leg: PodLeg,
+  actor: SignActor,
+  signedAt: Date | undefined,
+): boolean {
+  if (isClosedOff(order.status)) return true;
+  if (actor.driverId === null) return false;
+  if (actor.driverId !== order.driverId) return true;
+
+  const [step, arrived] = [stepOf(order.status), stepOf(ARRIVED[leg])];
+  if (
+    (order.signed || step < arrived) &&
+    visitEndedByDispatchAt(order.events, leg, actor.driverId) !== null
+  ) {
+    return true;
+  }
+  return (
+    signedAt !== undefined &&
+    (order.signed || step <= arrived) &&
+    overruledSince(order.events, signedAt, order.signed)
+  );
 }
 
 /**
@@ -246,27 +292,39 @@ export async function remove(consignmentId: string, kind: OrderDocumentKind) {
  * the signature is already safe and `signedPath` simply stays null. Losing the
  * stamped copy is an inconvenience; losing the signature a customer stood there
  * and drew is not recoverable.
+ *
+ * A late signature (see `isLate`) is kept, but archived from the start, so the
+ * right person can still sign. It is never refused for what the order looks like
+ * now: the phone stops its whole queue on a 409, with the proof waiting behind it.
+ *
+ * `occurredAt` is when a driver's phone took it, for one it sends once it has signal:
+ * that is the time printed on the document. An operator's is not read.
  */
 export async function sign(
   consignmentId: string,
   kind: OrderDocumentKind,
   leg: PodLeg,
   file: Express.Multer.File | undefined,
-  actor: { userId: string | null; driverId: string | null },
+  actor: SignActor,
   signerName: string | null = null,
+  occurredAt?: Date,
 ) {
   if (!file) throw AppError.badRequest('Attach the signature as the "signature" field');
 
   const { order, doc } = await docOr404(consignmentId, kind);
+  const state = await repo.findOrderState(consignmentId, doc.id, leg);
+  const { driverId } = actor;
+  const tappedAt = driverId ? occurredAt : undefined;
+  const late = state !== null && isLate(state, leg, actor, tappedAt);
 
   const wanted = leg === PodLeg.PICKUP ? doc.signAtPickup : doc.signAtDelivery;
-  if (!wanted) {
+  if (!wanted && !late) {
     throw AppError.conflict(
       `The ${KIND_LABELS[kind]} is not set to be signed at ${leg === PodLeg.PICKUP ? 'pickup' : 'delivery'}`,
     );
   }
 
-  if (doc.signatures.some((s) => s.leg === leg)) {
+  if (!late && doc.signatures.some((s) => s.leg === leg)) {
     throw AppError.conflict(`The ${KIND_LABELS[kind]} has already been signed at this stop`);
   }
 
@@ -281,33 +339,63 @@ export async function sign(
   const signaturePath = storage.objectPath(consignmentId, slug, sniffed.ext);
   await storage.uploadObject(signaturePath, file.buffer, sniffed.mime);
 
-  const row = await repo.createSignature(
+  const { row, order: now } = await repo.createSignature(
+    consignmentId,
     doc.id,
     leg,
     { signaturePath, signatureMime: sniffed.mime, signatureBytes: file.size },
     actor.driverId,
     actor.userId,
     signerName,
+    (o) => {
+      const tooLate = late || isLate(o, leg, actor, tappedAt);
+      if (!driverId || !tappedAt) return { late: tooLate };
+      const { events } = o;
+      const signedAt = handoverTime({
+        occurredAt: tappedAt,
+        now: new Date(),
+        leg,
+        driverId,
+        order: o,
+        events,
+        late: tooLate,
+      });
+      return { late: tooLate, signedAt };
+    },
   );
 
-  const stamped = await buildSignedCopy(order.clientId, doc, leg, row.capturedAt, {
-    signature: file.buffer,
-    signatureMime: sniffed.mime,
-    signerName,
-  });
+  // No signed copy: it could be drawn over the next driver's. And a driver who may
+  // no longer open the order gets the usual shape without its documents.
+  if (row.supersededAt) {
+    return actor.driverId && !(now && holds(now, actor.driverId))
+      ? { consignmentId, leg: null, documents: [] }
+      : list(consignmentId);
+  }
 
-  if (stamped) {
-    const signedPath = storage.objectPath(
-      consignmentId,
-      `${SLUGS[kind]}-${leg.toLowerCase()}-signed`,
-      'pdf',
-    );
-    await storage.uploadObject(signedPath, stamped, 'application/pdf');
-    await repo.setSignedCopy(row.id, {
-      signedPath,
-      signedMime: 'application/pdf',
-      signedBytes: stamped.length,
+  // The signature is safe, so nothing below may fail the request. The phone would
+  // send it again, be told "already signed", and hold back the proof behind it.
+  try {
+    const stamped = await buildSignedCopy(order.clientId, doc, leg, row.capturedAt, {
+      signature: file.buffer,
+      signatureMime: sniffed.mime,
+      signerName,
     });
+
+    if (stamped) {
+      const signedPath = storage.objectPath(
+        consignmentId,
+        `${SLUGS[kind]}-${leg.toLowerCase()}-signed`,
+        'pdf',
+      );
+      await storage.uploadObject(signedPath, stamped, 'application/pdf');
+      await repo.setSignedCopy(row.id, {
+        signedPath,
+        signedMime: 'application/pdf',
+        signedBytes: stamped.length,
+      });
+    }
+  } catch (e) {
+    console.error('Could not make the signed copy of', KIND_LABELS[kind], 'for', consignmentId, e);
   }
 
   return list(consignmentId);
@@ -388,16 +476,41 @@ async function buildSignedCopy(
   });
 }
 
-/**
- * The documents this leg requires a signature on and does not have one for.
- *
- * Read by `pod.service` before a proof may be captured. Returning the labels
- * rather than a boolean is what lets the refusal name the paperwork, which is
- * the difference between a driver fixing it and a driver ringing the office.
- */
-export async function blockingDocuments(consignmentId: string, leg: PodLeg): Promise<string[]> {
-  const rows = await repo.findRequiredUnsigned(consignmentId, leg);
-  return rows.map((r) => KIND_LABELS[r.kind]);
+/** What one stop's paperwork means for a proof that is being sent for it. */
+export interface StopPaperwork {
+  /**
+   * The documents that need a signature here and have no current one, by name. Naming
+   * them is the difference between a driver fixing it and a driver ringing the office.
+   *
+   * For a driver, one whose signature will come back with the proof is not missing.
+   */
+  unsigned: string[];
+  /** The archived signatures that belong to this driver's proof: they become current with it. */
+  returning: string[];
+}
+
+/** Read by `pod.service` for every order a proof is sent for, before and while it is stored. */
+export async function paperworkFor(
+  consignmentIds: readonly string[],
+  leg: PodLeg,
+  driverId: string | null,
+  db?: Prisma.TransactionClient,
+): Promise<Map<string, StopPaperwork>> {
+  const required = await repo.findRequiredUnsigned(consignmentIds, leg, db);
+  const archived = driverId
+    ? await repo.findArchivedOfVisit(consignmentIds, leg, driverId, db)
+    : [];
+  const returningDocs = new Set(archived.map((s) => s.documentId));
+
+  const paperwork = new Map<string, StopPaperwork>(
+    consignmentIds.map((id) => [id, { unsigned: [], returning: [] }]),
+  );
+  for (const doc of required) {
+    if (returningDocs.has(doc.id)) continue;
+    paperwork.get(doc.consignmentId)!.unsigned.push(KIND_LABELS[doc.kind]);
+  }
+  for (const s of archived) paperwork.get(s.consignmentId)!.returning.push(s.id);
+  return paperwork;
 }
 
 /* ------------------------------------------------ release letter (deprecated) */

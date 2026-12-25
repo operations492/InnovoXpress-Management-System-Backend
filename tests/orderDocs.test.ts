@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
 import {
   TEST_DOMAIN,
@@ -67,13 +67,13 @@ afterAll(async () => {
     }
   }
 
-  const podPaths = createdIds.flatMap((id) =>
-    ['PICKUP', 'DELIVERY'].flatMap((leg) => [
-      `${id}/${leg}/photo.png`,
-      `${id}/${leg}/signature.png`,
-    ]),
-  );
-  await supabase.storage.from(POD_BUCKET).remove(podPaths);
+  // Proof files carry a random part too, one set per attempt.
+  for (const folder of createdIds.flatMap((id) => [`${id}/PICKUP`, `${id}/DELIVERY`])) {
+    const { data } = await supabase.storage.from(POD_BUCKET).list(folder);
+    if (data?.length) {
+      await supabase.storage.from(POD_BUCKET).remove(data.map((o) => `${folder}/${o.name}`));
+    }
+  }
 
   // Only what this suite made — no truncation, so it is safe against a shared db.
   await prisma.consignment.deleteMany({ where: { id: { in: createdIds } } });
@@ -369,6 +369,79 @@ describe('signing a document at a stop', () => {
   });
 });
 
+/*
+ * What the phone does with the answer decides these: on a 400 it deletes the
+ * signature, on a 503 it keeps it, and on a 409 it stops its whole queue.
+ */
+describe('storage being down while a document is signed', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Storage answers normally `good` times, then is down. */
+  function storageDownAfter(good: number) {
+    const bucketApi = Object.getPrototypeOf(supabase.storage.from(ORDER_DOCS_BUCKET)) as {
+      upload: (...args: unknown[]) => Promise<unknown>;
+    };
+    const real = bucketApi.upload;
+    let calls = 0;
+    return vi.spyOn(bucketApi, 'upload').mockImplementation(async function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      calls += 1;
+      if (calls > good) return { data: null, error: { message: 'storage is down' } };
+      return real.apply(this, args);
+    });
+  }
+
+  async function toSign(): Promise<string> {
+    const id = await orderAt('AT_PICKUP');
+    await attach(id, 'bill-of-lading', realPdf, 'bol.pdf').expect(200);
+    await api
+      .patch(`/api/consignments/${id}/documents/bill-of-lading`)
+      .set(asOperator())
+      .send({ signAtPickup: true })
+      .expect(200);
+    return id;
+  }
+
+  const sign = (id: string) =>
+    api
+      .post(`/api/consignments/${id}/documents/bill-of-lading/sign/pickup`)
+      .set(asDriver())
+      .attach('signature', PNG_1X1, 'sig.png');
+
+  it('asks the phone to try again, and takes the signature then', async () => {
+    const id = await toSign();
+    storageDownAfter(0);
+
+    const res = await sign(id);
+    expect(res.status).toBe(503);
+    expect(res.body.error.code).toBe('STORAGE_UNAVAILABLE');
+
+    vi.restoreAllMocks();
+    const retry = await sign(id);
+    expect(retry.status).toBe(200);
+    expect(retry.body.documents[0].signatures).toHaveLength(1);
+  });
+
+  it('keeps the signature when only the signed copy cannot be stored', async () => {
+    const id = await toSign();
+    const upload = storageDownAfter(1);
+
+    // An error here would be sent again, answered "already signed", and hold up the
+    // proof waiting behind it.
+    const res = await sign(id);
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.documents[0].signatures).toMatchObject([{ leg: 'PICKUP', signedUrl: null }]);
+
+    vi.restoreAllMocks();
+    expect((await capturePod(id, 'pickup')).status).toBe(201);
+  });
+});
+
 describe('the paperwork gate blocks proof capture', () => {
   it('refuses pickup proof while a required signature is missing', async () => {
     const id = await orderAt('AT_PICKUP');
@@ -476,6 +549,360 @@ describe('the paperwork gate blocks proof capture', () => {
       .expect(200);
 
     expect((await capturePod(id, 'pickup')).status).toBe(201);
+  }, TIMEOUT);
+});
+
+/**
+ * What dispatch does to an order while a phone is offline must cost neither the
+ * right person's chance to sign nor the signature the phone still holds. Plan,
+ * Problem 1: signed paperwork is archived together with its proof.
+ */
+describe('signatures after dispatch corrected the order', () => {
+  const signAs = (token: string, id: string, leg: 'pickup' | 'delivery', name: string) =>
+    api
+      .post(`/api/consignments/${id}/documents/bill-of-lading/sign/${leg}`)
+      .set(authHeader(token))
+      .field('signerName', name)
+      .attach('signature', PNG_1X1, 'sig.png');
+
+  const assignTo = (id: string, driverId: string) =>
+    api.post(`/api/consignments/${id}/assign`).set(asAdmin()).send({ driverId }).expect(200);
+
+  const signaturesShown = async (id: string) =>
+    (await api.get(`/api/consignments/${id}/documents`).set(asOperator()).expect(200)).body
+      .documents[0].signatures as { leg: string; signerName: string | null }[];
+
+  const signatureRows = (id: string) =>
+    prisma.orderDocumentSignature.findMany({
+      where: { document: { consignmentId: id } },
+      orderBy: { capturedAt: 'asc' },
+    });
+
+  /** A bill of lading that must be signed at pickup. */
+  async function attachSignedBol(id: string): Promise<void> {
+    await attach(id, 'bill-of-lading', realPdf, 'bol.pdf').expect(200);
+    await api
+      .patch(`/api/consignments/${id}/documents/bill-of-lading`)
+      .set(asOperator())
+      .send({ signAtPickup: true })
+      .expect(200);
+  }
+
+  /** The order was the first driver's, and is the second driver's now. */
+  async function orderThatChangedHands(): Promise<string> {
+    const id = await newOrder();
+    await attachSignedBol(id);
+    await assignTo(id, ref.driverId);
+    await assignTo(id, ref.driverBId);
+    return id;
+  }
+
+  it('asks for a new signature once the earlier one was archived', async () => {
+    const id = await orderAt('AT_PICKUP');
+    await attachSignedBol(id);
+    await signAs(driverToken, id, 'pickup', 'Wrong Person').expect(200);
+
+    await prisma.orderDocumentSignature.updateMany({
+      where: { document: { consignmentId: id } },
+      data: { supersededAt: new Date() },
+    });
+
+    expect(await signaturesShown(id)).toEqual([]);
+    const blocked = await capturePod(id, 'pickup');
+    expect(blocked.status).toBe(409);
+    expect(blocked.body.error.message).toMatch(/bill of lading/i);
+
+    await signAs(driverToken, id, 'pickup', 'Right Person').expect(200);
+    // One current signature per stop still holds.
+    await signAs(driverToken, id, 'pickup', 'Third Person').expect(409);
+
+    expect(await signaturesShown(id)).toMatchObject([{ leg: 'PICKUP', signerName: 'Right Person' }]);
+    expect((await capturePod(id, 'pickup')).status).toBe(201);
+    expect((await signatureRows(id)).map((s) => s.signerName)).toEqual(['Wrong Person', 'Right Person']);
+  }, TIMEOUT);
+
+  it('lets the right person sign after an operator moved the order back', async () => {
+    const id = await orderAt('AT_PICKUP');
+    await attachSignedBol(id);
+    await signAs(driverToken, id, 'pickup', 'Wrong Person').expect(200);
+    await capturePod(id, 'pickup').expect(201);
+
+    const moved = await api
+      .post('/api/consignments/override-status')
+      .set(asOperator())
+      .send({ consignmentIds: [id], status: 'AT_PICKUP', reason: 'Signed by the wrong person' });
+    expect(moved.status).toBe(200);
+    expect(moved.body.updated).toEqual([id]);
+
+    expect(await signaturesShown(id)).toEqual([]);
+    expect((await capturePod(id, 'pickup')).status).toBe(409);
+    await signAs(driverToken, id, 'pickup', 'Right Person').expect(200);
+    expect((await capturePod(id, 'pickup')).status).toBe(201);
+  }, TIMEOUT);
+
+  it('keeps a late signature from the previous driver without counting it', async () => {
+    const id = await orderThatChangedHands();
+
+    const late = await signAs(driverToken, id, 'pickup', 'Late Signer');
+
+    expect(late.status).toBe(200);
+    // The order is not theirs to read any more, so neither is its paperwork.
+    expect(late.body).toEqual({ consignmentId: id, leg: null, documents: [] });
+
+    const [row] = await signatureRows(id);
+    expect(row).toMatchObject({
+      leg: 'PICKUP',
+      signerName: 'Late Signer',
+      capturedByDriverId: ref.driverId,
+      signedPath: null,
+    });
+    expect(row!.supersededAt).not.toBeNull();
+    expect(await signaturesShown(id)).toEqual([]);
+
+    // The driver who has the order now can still sign.
+    const driverB = await getDriverToken(ref.driverBId);
+    await signAs(driverB, id, 'pickup', 'Right Person').expect(200);
+    expect(await signaturesShown(id)).toMatchObject([{ signerName: 'Right Person' }]);
+  }, TIMEOUT);
+
+  it('never answers a late signature with a 409', async () => {
+    const id = await orderThatChangedHands();
+    const driverB = await getDriverToken(ref.driverBId);
+    await signAs(driverB, id, 'pickup', 'Right Person').expect(200);
+
+    // Already signed by the new driver, and never asked for at delivery.
+    await signAs(driverToken, id, 'pickup', 'Late Signer').expect(200);
+    await signAs(driverToken, id, 'delivery', 'Late Signer').expect(200);
+
+    expect(await signaturesShown(id)).toMatchObject([{ leg: 'PICKUP', signerName: 'Right Person' }]);
+    expect(await signatureRows(id)).toHaveLength(3);
+  }, TIMEOUT);
+
+  it('keeps a late signature after the driver was taken off the order', async () => {
+    const id = await newOrder();
+    await attachSignedBol(id);
+    await assignTo(id, ref.driverId);
+    await api.delete(`/api/consignments/${id}/assign`).set(asAdmin()).expect(200);
+
+    await signAs(driverToken, id, 'pickup', 'Late Signer').expect(200);
+
+    expect((await signatureRows(id))[0]!.supersededAt).not.toBeNull();
+    expect(await signaturesShown(id)).toEqual([]);
+  }, TIMEOUT);
+
+  it.each(['FAILED', 'CANCELLED'] as const)(
+    'keeps a signature that arrives once the order is %s',
+    async (status) => {
+      const id = await newOrder();
+      await attachSignedBol(id);
+      await assignTo(id, ref.driverId);
+      await prisma.consignment.update({ where: { id }, data: { status } });
+
+      const late = await signAs(driverToken, id, 'pickup', 'Late Signer');
+
+      expect(late.status).toBe(200);
+      expect(late.body.documents).toEqual([]);
+      expect((await signatureRows(id))[0]!.supersededAt).not.toBeNull();
+
+      // An operator may still open the order, so they are answered as always.
+      const byOperator = await signAs(operator, id, 'pickup', 'Faxed Back');
+      expect(byOperator.status).toBe(200);
+      expect(byOperator.body.documents[0]).toMatchObject({ kind: 'BILL_OF_LADING', signatures: [] });
+    },
+    TIMEOUT,
+  );
+
+  it('archives a signature when the order changes hands while it is uploading', async () => {
+    const id = await newOrder();
+    await attachSignedBol(id);
+    await assignTo(id, ref.driverId);
+
+    // Hold the order the way a correction does, let the signature run into the
+    // lock with its file already stored, then give the order to someone else.
+    const sent = await prisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM consignments WHERE id = ${id} FOR UPDATE`;
+        const request = signAs(driverToken, id, 'pickup', 'Late Signer').then((res) => res);
+        await expect
+          .poll(
+            async () =>
+              (
+                await prisma.$queryRaw<unknown[]>`
+                  SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'`
+              ).length,
+            { timeout: 20_000 },
+          )
+          .toBeGreaterThan(0);
+        await tx.consignment.update({ where: { id }, data: { driverId: ref.driverBId } });
+        // Not awaited here: it can only finish once this transaction has.
+        return { request };
+      },
+      { timeout: 30_000 },
+    );
+
+    expect((await sent.request).status).toBe(200);
+    expect((await signatureRows(id))[0]!.supersededAt).not.toBeNull();
+    expect(await signaturesShown(id)).toEqual([]);
+  }, TIMEOUT);
+
+  const dispatchSets = async (id: string, status: string) => {
+    const res = await api
+      .post('/api/consignments/override-status')
+      .set(asOperator())
+      .send({ consignmentIds: [id], status, reason: 'Corrected by dispatch' })
+      .expect(200);
+    expect(res.body.updated).toEqual([id]);
+  };
+
+  /** At the drop, with a bill of lading the receiver must sign. */
+  async function atTheDoor(): Promise<string> {
+    const id = await orderAt('AT_DELIVERY');
+    await attach(id, 'bill-of-lading', realPdf, 'bol.pdf').expect(200);
+    await api
+      .patch(`/api/consignments/${id}/documents/bill-of-lading`)
+      .set(asOperator())
+      .send({ signAtDelivery: true })
+      .expect(200);
+    return id;
+  }
+
+  const drivenBack = async (id: string) => {
+    for (const status of ['EN_ROUTE_TO_DELIVERY', 'AT_DELIVERY']) {
+      await api.patch(`/api/consignments/${id}/status`).set(asAdmin()).send({ status }).expect(200);
+    }
+  };
+
+  it('does not count one that was queued before the order was moved back', async () => {
+    const id = await atTheDoor();
+    await dispatchSets(id, 'PICKED_UP');
+
+    const late = await signAs(driverToken, id, 'delivery', 'Wrong Neighbour');
+    expect(late.status, JSON.stringify(late.body)).toBe(200);
+    // The order is still theirs, so they are answered with its paperwork as always.
+    expect(late.body.documents).toMatchObject([{ kind: 'BILL_OF_LADING', signatures: [] }]);
+    expect((await signatureRows(id))[0]!.supersededAt).not.toBeNull();
+
+    await drivenBack(id);
+    await signAs(driverToken, id, 'delivery', 'Right Receiver').expect(200);
+    expect(await signaturesShown(id)).toMatchObject([{ leg: 'DELIVERY', signerName: 'Right Receiver' }]);
+  }, TIMEOUT);
+
+  it('does not count one that was uploading while the order was moved back', async () => {
+    const id = await atTheDoor();
+    const bucket = Object.getPrototypeOf(supabase.storage.from(ORDER_DOCS_BUCKET)) as {
+      upload: (...args: unknown[]) => Promise<unknown>;
+    };
+    const real = bucket.upload;
+    const slow = vi.spyOn(bucket, 'upload').mockImplementationOnce(async function (this: unknown, ...args) {
+      await dispatchSets(id, 'PICKED_UP');
+      return real.apply(this, args);
+    });
+    await signAs(driverToken, id, 'delivery', 'Wrong Neighbour').expect(200);
+    slow.mockRestore();
+
+    expect(await signaturesShown(id)).toEqual([]);
+    await drivenBack(id);
+    await signAs(driverToken, id, 'delivery', 'Right Receiver').expect(200);
+  }, TIMEOUT);
+
+  it('counts one that was queued while a mistake was made and undone', async () => {
+    const id = await orderAt('AT_PICKUP');
+    await attachSignedBol(id);
+    await dispatchSets(id, 'FAILED');
+    await dispatchSets(id, 'AT_PICKUP');
+
+    await signAs(driverToken, id, 'pickup', 'Shipper').expect(200);
+    expect(await signaturesShown(id)).toMatchObject([{ leg: 'PICKUP', signerName: 'Shipper' }]);
+    // A second tap is still told so.
+    await signAs(driverToken, id, 'pickup', 'Shipper').expect(409);
+  }, TIMEOUT);
+
+  it('keeps the one of a second visit when dispatch brought the first one back', async () => {
+    const id = await orderAt('AT_PICKUP');
+    await attachSignedBol(id);
+    await signAs(driverToken, id, 'pickup', 'First Visit').expect(200);
+    await capturePod(id, 'pickup').expect(201);
+    await dispatchSets(id, 'ASSIGNED');
+    for (const status of ['EN_ROUTE_TO_PICKUP', 'AT_PICKUP']) {
+      await api.patch(`/api/consignments/${id}/status`).set(asAdmin()).send({ status }).expect(200);
+    }
+    const back = await api
+      .post('/api/consignments/override-status')
+      .set(asOperator())
+      .send({ consignmentIds: [id], status: 'PICKED_UP', reason: 'Collected after all', useEarlierProofs: true });
+    expect(back.body.updated).toEqual([id]);
+
+    await signAs(driverToken, id, 'pickup', 'Second Visit').expect(200);
+    expect(await signaturesShown(id)).toMatchObject([{ signerName: 'First Visit' }]);
+    expect(await signatureRows(id)).toHaveLength(2);
+  }, TIMEOUT);
+
+  it('refuses a driver who never had the order, and a late file that is not an image', async () => {
+    const id = await newOrder();
+    await attachSignedBol(id);
+    await assignTo(id, ref.driverBId);
+
+    await signAs(driverToken, id, 'pickup', 'Stranger').expect(403);
+
+    await assignTo(id, ref.driverId);
+    await assignTo(id, ref.driverBId);
+    const notImage = await api
+      .post(`/api/consignments/${id}/documents/bill-of-lading/sign/pickup`)
+      .set(asDriver())
+      .attach('signature', NOT_AN_IMAGE, 'sig.png');
+    expect(notImage.status).toBe(400);
+
+    expect(await signatureRows(id)).toEqual([]);
+  }, TIMEOUT);
+
+  it('counts the signature of an operator who used to be a driver', async () => {
+    const id = await newOrder();
+    await attachSignedBol(id);
+    await assignTo(id, ref.driverId);
+
+    // A promoted driver's profile keeps its link to the driver row.
+    const former = await prisma.driver.upsert({
+      where: { code: 'test-driver-docs-former' },
+      update: {},
+      create: { name: 'Former Driver', code: 'test-driver-docs-former' },
+    });
+    const email = `ops-docs-former@${TEST_DOMAIN}`;
+    const { token } = await ensureConsoleUser({ email, name: 'Ops Former', role: 'operator' });
+    await prisma.user.update({ where: { email }, data: { driverId: former.id } });
+
+    try {
+      await signAs(token, id, 'pickup', 'Faxed Back').expect(200);
+      expect(await signaturesShown(id)).toMatchObject([{ signerName: 'Faxed Back' }]);
+    } finally {
+      await prisma.user.update({ where: { email }, data: { driverId: null } });
+      await prisma.driver.delete({ where: { id: former.id } });
+    }
+  }, TIMEOUT);
+
+  it('removes the files of the archived signatures with the document', async () => {
+    const id = await newOrder();
+    await attachSignedBol(id);
+    await assignTo(id, ref.driverId);
+    await signAs(driverToken, id, 'pickup', 'Wrong Person').expect(200);
+    await prisma.orderDocumentSignature.updateMany({
+      where: { document: { consignmentId: id } },
+      data: { supersededAt: new Date() },
+    });
+    await signAs(driverToken, id, 'pickup', 'Right Person').expect(200);
+
+    const files = async () =>
+      (await supabase.storage.from(ORDER_DOCS_BUCKET).list(id)).data?.length ?? 0;
+    // The original, plus a signature and a signed copy each.
+    expect(await files()).toBe(5);
+
+    const removed = await api
+      .delete(`/api/consignments/${id}/documents/bill-of-lading`)
+      .set(asOperator());
+
+    expect(removed.status).toBe(200);
+    expect(await signatureRows(id)).toEqual([]);
+    expect(await files()).toBe(0);
   }, TIMEOUT);
 });
 

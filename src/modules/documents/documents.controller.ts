@@ -35,12 +35,13 @@ export const label = asyncHandler(async (req, res) => {
 });
 
 /**
- * Labels for several orders at once, in the order the ids were given (a route's
- * stops in sequence). The route validates `?ids=` with labelsQuerySchema first.
+ * Labels for several orders at once: a planned route's stops in sequence, or the ids
+ * in the order given. labelsQuerySchema has let exactly one of the two through.
  */
 export const labels = asyncHandler(async (req, res) => {
-  const { ids } = getValidatedQuery<LabelsQuery>(req);
-  sendPdf(res, { filename: 'route-labels.pdf', body: await service.labelsPdf(ids) });
+  const { ids, routeId } = getValidatedQuery<LabelsQuery>(req);
+  const orderIds = ids ?? (await service.routeOrderIds(routeId!));
+  sendPdf(res, { filename: 'route-labels.pdf', body: await service.labelsPdf(orderIds) });
 });
 
 export const docket = asyncHandler(async (req, res) => {

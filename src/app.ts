@@ -20,6 +20,7 @@ import consignmentRoutes from './modules/consignments/consignments.routes.js';
 import driverRoutes from './modules/drivers/drivers.routes.js';
 import userRoutes from './modules/users/users.routes.js';
 import chatRoutes from './modules/chat/chat.routes.js';
+import orderChatRoutes from './modules/chat/chat.order.routes.js';
 import routePlanRoutes from './modules/routes/routes.routes.js';
 import mapRoutes from './modules/map/map.routes.js';
 import alertRoutes from './modules/alerts/alerts.routes.js';
@@ -62,6 +63,7 @@ app.use('/api/quotes', quoteRoutes);
 app.use('/api/quote-reports', quoteReportRoutes);
 app.use('/api/consignments/:id/notes', consignmentNoteRoutes); // before /api/consignments
 app.use('/api/consignments/:id/quotes', consignmentQuoteRoutes); // before /api/consignments
+app.use('/api/consignments/:id/chat', orderChatRoutes); // before /api/consignments
 app.use('/api/consignments', consignmentRoutes);
 app.use('/api/drivers', driverRoutes);
 app.use('/api/users', userRoutes);

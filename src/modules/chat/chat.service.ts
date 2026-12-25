@@ -1,5 +1,9 @@
 import { AppError } from '../../utils/httpError.js';
+import { mainNumber } from '../../utils/orderNumber.js';
 import { sendPush } from '../../utils/push.js';
+import type { AuthUser } from '../../types/auth.js';
+import * as orderRepo from './chat.order.repository.js';
+import * as orderChat from './chat.order.service.js';
 import * as repo from './chat.repository.js';
 import * as storage from './chat.storage.js';
 import type {
@@ -24,7 +28,8 @@ import type {
  * The driver rule in one line: **dispatch opens conversations, drivers reply to
  * them.** A driver can read, send, attach and mark read in any thread they are a
  * member of, and can do nothing else — no directory, no starting a thread, no
- * spaces.
+ * spaces. The chat of an order he holds is the exception: it belongs to the job, so he
+ * may write there first (chat.order.service.ts).
  */
 
 const UNKNOWN_PARTICIPANT = 'User not found';
@@ -286,8 +291,53 @@ export async function createSpace(viewerId: string, input: CreateSpaceInput) {
   return withMembers(row, viewerId);
 }
 
-export async function getConversation(viewerId: string, row: repo.ChatConversationRow) {
-  return withMembers(row, viewerId);
+/**
+ * The chat inside one order, made on first use by whoever opens it: any operator, or the
+ * driver whose order it is.
+ */
+export async function openOrderChat(viewer: AuthUser, consignmentId: string) {
+  orderChat.assertSwitchedOn();
+  const isDriver = viewer.role === 'driver';
+  // The words of middleware/ownership.ts: one answer for not his, closed and unknown.
+  const notYours = () => AppError.forbidden('This consignment is not assigned to you');
+
+  const order = await orderChat.findOrderNow(consignmentId);
+  if (isDriver && !orderChat.isOpenTo(order, viewer.driverId)) throw notYours();
+
+  const opened = order && (await orderRepo.openOrderThread(consignmentId, viewer.id));
+  if (!opened) throw AppError.notFound('Consignment not found');
+  const { row, created } = opened;
+
+  let since: Date | null = null;
+  if (isDriver) {
+    const membership = await repo.findMembership(row.id, viewer.id);
+    // Given to someone else while it was opening.
+    if (!membership) throw notYours();
+    since = membership.joinedAt;
+  }
+
+  const conversation = await getConversation(viewer.id, { conversation: row, since, order });
+  return { conversation, created };
+}
+
+/** An order's chat is named by its order, and carries what the order says about it. */
+export async function getConversation(
+  viewerId: string,
+  { conversation, since, order }: repo.ChatMembershipContext,
+) {
+  if (!order) return withMembers(conversation, viewerId);
+  const [dto, block] = await Promise.all([
+    withMembers(conversation, viewerId),
+    orderChat.describeOrder(conversation.id, order, since),
+  ]);
+  return { ...dto, name: block.number, order: block };
+}
+
+/** The people of an order's chat follow the order; nobody edits them, or it, by hand. */
+function refuseOnOrderChat(conversation: repo.ChatConversationRow): void {
+  if (conversation.type === 'ORDER') {
+    throw AppError.conflict('This chat belongs to an order and cannot be changed');
+  }
 }
 
 export async function updateSpace(
@@ -295,6 +345,7 @@ export async function updateSpace(
   conversation: repo.ChatConversationRow,
   input: UpdateSpaceInput,
 ) {
+  refuseOnOrderChat(conversation);
   if (conversation.type === 'DIRECT') {
     throw AppError.conflict('A direct message cannot be renamed');
   }
@@ -315,6 +366,7 @@ export async function addMembers(
   conversation: repo.ChatConversationRow,
   input: AddMembersInput,
 ) {
+  refuseOnOrderChat(conversation);
   // No CHECK constraint can express "a DIRECT conversation has exactly two
   // members", so it is enforced here. Without it a DM silently becomes a
   // group chat that still renders as a DM.
@@ -334,6 +386,7 @@ export async function removeMember(
   conversation: repo.ChatConversationRow,
   targetUserId: string,
 ) {
+  refuseOnOrderChat(conversation);
   if (conversation.type === 'DIRECT') {
     throw AppError.conflict('A direct message cannot lose members');
   }
@@ -346,6 +399,7 @@ export async function removeMember(
 /// will need different permission rules and different system messages, and
 /// separating them now costs nothing.
 export async function leave(viewerId: string, conversation: repo.ChatConversationRow) {
+  refuseOnOrderChat(conversation);
   if (conversation.type === 'DIRECT') {
     throw AppError.conflict('You cannot leave a direct message');
   }
@@ -360,16 +414,23 @@ export async function leave(viewerId: string, conversation: repo.ChatConversatio
 /* messages                                                            */
 /* ------------------------------------------------------------------ */
 
-export async function listMessages(conversationId: string, query: ListMessagesQuery) {
+export async function listMessages(
+  { conversation, since, order }: repo.ChatMembershipContext,
+  query: ListMessagesQuery,
+) {
   const before = query.before ? decodeCursor(query.before) : undefined;
   const after = query.after ? decodeCursor(query.after) : undefined;
 
-  const rows = await repo.listMessages({
-    conversationId,
-    limit: query.limit,
-    before,
-    after,
-  });
+  const [rows, block] = await Promise.all([
+    repo.listMessages({
+      conversationId: conversation.id,
+      limit: query.limit,
+      before,
+      after,
+      since,
+    }),
+    order && orderChat.describeOrder(conversation.id, order, since),
+  ]);
 
   const hasMore = rows.length > query.limit;
   const page = hasMore ? rows.slice(0, query.limit) : rows;
@@ -382,6 +443,8 @@ export async function listMessages(conversationId: string, query: ListMessagesQu
       // Pages backwards through history. Newest-first throughout, so the
       // client reverses for display.
       nextCursor: hasMore && oldest ? encodeCursor(oldest) : null,
+      // An open thread learns here that its order was given away or closed off.
+      ...(block && { order: block }),
     },
   };
 }
@@ -394,29 +457,44 @@ export async function listMessages(conversationId: string, query: ListMessagesQu
  * spends most of a shift. The two are not redundant — a socket that is not open
  * receives nothing, and there is no replay.
  *
- * Fire-and-forget, never awaited, and `sendPush` swallows its own failures: the
+ * Fire-and-forget, never awaited, and it swallows its own failures: the
  * message is already stored and already broadcast by the time this runs, so a
- * push failure must not turn a delivered message into a 500 for the sender.
+ * push failure must not turn a delivered message into a 500 for the sender, nor
+ * end the process as a rejection nobody handles.
  *
  * Preview text is deliberately included. A notification reading "New message"
  * makes the driver open the app to find out whether it mattered, which is the
  * opposite of what a notification is for — and this is internal dispatch
  * traffic, on a work phone, not personal correspondence.
  */
-async function notifyMessage(params: {
+async function notifyMessage(params: NewMessageNotice): Promise<void> {
+  try {
+    await pushMessage(params);
+  } catch (err) {
+    console.warn('[push] Could not tell anyone about a chat message:', err);
+  }
+}
+
+interface NewMessageNotice {
   conversationId: string;
+  order: orderChat.OrderNow | null;
   senderId: string;
   body: string;
   attachmentName?: string | null;
-}) {
-  const recipients = await repo.findPushRecipients(params.conversationId, params.senderId);
+}
+
+async function pushMessage(params: NewMessageNotice): Promise<void> {
+  const { order, conversationId, senderId } = params;
+  const recipients = order
+    ? await orderRepo.findDriverPhone(order.driverId!, senderId)
+    : (await repo.findPushRecipients(conversationId, senderId)).map((r) => r.user);
   if (recipients.length === 0) return;
 
   const [conversation, senders] = await Promise.all([
-    repo.findConversationById(params.conversationId),
+    repo.findConversationById(conversationId),
     // Drivers allowed: a driver replying to dispatch is the common direction,
     // and excluding them here would leave their messages titled "Someone".
-    repo.findEligibleParticipants([params.senderId], true),
+    repo.findEligibleParticipants([senderId], true),
   ]);
 
   const senderName = senders[0]?.name ?? 'Dispatch';
@@ -429,18 +507,26 @@ async function notifyMessage(params: {
 
   // In a DIRECT thread the sender IS the thread, so putting the name in the
   // title and the words in the body reads the way every messaging app does. A
-  // space needs both, because the name alone does not say where it was said.
-  const isSpace = conversation?.type === 'SPACE' && conversation.name;
+  // space needs both, because the name alone does not say where it was said, and so
+  // does an order, whose number tells the driver which job is meant.
+  const place = order
+    ? mainNumber(order)
+    : conversation?.type === 'SPACE' && conversation.name;
 
   await sendPush(
     recipients
-      .map((r) => r.user.pushToken)
+      .map((r) => r.pushToken)
       .filter((t): t is string => Boolean(t))
       .map((to) => ({
         to,
-        title: isSpace ? conversation.name! : senderName,
-        body: isSpace ? `${senderName}: ${preview}` : preview,
-        data: { kind: 'chat-message', conversationId: params.conversationId },
+        title: place || senderName,
+        body: place ? `${senderName}: ${preview}` : preview,
+        data: {
+          kind: 'chat-message',
+          conversationId,
+          // The same kind, so an app that does not know order chat still opens the thread.
+          ...(order && { consignmentId: order.id }),
+        },
       })),
     // Its own channel, so a driver who mutes chatter does not thereby mute
     // new work — the two arrive through different channels by design.
@@ -448,14 +534,23 @@ async function notifyMessage(params: {
   );
 }
 
+/** Store a message where its kind of chat keeps the rules. */
+function store(viewer: AuthUser, order: orderChat.OrderNow | null, message: repo.NewMessage) {
+  return order
+    ? orderChat.writeMessage(order, message, viewer.role === 'driver')
+    : repo.createMessage(message);
+}
+
 export async function sendMessage(
-  viewerId: string,
-  conversationId: string,
+  viewer: AuthUser,
+  { conversation, order }: repo.ChatMembershipContext,
   input: SendMessageInput,
 ) {
-  const { row, created } = await repo.createMessage({
+  if (order) orderChat.assertOpen(order);
+  const conversationId = conversation.id;
+  const { row, created } = await store(viewer, order, {
     conversationId,
-    senderId: viewerId,
+    senderId: viewer.id,
     body: input.body,
     clientMessageId: input.clientMessageId,
   });
@@ -463,7 +558,7 @@ export async function sendMessage(
   // Only on a genuine create. An idempotent replay — a phone retrying after a
   // lost response — must not buzz the room a second time.
   if (created) {
-    void notifyMessage({ conversationId, senderId: viewerId, body: input.body });
+    void notifyMessage({ conversationId, order, senderId: viewer.id, body: input.body });
   }
 
   return { message: toMessageDto(row), created };
@@ -478,17 +573,20 @@ export async function sendMessage(
  * not end in a stored message deletes the object it just uploaded.
  */
 export async function sendAttachment(
-  viewerId: string,
-  conversationId: string,
+  viewer: AuthUser,
+  { conversation, order }: repo.ChatMembershipContext,
   input: SendAttachmentInput,
   file: { buffer: Buffer; originalname?: string; mimetype?: string; size: number },
 ) {
+  // Before the upload: a refused photo is never stored.
+  if (order) orderChat.assertOpen(order);
+  const conversationId = conversation.id;
   const stored = await storage.uploadAttachment({ conversationId, file });
 
   try {
-    const { row, created } = await repo.createMessage({
+    const { row, created } = await store(viewer, order, {
       conversationId,
-      senderId: viewerId,
+      senderId: viewer.id,
       body: input.body?.trim() ?? '',
       clientMessageId: input.clientMessageId,
       attachment: stored,
@@ -500,7 +598,8 @@ export async function sendAttachment(
     else {
       void notifyMessage({
         conversationId,
-        senderId: viewerId,
+        order,
+        senderId: viewer.id,
         body: input.body ?? '',
         attachmentName: stored.name,
       });
@@ -520,15 +619,19 @@ export async function sendAttachment(
  * another thread cannot be used to reach a file — membership is verified by
  * the route guard on `:id`, and this makes the message genuinely belong to it.
  */
-export async function getAttachment(conversationId: string, messageId: string) {
+export async function getAttachment(
+  { conversation, since }: repo.ChatMembershipContext,
+  messageId: string,
+) {
   const row = await repo.findAttachment(messageId);
 
-  // One response for "no such message", "deleted", "no file" and "belongs to
-  // another conversation" — the id must not reveal which.
+  // One response for "no such message", "deleted", "no file", "belongs to another
+  // conversation" and "from before your time" — the id must not reveal which.
   if (
     !row ||
     row.deletedAt !== null ||
-    row.conversationId !== conversationId ||
+    row.conversationId !== conversation.id ||
+    (since !== null && row.createdAt < since) ||
     row.attachmentPath === null ||
     row.attachmentName === null ||
     row.attachmentIsImage === null
@@ -552,12 +655,20 @@ export async function getAttachment(conversationId: string, messageId: string) {
   };
 }
 
-export async function markRead(viewerId: string, conversationId: string, input: MarkReadInput) {
+export async function markRead(
+  viewer: AuthUser,
+  { conversation, since, order }: repo.ChatMembershipContext,
+  input: MarkReadInput,
+) {
   // Resolved from a message the client actually rendered rather than an
   // implicit now(), which would mark messages it has never shown.
-  const message = await repo.findMessageInConversation(conversationId, input.lastMessageId);
+  const message = await repo.findMessageInConversation(conversation.id, input.lastMessageId, since);
   if (!message) throw AppError.notFound('Message not found');
 
-  await repo.markRead(conversationId, viewerId, message.createdAt);
+  if (order && viewer.role !== 'driver') {
+    await orderRepo.markOrderReadByOperators(conversation.id, message.createdAt);
+  } else {
+    await repo.markRead(conversation.id, viewer.id, message.createdAt);
+  }
   return { lastReadAt: message.createdAt };
 }

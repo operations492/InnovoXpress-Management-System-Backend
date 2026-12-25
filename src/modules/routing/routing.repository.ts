@@ -1,4 +1,6 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
+import { OPEN_STATUSES } from '../../constants/statusFlow.js';
 
 /** All Prisma access for routing. */
 
@@ -114,7 +116,7 @@ export function findAssignableWithPosition(cutoff: Date) {
       SELECT count(*)::int AS open_jobs
       FROM consignments c
       WHERE c."driverId" = d.id
-        AND c.status <> 'DELIVERED'
+        AND c.status::text IN (${Prisma.join(OPEN_STATUSES)})
     ) j ON true
     WHERE d.active AND d."onShift"
     ORDER BY d.name

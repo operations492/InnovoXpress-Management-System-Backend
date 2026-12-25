@@ -1,0 +1,12 @@
+-- ---------------------------------------------------------------------------
+-- One-time: empty the readable (sealed) copies of driver passwords. Nothing
+-- reads or writes users."appPasswordEnc" any more: an operator types the
+-- password and only Supabase Auth keeps it, as its own hash, so every driver
+-- keeps signing in with the password they have.
+--
+-- Opt-in (see OPT_IN in applyConstraints.ts): run it only once the backend that
+-- stopped saving copies is live and the old one has stopped, because the old one
+-- writes a new copy on every password change. The column itself stays.
+-- Safe to re-run: the second run finds nothing.
+-- ---------------------------------------------------------------------------
+UPDATE public.users SET "appPasswordEnc" = NULL WHERE "appPasswordEnc" IS NOT NULL;

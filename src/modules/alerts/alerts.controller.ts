@@ -15,6 +15,10 @@ export async function list(_req: Request, res: Response) {
   res.status(200).json(await service.list());
 }
 
+export async function updates(_req: Request, res: Response) {
+  res.status(200).json(await service.updates());
+}
+
 export async function claim(req: Request, res: Response) {
   res.status(200).json(await service.claim(String(req.params.id), actor(req)));
 }

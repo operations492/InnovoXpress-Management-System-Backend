@@ -13,19 +13,7 @@
 
 
 -- ---------------------------------------------------------------------
--- 1. One live plan per driver
--- ---------------------------------------------------------------------
--- Superseded routes are kept — last week's plan is worth being able to read — so
--- this is a PARTIAL index rather than a plain unique on driverId. Prisma has no
--- syntax for a WHERE clause on a unique index, hence raw SQL.
-
-CREATE UNIQUE INDEX IF NOT EXISTS routes_one_active_per_driver
-  ON public.routes ("driverId")
-  WHERE status = 'ACTIVE';
-
-
--- ---------------------------------------------------------------------
--- 2. No two stops may claim the same position
+-- 1. No two stops may claim the same position
 -- ---------------------------------------------------------------------
 -- DEFERRABLE is the whole point, and it is why this is not a Prisma @@unique.
 --
@@ -49,7 +37,7 @@ END $$;
 
 
 -- ---------------------------------------------------------------------
--- 3. A stop must sit somewhere real, at a sane position
+-- 2. A stop must sit somewhere real, at a sane position
 -- ---------------------------------------------------------------------
 -- (0,0) is in the Gulf of Guinea and is what a failed geocode leaves behind. A
 -- plan built around it is not a plan.
@@ -77,7 +65,7 @@ END $$;
 
 
 -- ---------------------------------------------------------------------
--- 4. Lock the tables down like every other
+-- 3. Lock the tables down like every other
 -- ---------------------------------------------------------------------
 -- RLS on with no policies, matching the rest of `public`: Supabase publishes these
 -- through PostgREST with a public anon key, and this closes that door. The backend

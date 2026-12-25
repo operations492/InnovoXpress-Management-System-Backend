@@ -11,8 +11,7 @@ import { AppError } from './httpError.js';
  * into a drivers-module storage file would add another cross-module leak for no
  * benefit.
  *
- * Unlike POD, paths carry a RANDOM segment. POD paths are deterministic so that a
- * retry overwrites its own stale object; here a replacement is rare, the old
+ * Paths carry a RANDOM segment, as POD paths do. Here a replacement is rare, the old
  * object is deleted explicitly, and a guessable path buys nothing.
  */
 export type DriverDocKind = 'photo' | 'id-card';

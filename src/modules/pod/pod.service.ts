@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ConsignmentStatus, PodLeg } from '@prisma/client';
+import { PodLeg, type Prisma } from '@prisma/client';
 import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
 /*
@@ -9,11 +9,22 @@ import { AppError } from '../../utils/httpError.js';
  */
 import * as orderDocs from '../orderDocs/orderDocs.service.js';
 import { sniffImage } from '../../utils/imageSniff.js';
-import { STATUS_LABELS } from '../../constants/enums.js';
-import { canTransition } from '../../constants/statusFlow.js';
-import { matchScan, pieceCount, type ScanKeys } from '../../utils/scanMatch.js';
+import { tapOf, type Tap } from '../../utils/lateTap.js';
 import type { PickupBatchBody, PodBody } from '../../schemas/pod.schema.js';
+import { dropStopsForOrders } from '../routes/routes.service.js';
 import * as repo from './pod.repository.js';
+import {
+  captureRefusal,
+  decide,
+  handoverAt,
+  lateReason,
+  LEG_RULES,
+  scanRefusal,
+  senderOf,
+  type Decision,
+  type PodCaller,
+  type ProofFacts,
+} from './pod.rules.js';
 import * as storage from './pod.storage.js';
 
 export interface Actor {
@@ -25,26 +36,6 @@ export interface IncomingFile {
   buffer: Buffer;
   size: number;
 }
-
-/**
- * Each leg closes one half of the job, and each has exactly one status it may be
- * captured from. Capturing proof at the wrong moment is a 409, not a silent
- * overwrite.
- */
-const LEG_RULES = {
-  [PodLeg.PICKUP]: {
-    from: ConsignmentStatus.AT_PICKUP,
-    to: ConsignmentStatus.PICKED_UP,
-    stamp: 'pickedUpAt' as const,
-    label: 'pickup',
-  },
-  [PodLeg.DELIVERY]: {
-    from: ConsignmentStatus.AT_DELIVERY,
-    to: ConsignmentStatus.DELIVERED,
-    stamp: 'deliveredAt' as const,
-    label: 'delivery',
-  },
-};
 
 function validateImage(
   file: IncomingFile | undefined,
@@ -72,59 +63,116 @@ function validateImage(
   return sniffed;
 }
 
-type ScanKeyRow = NonNullable<Awaited<ReturnType<typeof repo.findScanKeys>>>;
+/** What the rules ask about one stop of these orders. In a transaction, as they are in it. */
+async function loadFacts(
+  ids: readonly string[],
+  leg: PodLeg,
+  caller: PodCaller | undefined,
+  keyOf: (id: string) => string | undefined,
+  db?: Prisma.TransactionClient,
+): Promise<Map<string, ProofFacts>> {
+  const stops = await repo.loadBatchFacts(ids, leg, keyOf, db);
+  const paperwork = await orderDocs.paperworkFor([...stops.keys()], leg, senderOf(caller), db);
+  return new Map([...stops].map(([id, stop]) => [id, { ...stop, ...paperwork.get(id)! }]));
+}
 
-/** The codes that belong to one order, in the shape `matchScan` reads. */
-function scanKeysOf(row: ScanKeyRow): ScanKeys {
+interface StoredFiles {
+  photo: repo.StoredFile;
+  signature: repo.StoredFile;
+}
+
+/** Validate both images. Before any read or upload: a cheap reject costs nothing. */
+function checkFiles(files: { photo?: IncomingFile; signature?: IncomingFile }) {
   return {
-    orderNo: row.orderNo,
-    pieces: pieceCount(row),
-    clientReference: row.clientReference,
-    itemCodes: row.items.map((i) => i.barcode),
+    photo: validateImage(files.photo, 'photo', env.POD_MAX_PHOTO_BYTES),
+    signature: validateImage(files.signature, 'signature', env.POD_MAX_SIGNATURE_BYTES),
   };
 }
 
-function scanMismatch(orderNo: string) {
-  return new AppError(409, 'SCAN_MISMATCH', `That barcode does not belong to ${orderNo}`);
+/**
+ * Upload both files under new names. If the second fails, the first goes too. The
+ * folder is the order's id, or the batch's own for a pair that many orders share.
+ */
+async function storeFiles(
+  folder: string,
+  leg: PodLeg,
+  files: { photo?: IncomingFile; signature?: IncomingFile },
+  types: ReturnType<typeof checkFiles>,
+): Promise<StoredFiles> {
+  const file = (kind: 'photo' | 'signature'): repo.StoredFile => ({
+    path: storage.objectPath(folder, leg, kind, types[kind].ext),
+    mime: types[kind].mime,
+    bytes: files[kind]!.size,
+  });
+  const stored = { photo: file('photo'), signature: file('signature') };
+
+  try {
+    await storage.uploadObject(stored.photo.path, files.photo!.buffer, stored.photo.mime);
+    await storage.uploadObject(
+      stored.signature.path,
+      files.signature!.buffer,
+      stored.signature.mime,
+    );
+  } catch (e) {
+    await storage.removeObjects([stored.photo.path, stored.signature.path]);
+    throw e;
+  }
+  return stored;
 }
 
 /**
- * Cleanup after a failed capture that cannot destroy a proof which won a race.
- *
- * Object paths are deterministic (`<id>/<leg>/photo.<ext>`) and uploads upsert,
- * so when two captures of the same leg overlap — a retried batch catching up
- * with the original still running, a double send — the loser's paths can be
- * the very objects the winner's committed row points at. Deleting them blindly
- * would leave a PICKED_UP or DELIVERED order whose proof files are gone. So the
- * row is re-read and only paths no committed proof references are removed.
- * Returns that row so the caller can recognise its own replay.
+ * Cleanup after a failed write that cannot destroy a proof which was saved after
+ * all: a commit whose answer got lost looks like a failure from here. So the rows
+ * are read again and only paths no proof points at are removed: no proof of ANY
+ * order of the batch, when the files are a batch's. When that cannot be checked,
+ * nothing is removed: a stray file is harmless, a proof without its photo is not.
  */
-async function removeUnreferenced(consignmentId: string, leg: PodLeg, paths: string[]) {
-  const committed = await repo.findProof(consignmentId, leg).catch(() => null);
-  await storage.removeObjects(
-    paths.filter((p) => p !== committed?.photoPath && p !== committed?.signaturePath),
-  );
-  return committed;
+async function removeUnreferenced(owner: repo.FileOwner, stored: StoredFiles | null) {
+  if (!stored) return;
+  const paths = [stored.photo.path, stored.signature.path];
+  const used = await repo.findUsedPaths(owner, paths).catch(() => null);
+  if (used) await storage.removeObjects(paths.filter((p) => !used.has(p)));
 }
+
+/** Where a proof was taken, as the phone says. Nothing for one that is sent as it is taken. */
+function placeOf(tap: Tap | null): Pick<repo.ProofInput, 'fix' | 'liveFixUntil'> {
+  if (!tap) return {};
+  const { occurredAt, fix } = tap;
+  const now = new Date();
+  return {
+    // As for a ping: a phone's clock can be ahead, and no position is from the future.
+    fix: fix && { ...fix, recordedAt: fix.recordedAt > now ? now : fix.recordedAt },
+    liveFixUntil: new Date(occurredAt.getTime() + env.POSITION_LIVE_SECONDS * 1000),
+  };
+}
+
+/** Read, decide and write this many times before asking the phone to come back. */
+const MAX_TRIES = 3;
 
 /**
  * Capture proof for one leg and, in the same breath, advance the order.
  *
  * Ordering is deliberate:
  *   1. validate in memory      — cheap rejects before any network cost
- *   2. pre-flight read         — wrong status / already captured fails here
+ *   2. read and decide         — wrong status / already captured fails here, and a
+ *                                driver's late proof finds its place (see `decide`)
  *   3. upload both files       — storage first, so a proof row can never point
  *                                at bytes that were never written
  *   4. one transaction         — CAS the status, insert the proof, write the
  *                                audit event; all three or none
- *   5. compensate on failure   — best-effort delete of the just-written objects
+ *   5. decide again            — if the order moved between 2 and 4, with the
+ *                                files already uploaded
+ *   6. compensate on failure   — best-effort delete of the just-written objects
  *
  * Doing it the other way round (row first, upload second) would allow an order
  * marked DELIVERED whose proof file does not exist. That is the exact failure
  * this feature exists to prevent.
  *
- * `opts.batchId` tags the proof as one of several a batch pickup wrote under a
- * single signature; a single capture leaves it null.
+ * `opts.caller` is who sends it; without it the call is treated as an operator's.
+ *
+ * `savedToHistory` means the proof was kept but does not count for the stop. A
+ * driver who may no longer open the order gets no proofs back: the links would be
+ * to somebody else's photo.
  */
 export async function captureProof(
   consignmentId: string,
@@ -133,16 +181,24 @@ export async function captureProof(
   body: PodBody,
   actor: Actor,
   idempotencyKey?: string,
-  opts: { batchId?: string } = {},
+  opts: { caller?: PodCaller } = {},
 ) {
-  const { replayed } = await captureLeg(consignmentId, leg, files, body, actor, idempotencyKey, opts);
-  return { proof: await getProofs(consignmentId), replayed };
+  const { replayed, savedToHistory, mayRead } = await captureLeg(
+    consignmentId,
+    leg,
+    files,
+    body,
+    actor,
+    idempotencyKey,
+    opts.caller,
+  );
+  // The last delivery of a route finishes the route. On a repeat too: the first answer
+  // may have been lost before it got this far.
+  if (leg === PodLeg.DELIVERY && !savedToHistory) await dropStopsForOrders([consignmentId]);
+  return { proof: mayRead ? await getProofs(consignmentId) : [], replayed, savedToHistory };
 }
 
-/**
- * `captureProof` without the read-back. The batch pickup calls this directly so
- * twenty-five orders do not mint fifty signed links nobody will open.
- */
+/** `captureProof` without what comes after the write. */
 async function captureLeg(
   consignmentId: string,
   leg: PodLeg,
@@ -150,135 +206,123 @@ async function captureLeg(
   body: PodBody,
   actor: Actor,
   idempotencyKey: string | undefined,
-  opts: { batchId?: string },
-): Promise<{ replayed: boolean }> {
-  const rule = LEG_RULES[leg];
+  caller: PodCaller | undefined,
+): Promise<{ replayed: boolean; savedToHistory: boolean; mayRead: boolean }> {
+  const types = checkFiles(files);
+  const tap = tapOf(body, caller?.role ?? '');
 
-  const photo = validateImage(files.photo, 'photo', env.POD_MAX_PHOTO_BYTES);
-  const signature = validateImage(files.signature, 'signature', env.POD_MAX_SIGNATURE_BYTES);
-
-  const consignment = await repo.findConsignmentForPod(consignmentId);
-  if (!consignment) throw AppError.notFound('Consignment not found');
-
-  const existingProof = await repo.findProof(consignmentId, leg);
-
-  if (existingProof) {
-    // A retry of a request whose response was lost should not look like a
-    // conflict — that is the normal case on a phone with poor signal.
-    if (idempotencyKey && existingProof.idempotencyKey === idempotencyKey) {
-      return { replayed: true };
-    }
-    throw AppError.conflict(`The ${rule.label} proof has already been captured`);
-  }
-
-  if (consignment.status !== rule.from) {
-    throw AppError.conflict(
-      `${rule.label === 'pickup' ? 'Pickup' : 'Delivery'} proof can only be captured when the order is ` +
-        `${STATUS_LABELS[rule.from]} — it is currently ${STATUS_LABELS[consignment.status]}`,
-    );
-  }
-
-  if (!consignment.driverId) {
-    throw AppError.conflict('The order has no driver, so nobody can capture proof for it');
-  }
-
-  if (!canTransition(consignment.status, rule.to, 'POD')) {
-    throw AppError.conflict('That status change is not allowed');
-  }
-
-  /*
-   * Scan check. When the app says which barcode it read, that barcode must
-   * belong to this order — a parcel from another order is exactly what the scan
-   * exists to catch. Optional: an app that sends no code is not checked.
-   * Before any upload, like every other refusal here.
-   */
-  if (body.scanCode) {
-    const keys = await repo.findScanKeys(consignmentId);
-    if (!keys) throw AppError.notFound('Consignment not found');
-    if (!matchScan(body.scanCode, scanKeysOf(keys))) throw scanMismatch(keys.orderNo);
-  }
-
-  /*
-   * Paperwork gate. A document the operator marked "sign at this stop" must have
-   * its signature before the leg may be closed - that flag is a rule, not a hint.
-   *
-   * Checked here, after the status guards and before anything is uploaded, so a
-   * refusal costs a message and leaves no orphaned objects in storage.
-   *
-   * There is deliberately NO waive path: clearing the requirement is an operator
-   * action on the document itself, which leaves a record of who decided the stop
-   * could go unsigned. The cost is real and was accepted - a driver whose
-   * signature pad is dead cannot close the stop until dispatch clears the flag.
-   */
-  const unsigned = await orderDocs.blockingDocuments(consignmentId, leg);
-  if (unsigned.length) {
-    throw AppError.conflict(
-      `The ${unsigned.join(' and ')} must be signed at this stop before proof can be captured`,
-    );
-  }
-
-  const photoPath = storage.objectPath(consignmentId, leg, 'photo', photo.ext);
-  const signaturePath = storage.objectPath(consignmentId, leg, 'signature', signature.ext);
-
-  await storage.uploadObject(photoPath, files.photo!.buffer, photo.mime);
+  let stored: StoredFiles | null = null;
   try {
-    await storage.uploadObject(signaturePath, files.signature!.buffer, signature.mime);
+    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+      const facts = await loadFacts([consignmentId], leg, caller, () => idempotencyKey);
+      const decision = decide(facts.get(consignmentId), leg, caller, tap);
+      if (decision instanceof AppError) throw decision;
+      const { action, mayRead } = decision;
+
+      if (action === 'REPLAY') {
+        // Another copy of this send landed while this one was uploading.
+        await removeUnreferenced({ consignmentId }, stored);
+        const savedToHistory = decision.facts.stored === 'HISTORY';
+        return { replayed: true, savedToHistory, mayRead };
+      }
+      if (action === 'CAPTURE') {
+        // Before anything is uploaded, so a refusal costs a message and leaves no
+        // orphaned objects in storage.
+        const refused = captureRefusal(decision.facts, leg, body.scanCode);
+        // Only a batch names the other reasons; here they have always been a CONFLICT.
+        if (refused?.code === 'SCAN_MISMATCH') throw refused;
+        if (refused) throw AppError.conflict(refused.message);
+      }
+
+      stored ??= await storeFiles(consignmentId, leg, files, types);
+
+      const proof: repo.ProofInput = {
+        consignmentId,
+        leg,
+        ...stored,
+        signedByName: body.signedByName,
+        itemCount: body.itemCount,
+        // A driver's proof is theirs, with their position on it, whoever has the
+        // order now. An operator may name the driver they are standing in for.
+        driverId:
+          decision.driverId ?? body.capturedByDriverId ?? decision.facts.order.driverId!,
+        ...placeOf(tap),
+        actorId: actor.id,
+        idempotencyKey,
+        scanCode: body.scanCode ?? null,
+        scanMethod: body.scanMethod ?? null,
+      };
+      const written = await writeDecision(decision, proof, actor, body.note, tap);
+      if (written) return { replayed: false, savedToHistory: action === 'HISTORY', mayRead };
+    }
+
+    // Not a 409: the phone would take that for a refusal.
+    throw new AppError(
+      503,
+      'ORDER_BUSY',
+      'The order kept changing while the proof was being saved, please retry',
+    );
   } catch (e) {
-    await removeUnreferenced(consignmentId, leg, [photoPath]);
+    await removeUnreferenced({ consignmentId }, stored);
     throw e;
   }
+}
 
-  try {
-    await repo.captureProofTx({
-      consignmentId,
-      leg,
-      from: rule.from,
-      to: rule.to,
-      stamp: rule.stamp,
-      photo: { path: photoPath, mime: photo.mime, bytes: files.photo!.size },
-      signature: { path: signaturePath, mime: signature.mime, bytes: files.signature!.size },
-      signedByName: body.signedByName,
-      itemCount: body.itemCount,
-      driverId: body.capturedByDriverId ?? consignment.driverId,
-      actorId: actor.id,
-      actorEmail: actor.email,
-      note: body.note ?? `${rule.label === 'pickup' ? 'Pickup' : 'Delivery'} proof captured`,
-      idempotencyKey,
-      scanCode: body.scanCode ?? null,
-      scanMethod: body.scanMethod ?? null,
-      batchId: opts.batchId ?? null,
+const captureNote = (leg: PodLeg) => `${LEG_RULES[leg].label} proof captured`;
+
+/** Write what `decide` settled on. False = the order changed meanwhile; decide again. */
+async function writeDecision(
+  decision: Decision,
+  proof: repo.ProofInput,
+  actor: Actor,
+  note: string | undefined,
+  tap: Tap | null,
+): Promise<boolean> {
+  const { action, facts, driverId, holdsOrder } = decision;
+  const { from, to, stamp } = LEG_RULES[proof.leg];
+  const seen = { status: facts.order.status, driverId: facts.order.driverId };
+  const capturedAt = handoverAt(decision, proof.leg, proof.driverId, new Date(), tap);
+  const timeKnown = tap !== null;
+
+  if (action === 'HISTORY') {
+    const driver = await repo.findDriverName(proof.driverId);
+    return repo.saveProofToHistoryTx({
+      ...proof,
+      seen,
+      reason: lateReason(driver?.name),
+      capturedAt,
+      timeKnown,
+      archiveCurrent: holdsOrder,
     });
-  } catch (e) {
-    // The status did not move for this request, so its objects belong to
-    // nothing — unless an overlapping capture of the same leg committed onto the
-    // same paths, in which case they are that proof's evidence and stay.
-    const raced = await removeUnreferenced(consignmentId, leg, [photoPath, signaturePath]);
-
-    // An overlapping attempt with the same key committed first (a retry whose
-    // original was still running). Whichever way this one lost — the status CAS
-    // or the one-proof-per-leg unique index — that is a replay, not a failure.
-    if (idempotencyKey && raced?.idempotencyKey === idempotencyKey) {
-      return { replayed: true };
-    }
-    throw e;
   }
 
-  return { replayed: false };
+  const signatureIds = facts.returning;
+  if (action === 'ATTACH') {
+    return repo.attachProofTx({ ...proof, signatureIds, seen, capturedAt, timeKnown });
+  }
+  return repo.captureProofTx({
+    ...proof,
+    signatureIds,
+    from,
+    to,
+    stamp,
+    actorEmail: actor.email,
+    note: note ?? captureNote(proof.leg),
+    // Without a tap the database's own clock says when, as it always has.
+    at: tap ? capturedAt : undefined,
+    heldBy: driverId ?? undefined,
+  });
 }
 
-/* ------------------------------------------------------------- batch pickup */
-
-export interface BatchCaller {
+export interface BatchCaller extends PodCaller {
   actor: Actor;
-  role: string;
-  driverId: string | null;
 }
 
-interface BatchFailure {
+/** An order as the answer names it. Neither number for one that is not the caller's. */
+interface BatchOrder {
   id: string;
   orderNo: string | null;
-  code: string;
-  message: string;
+  clientReference: string | null;
 }
 
 /**
@@ -301,17 +345,23 @@ function batchIdFor(idempotencyKey: string): string {
 
 /**
  * One shared pickup for many orders: one shipper name, ONE signature and ONE
- * photo, and every scanned order becomes PICKED_UP with its own proof row and
- * its own copy of both files (so each order's proof stands alone, exactly as a
- * single capture would have left it).
+ * photo, stored once, and every scanned order becomes PICKED_UP with its own proof
+ * row pointing at them.
  *
- * Partial success, like bulk assign: each order is checked and captured in
- * turn, and a refusal lands in `failed[]` without stopping the rest. A failure
- * that is not a rule (storage down, database error) stops the batch and
- * propagates; a retry with the same Idempotency-Key replays the orders already
- * done (each proof carries `<key>:<consignmentId>`) and carries on.
+ * Partial success, like bulk assign: each order is judged on its own, and a refusal
+ * lands in `failed[]` without stopping the rest. A failure that is not a rule
+ * (storage down, database error) saves nothing and propagates as a 5xx, on which the
+ * phone sends the batch again; an order in `failed[]` it deletes. Each proof carries
+ * `<key>:<consignmentId>`, so a repeat with the same Idempotency-Key replays the
+ * orders already stored, whichever they are, and carries on with the others.
  *
- * Ownership is checked here — the single POD route gets it from middleware, but
+ * Judged twice: before the upload, so a request that is all repeats and refusals
+ * stores nothing, and again with the orders locked, because the upload takes seconds
+ * and dispatch may have changed one meanwhile. That one is then judged like any late
+ * proof (see `decide`): attached, it is in `pickedUp`; kept only as history, it is in
+ * `savedToHistory`, which is not a refusal and needs nothing from the driver.
+ *
+ * Ownership is judged here too — the single POD route gets it from middleware, but
  * a batch names its orders in the body. A driver gets the same FORBIDDEN for an
  * order that is not theirs and one that does not exist, so ids cannot be probed.
  */
@@ -322,110 +372,141 @@ export async function captureBatchPickup(
   idempotencyKey: string,
 ) {
   // A missing or broken file is a 400 for the whole request, as for one order.
-  validateImage(files.photo, 'photo', env.POD_MAX_PHOTO_BYTES);
-  validateImage(files.signature, 'signature', env.POD_MAX_SIGNATURE_BYTES);
+  const types = checkFiles(files);
 
+  const leg = PodLeg.PICKUP;
   const batchId = batchIdFor(idempotencyKey);
-  const isDriver = caller.role === 'driver';
+  const actorId = caller.actor.id;
+  const sent = new Map(input.orders.map((o) => [o.consignmentId, o]));
+  const ids = [...sent.keys()];
+  const keyOf = (id: string) => `${idempotencyKey}:${id}`;
+  const tap = tapOf(input, caller.role);
+  const place = placeOf(tap);
+  const senderId = senderOf(caller);
+  const sender = senderId ? await repo.findDriverName(senderId) : null;
 
-  const pickedUp: { id: string; orderNo: string | null; replayed: boolean }[] = [];
-  const failed: BatchFailure[] = [];
-  const seen = new Set<string>();
+  const judge = (facts: Map<string, ProofFacts>, now: Date) => {
+    const rows: repo.BatchRow[] = [];
+    const pickedUp: (BatchOrder & { replayed: boolean })[] = [];
+    const savedToHistory: BatchOrder[] = [];
+    const failed: (BatchOrder & { code: string; message: string })[] = [];
 
-  for (const order of input.orders) {
-    const id = order.consignmentId;
-    if (seen.has(id)) continue; // the schema refuses duplicates; belt and braces
-    seen.add(id);
-
-    let orderNo: string | null = null;
-    const fail = (code: string, message: string) => failed.push({ id, orderNo, code, message });
-
-    const consignment = await repo.findConsignmentForPod(id);
-    if (isDriver && (!consignment || !caller.driverId || consignment.driverId !== caller.driverId)) {
-      fail('FORBIDDEN', 'This consignment is not assigned to you');
-      continue;
-    }
-    if (!consignment) {
-      fail('NOT_FOUND', 'Consignment not found');
-      continue;
-    }
-
-    const keys = await repo.findScanKeys(id);
-    if (!keys) {
-      fail('NOT_FOUND', 'Consignment not found');
-      continue;
-    }
-    orderNo = keys.orderNo;
-
-    if (!matchScan(order.scanCode, scanKeysOf(keys))) {
-      const e = scanMismatch(keys.orderNo);
-      fail(e.code, e.message);
-      continue;
-    }
-
-    const key = `${idempotencyKey}:${id}`;
-    const existing = await repo.findProof(id, PodLeg.PICKUP);
-    const replay = existing?.idempotencyKey === key;
-
-    if (existing && !replay) {
-      fail('ALREADY_PICKED_UP', 'The pickup proof has already been captured');
-      continue;
-    }
-
-    if (!replay) {
-      if (consignment.status !== ConsignmentStatus.AT_PICKUP) {
-        fail(
-          'WRONG_STATUS',
-          `Pickup proof can only be captured when the order is ${STATUS_LABELS[ConsignmentStatus.AT_PICKUP]}` +
-            ` — it is currently ${STATUS_LABELS[consignment.status]}`,
-        );
+    for (const [id, scanned] of sent) {
+      const decision = decide(facts.get(id), leg, caller, tap);
+      if (decision instanceof AppError) {
+        const { code, message } = decision;
+        failed.push({ id, orderNo: null, clientReference: null, code, message });
         continue;
       }
+      const { action, facts: stop, driverId, holdsOrder } = decision;
+      const { orderNo, clientReference, status } = stop.order;
+      const order: BatchOrder = { id, orderNo, clientReference };
 
-      // The paperwork gate, asked up front so the refusal can carry its own code.
-      // captureProof asks again; the answer is the same.
-      const unsigned = await orderDocs.blockingDocuments(id, PodLeg.PICKUP);
-      if (unsigned.length) {
-        fail(
-          'DOCUMENTS_UNSIGNED',
-          `The ${unsigned.join(' and ')} must be signed at this stop before proof can be captured`,
-        );
+      if (action === 'REPLAY') {
+        // The first answer may never have arrived, so this one must say the same: a driver
+        // told that a cancelled order is picked up drives off with the parcel.
+        if (stop.stored === 'HISTORY') savedToHistory.push(order);
+        else pickedUp.push({ ...order, replayed: true });
         continue;
       }
+      if (action === 'CAPTURE') {
+        // The parcel first: with the wrong one in hand nothing else matters yet.
+        const refused = scanRefusal(stop, scanned.scanCode) ?? captureRefusal(stop, leg);
+        if (refused) {
+          failed.push({ ...order, code: refused.code, message: refused.message });
+          continue;
+        }
+      }
+
+      const proofDriverId = driverId ?? stop.order.driverId!;
+      rows.push({
+        action,
+        consignmentId: id,
+        leg,
+        from: status,
+        driverId: proofDriverId,
+        ...place,
+        actorId,
+        signedByName: input.signedByName,
+        itemCount: scanned.itemCount,
+        idempotencyKey: keyOf(id),
+        scanCode: scanned.scanCode,
+        scanMethod: scanned.scanMethod,
+        batchId,
+        capturedAt: handoverAt(decision, leg, proofDriverId, now, tap),
+        timeKnown: tap !== null,
+        signatureIds: stop.returning,
+        archiveCurrent: holdsOrder,
+        note: scanned.note ?? input.note ?? captureNote(leg),
+        reason: lateReason(sender?.name),
+      });
+      if (action === 'HISTORY') savedToHistory.push(order);
+      else pickedUp.push({ ...order, replayed: false });
     }
 
-    try {
-      const { replayed } = await captureLeg(
-        id,
-        PodLeg.PICKUP,
-        files,
-        {
-          signedByName: input.signedByName,
-          itemCount: order.itemCount,
-          note: order.note ?? input.note,
-          scanCode: order.scanCode,
-          scanMethod: order.scanMethod,
-        },
-        caller.actor,
-        key,
-        { batchId },
-      );
-      pickedUp.push({ id, orderNo, replayed });
-    } catch (e) {
-      if (!(e instanceof AppError)) throw e;
-      fail(e.code, e.message);
-    }
+    const counts = { requested: ids.length, pickedUp: pickedUp.length, failed: failed.length };
+    return { rows, answer: { batchId, pickedUp, savedToHistory, failed, counts } };
+  };
+
+  const first = judge(await loadFacts(ids, leg, caller, keyOf), new Date());
+  if (first.rows.length === 0) return first.answer;
+
+  const stored = await storeFiles(`batch-${batchId}`, leg, files, types);
+  try {
+    const { answer, written } = await repo.captureBatchTx({
+      ids,
+      leg,
+      ...stored,
+      actorId,
+      actorEmail: caller.actor.email,
+      judge: async (tx, at) => judge(await loadFacts(ids, leg, caller, keyOf, tx), at),
+    });
+    // Another copy of this send landed meanwhile, or no order takes a proof any more.
+    if (written === 0) await removeUnreferenced({ batchId }, stored);
+    return answer;
+  } catch (e) {
+    await removeUnreferenced({ batchId }, stored);
+    throw e;
   }
+}
 
+type ProofRow = Awaited<ReturnType<typeof repo.listProofs>>[number];
+
+/** What the current and the earlier proofs both show: who, when, where, and the files. */
+async function proofFields(p: ProofRow) {
   return {
-    batchId,
-    pickedUp,
-    failed,
-    counts: {
-      requested: seen.size,
-      pickedUp: pickedUp.length,
-      failed: failed.length,
+    leg: p.leg,
+    capturedAt: p.capturedAt,
+    signedByName: p.signedByName,
+    itemCount: p.itemCount,
+    capturedByDriver: p.capturedByDriver,
+    photo: {
+      mime: p.photoMime,
+      bytes: p.photoBytes,
+      url: await storage.signedUrl(p.photoPath),
     },
+    signature: {
+      mime: p.signatureMime,
+      bytes: p.signatureBytes,
+      url: await storage.signedUrl(p.signaturePath),
+    },
+    // Where the driver was, snapshotted from driver_positions at capture.
+    // fixAt is the device's fix time, not the capture time, so a stale
+    // position can be told apart from a fresh one. Null when no fix existed.
+    gps:
+      p.podLat != null && p.podLng != null
+        ? {
+            lat: p.podLat,
+            lng: p.podLng,
+            accuracyM: p.podAccuracyM,
+            fixAt: p.podFixAt?.toISOString() ?? null,
+          }
+        : null,
+    // The barcode read at the handover ('SCANNED' or 'KEYED'); null when the
+    // app did not scan.
+    scanCode: p.scanCode,
+    scanMethod: p.scanMethod,
+    expiresInSeconds: env.POD_SIGNED_URL_TTL,
   };
 }
 
@@ -441,41 +522,29 @@ export async function getProofs(consignmentId: string) {
 
   return Promise.all(
     proofs.map(async (p) => ({
-      leg: p.leg,
-      capturedAt: p.capturedAt,
-      signedByName: p.signedByName,
-      itemCount: p.itemCount,
-      capturedByDriver: p.capturedByDriver,
-      photo: {
-        mime: p.photoMime,
-        bytes: p.photoBytes,
-        url: await storage.signedUrl(p.photoPath),
-      },
-      signature: {
-        mime: p.signatureMime,
-        bytes: p.signatureBytes,
-        url: await storage.signedUrl(p.signaturePath),
-      },
+      ...(await proofFields(p)),
       replacedAt: p.replacedAt,
-      // Where the driver was, snapshotted from driver_positions at capture.
-      // fixAt is the device's fix time, not the capture time, so a stale
-      // position can be told apart from a fresh one. Null when no fix existed.
-      gps:
-        p.podLat != null && p.podLng != null
-          ? {
-              lat: p.podLat,
-              lng: p.podLng,
-              accuracyM: p.podAccuracyM,
-              fixAt: p.podFixAt?.toISOString() ?? null,
-            }
-          : null,
-      // The barcode read at the handover ('SCANNED' or 'KEYED'); null when the
-      // app did not scan. `batch` is set when one signature covered several
-      // orders, with how many proofs share it.
-      scanCode: p.scanCode,
-      scanMethod: p.scanMethod,
+      // Set when one signature covered several orders, with how many proofs share it.
       batch: p.batchId ? { id: p.batchId, size: batchSizes.get(p.batchId) ?? 1 } : null,
-      expiresInSeconds: env.POD_SIGNED_URL_TTL,
+    })),
+  );
+}
+
+/**
+ * The proofs that no longer count, newest first, each with why. Operators only:
+ * an installed driver app that sees any proof for a stop deletes its own copy.
+ */
+export async function getEarlierProofs(consignmentId: string) {
+  const proofs = await repo.listEarlierProofs(consignmentId);
+  return Promise.all(
+    proofs.map(async (p) => ({
+      id: p.id,
+      ...(await proofFields(p)),
+      supersededAt: p.supersededAt,
+      supersededReason: p.supersededReason,
+      // It came too late to be the proof of the stop. "Use the earlier proof" never
+      // takes one of these from a driver other than the one the order ends up with.
+      neverCounted: p.lateAs === 'HISTORY',
     })),
   );
 }
@@ -484,10 +553,10 @@ export async function getProofs(consignmentId: string) {
  * Replace the files on an existing proof — a blurry photo, a mis-tapped
  * signature. Admin only.
  *
- * Overwrites the objects and updates the metadata, but deliberately does NOT
- * touch the status and does NOT insert a second proof row: the chain stays
- * forward-only and the one-proof-per-leg rule holds. Without this, the absence
- * of any exception state would make a bad photo permanently unfixable.
+ * Points the current proof at the new files and updates the metadata, but
+ * deliberately does NOT touch the status and does NOT insert a second proof row.
+ * The files it replaces stay in storage under their own names: after a batch pickup
+ * the other orders still show them.
  */
 export async function replaceProofFiles(
   consignmentId: string,
@@ -498,22 +567,13 @@ export async function replaceProofFiles(
   const existing = await repo.findProof(consignmentId, leg);
   if (!existing) throw AppError.notFound('No proof has been captured for this leg');
 
-  const photo = validateImage(files.photo, 'photo', env.POD_MAX_PHOTO_BYTES);
-  const signature = validateImage(files.signature, 'signature', env.POD_MAX_SIGNATURE_BYTES);
-
-  const photoPath = storage.objectPath(consignmentId, leg, 'photo', photo.ext);
-  const signaturePath = storage.objectPath(consignmentId, leg, 'signature', signature.ext);
-
-  await storage.uploadObject(photoPath, files.photo!.buffer, photo.mime);
-  await storage.uploadObject(signaturePath, files.signature!.buffer, signature.mime);
-
-  await repo.replaceProofFiles(
-    consignmentId,
-    leg,
-    { path: photoPath, mime: photo.mime, bytes: files.photo!.size },
-    { path: signaturePath, mime: signature.mime, bytes: files.signature!.size },
-    actor.id,
-  );
+  const stored = await storeFiles(consignmentId, leg, files, checkFiles(files));
+  try {
+    await repo.replaceProofFiles(existing.id, stored.photo, stored.signature, actor.id);
+  } catch (e) {
+    await removeUnreferenced({ consignmentId }, stored);
+    throw e;
+  }
 
   return getProofs(consignmentId);
 }

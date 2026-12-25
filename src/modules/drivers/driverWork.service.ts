@@ -1,6 +1,8 @@
 import { ConsignmentStatus } from '@prisma/client';
 import * as repo from './drivers.repository.js';
 import { buildPageMeta, paginate } from '../../utils/pagination.js';
+import { chatUnreadOf } from '../chat/chat.order.service.js';
+import { hiddenFromDriver } from '../routes/routes.service.js';
 import type { DriverConsignmentRow } from './drivers.repository.js';
 
 /**
@@ -26,6 +28,8 @@ const NEXT_ACTION: Record<ConsignmentStatus, string> = {
   [ConsignmentStatus.EN_ROUTE_TO_DELIVERY]: 'ARRIVE_AT_DELIVERY',
   [ConsignmentStatus.AT_DELIVERY]: 'CAPTURE_DELIVERY_PROOF',
   [ConsignmentStatus.DELIVERED]: 'NONE',
+  [ConsignmentStatus.FAILED]: 'NONE',
+  [ConsignmentStatus.CANCELLED]: 'NONE',
 };
 
 function withNextAction(row: DriverConsignmentRow) {
@@ -46,6 +50,12 @@ function withNextAction(row: DriverConsignmentRow) {
   };
 }
 
+/** The rows as the phone gets them, each with what this driver has not read of its chat. */
+async function forPhone(driverId: string, rows: DriverConsignmentRow[]) {
+  const chatOf = await chatUnreadOf(rows.map((r) => r.id), driverId);
+  return rows.map((row) => ({ ...withNextAction(row), ...chatOf(row.id) }));
+}
+
 /**
  * `driverId` must come from the token, never from a query parameter — otherwise
  * a driver reads someone else's run by editing the URL.
@@ -59,6 +69,8 @@ export interface MyConsignmentsQuery {
   includeDelivered?: boolean;
   page?: number;
   pageSize?: number;
+  /** The app lists every Sent route. Builds that send no version show one at a time. */
+  severalRoutes?: boolean;
 }
 
 /**
@@ -76,10 +88,12 @@ export interface MyConsignmentsQuery {
 export async function myConsignments(driverId: string, query: MyConsignmentsQuery = {}) {
   const scope: repo.DriverScope =
     query.scope ?? (query.includeDelivered ? 'all' : 'live');
+  const hidden =
+    scope === 'delivered' ? [] : await hiddenFromDriver(driverId, query.severalRoutes ?? false);
 
   if (query.page === undefined) {
-    const rows = await repo.findConsignmentsForDriver(driverId, scope);
-    return { data: rows.map(withNextAction) };
+    const rows = await repo.findConsignmentsForDriver(driverId, scope, hidden);
+    return { data: await forPhone(driverId, rows) };
   }
 
   const page = query.page;
@@ -91,9 +105,9 @@ export async function myConsignments(driverId: string, query: MyConsignmentsQuer
    * them would double the wait for no benefit.
    */
   const [rows, total] = await Promise.all([
-    repo.findConsignmentsForDriver(driverId, scope, paginate(page, pageSize)),
-    repo.countConsignmentsForDriver(driverId, scope),
+    repo.findConsignmentsForDriver(driverId, scope, hidden, paginate(page, pageSize)),
+    repo.countConsignmentsForDriver(driverId, scope, hidden),
   ]);
 
-  return { data: rows.map(withNextAction), meta: buildPageMeta(total, page, pageSize) };
+  return { data: await forPhone(driverId, rows), meta: buildPageMeta(total, page, pageSize) };
 }

@@ -40,6 +40,10 @@ export const TRANSITIONS: Record<
     DELIVERED: 'POD', // delivery leg only
   },
   DELIVERED: {}, // terminal
+  // Neither is a step on the path: an operator closes an order off, or reopens
+  // it, only through override-status (consignments.override.service.ts).
+  FAILED: {},
+  CANCELLED: {},
 };
 
 /** True only if `from -> to` exists AND is traversable by this mechanism. */
@@ -70,14 +74,69 @@ export const MANUAL_STATUS_TARGETS = [
   ConsignmentStatus.AT_DELIVERY,
 ] as const;
 
-/** An order may still be edited while it has not physically moved. */
-export const EDITABLE_STATUSES: ConsignmentStatus[] = [
+/** The path itself, in order. FAILED and CANCELLED are not steps on it. */
+export const STATUS_ORDER: readonly ConsignmentStatus[] = [
   ConsignmentStatus.UNASSIGNED,
   ConsignmentStatus.ASSIGNED,
+  ConsignmentStatus.EN_ROUTE_TO_PICKUP,
+  ConsignmentStatus.AT_PICKUP,
+  ConsignmentStatus.PICKED_UP,
+  ConsignmentStatus.EN_ROUTE_TO_DELIVERY,
+  ConsignmentStatus.AT_DELIVERY,
+  ConsignmentStatus.DELIVERED,
 ];
 
-export const TERMINAL_STATUSES: ConsignmentStatus[] = [ConsignmentStatus.DELIVERED];
+/** How far along the path a status is; -1 for FAILED and CANCELLED. */
+export function stepOf(status: ConsignmentStatus): number {
+  return STATUS_ORDER.indexOf(status);
+}
 
-export function isEditable(status: ConsignmentStatus): boolean {
-  return EDITABLE_STATUSES.includes(status);
+/**
+ * Work still to be done. This is what "not Delivered" used to mean, and it no
+ * longer does: a failed or cancelled order is not delivered either. Every list,
+ * load count, alert and map that asks "what is still open?" reads this one.
+ */
+export const OPEN_STATUSES: ConsignmentStatus[] = STATUS_ORDER.filter(
+  (s) => s !== ConsignmentStatus.DELIVERED,
+);
+
+/** Ended without a delivery. The driver, if any, is kept for the record. */
+export const CLOSED_OFF_STATUSES: ConsignmentStatus[] = [
+  ConsignmentStatus.FAILED,
+  ConsignmentStatus.CANCELLED,
+];
+
+/**
+ * What a driver's phone may ever be sent. Installed app builds do not know
+ * FAILED or CANCELLED, so those orders are closed to the driver everywhere.
+ */
+export const DRIVER_VISIBLE_STATUSES: ConsignmentStatus[] = [...STATUS_ORDER];
+
+export const TERMINAL_STATUSES: ConsignmentStatus[] = [
+  ConsignmentStatus.DELIVERED,
+  ...CLOSED_OFF_STATUSES,
+];
+
+export function isOpen(status: string): boolean {
+  return (OPEN_STATUSES as string[]).includes(status);
+}
+
+export function isClosedOff(status: string): boolean {
+  return (CLOSED_OFF_STATUSES as string[]).includes(status);
+}
+
+/**
+ * The run has not started, so nothing real can be contradicted by an edit. From
+ * then on an order can still be edited, but the operator says why.
+ */
+export function isBeforeStart(status: ConsignmentStatus): boolean {
+  return status === ConsignmentStatus.UNASSIGNED || status === ConsignmentStatus.ASSIGNED;
+}
+
+/**
+ * A quote can change until the run starts, whatever may be edited on the order:
+ * the customer was quoted a price before the work began.
+ */
+export function isQuoteOpen(status: ConsignmentStatus): boolean {
+  return isBeforeStart(status);
 }

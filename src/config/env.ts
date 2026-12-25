@@ -36,14 +36,6 @@ const envSchema = z.object({
   DRIVER_DOCS_MAX_BYTES: z.coerce.number().int().positive().default(10_485_760),
   /// Must outlast the console roster poll, or faces go blank between refetches.
   DRIVER_DOCS_SIGNED_URL_TTL: z.coerce.number().int().positive().default(3_600),
-  /** Domain of the generated driver sign-in addresses; no mailbox needs to exist. */
-  DRIVER_LOGIN_DOMAIN: z.string().min(3).default('drivers.innovoxpress.com'),
-  /**
-   * Key that seals driver app passwords at rest. Optional: unset, it is derived
-   * from SUPABASE_SERVICE_ROLE_KEY. Changing it makes stored passwords unreadable
-   * (admins then generate new ones).
-   */
-  DRIVER_PASSWORD_KEY: z.string().min(16).optional(),
 
   /// Release letters attached to an order. A fourth private bucket for the same
   /// reason the third one exists: this is customer paperwork, not evidence, and
@@ -116,8 +108,9 @@ const envSchema = z.object({
    */
   GOOGLE_ROUTES_DAILY_BUDGET: z.coerce.number().int().positive().default(2_500),
   /**
-   * Google moves at most this many intermediate waypoints. Well below OSRM's 100,
-   * so a planned route now caps here — raise it only if the plan allows.
+   * Google moves at most this many intermediate waypoints in one Google Routes call.
+   * Planned routes do not use that call any more (routing.optimization.ts), so this is
+   * no limit on them.
    */
   GOOGLE_ROUTES_MAX_WAYPOINTS: z.coerce.number().int().positive().default(25),
 
@@ -130,8 +123,12 @@ const envSchema = z.object({
    */
   GOOGLE_APPLICATION_CREDENTIALS: z.string().default(''),
   GOOGLE_CLOUD_PROJECT: z.string().default(''),
-  /** Most merged stops one planned route may have (one Route Optimization call). */
-  ROUTE_MAX_STOPS: z.coerce.number().int().positive().default(100),
+  /**
+   * Hard stop on planned-route stops sent to Google per day. Stops, not calls: Google
+   * charges per stop, and a route has no size limit. Reached, planning is refused until
+   * tomorrow.
+   */
+  ROUTE_OPTIMIZATION_DAILY_STOPS: z.coerce.number().int().positive().default(10_000),
 
   /**
    * How recently a driver must have reported to count as live on the map.
@@ -143,6 +140,18 @@ const envSchema = z.object({
   POSITION_LIVE_SECONDS: z.coerce.number().int().positive().default(120),
   /** Operator alerts checker (30 s sweep in the API process). 'false' turns it off. */
   ALERTS_ENABLED: z.enum(['true', 'false']).default('true'),
+  /**
+   * 'true' prints an order's External ID on its labels and docket, in the bars and as the
+   * large number. Switch it on only when every driver has app 1.1.0: older ones refuse
+   * those labels.
+   */
+  LABELS_USE_EXTERNAL_ID: z.enum(['true', 'false']).default('false'),
+  /**
+   * 'true' switches on the chat inside each order, for operators and drivers at once.
+   * Only when every driver has app 1.2.0: on an older one the push is the only trace a
+   * message leaves.
+   */
+  ORDER_CHAT_ENABLED: z.enum(['true', 'false']).default('false'),
 
 
   /*

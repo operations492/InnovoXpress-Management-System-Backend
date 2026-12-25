@@ -1,7 +1,16 @@
 import { z } from 'zod';
 
-/** Bulk assignment is bounded: an unbounded list is an unbounded transaction. */
-export const MAX_BULK_ASSIGN = 200;
+/**
+ * Orders in one bulk assign or unassign. Bounded because an unbounded list is an
+ * unbounded transaction; the number of statements is the same for 1 and for 500.
+ */
+export const MAX_BULK_ASSIGN = 500;
+
+/**
+ * What a driver does to a whole route with one tap: start it, arrive, sign for all
+ * of it. A route has no stop limit, so this only keeps one request to a sane size.
+ */
+export const MAX_ROUTE_BATCH = 1_000;
 
 export const bulkAssignSchema = z
   .object({

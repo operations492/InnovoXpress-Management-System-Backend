@@ -1,6 +1,11 @@
 import { ConsignmentStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
 import { MAP_TAB_STATUSES, type MapTab } from '../../constants/mapTabs.js';
+import { CLOSED_OFF_STATUSES, OPEN_STATUSES } from '../../constants/statusFlow.js';
+import { orderRouteOf, orderRouteSelect } from '../consignments/consignments.repository.js';
+
+// A pin and an order row name the route the same way, so there is one select and one mapper.
+export { orderRouteOf };
 
 /*
  * Every database call for the dispatch map. Read-only — the map adds no writes;
@@ -22,6 +27,7 @@ import { MAP_TAB_STATUSES, type MapTab } from '../../constants/mapTabs.js';
 const pinSelect = {
   id: true,
   orderNo: true,
+  clientReference: true,
   status: true,
   taskType: true,
   priority: true,
@@ -44,6 +50,8 @@ const pinSelect = {
   senderCity: true,
   client: { select: { name: true } },
   driver: { select: { id: true, name: true, mapColorIndex: true } },
+  // At most one row: an order is on one unfinished route at a time.
+  routeStops: orderRouteSelect,
 } satisfies Prisma.ConsignmentSelect;
 
 const rosterSelect = {
@@ -88,10 +96,16 @@ export function buildPinWhere(f: PinFilters): Prisma.ConsignmentWhereInput {
   const and: Prisma.ConsignmentWhereInput[] = [
     // Open work, plus recent completions. Keyed on `deliveredAt` rather than
     // `deliverBefore`, because a delivered task may never have had a deadline.
+    // Failed and cancelled orders have no time column, so the step that closed
+    // them decides; without a limit they would stay on the map for good.
     {
       OR: [
-        { status: { not: ConsignmentStatus.DELIVERED } },
+        { status: { in: OPEN_STATUSES } },
         { status: ConsignmentStatus.DELIVERED, deliveredAt: { gte: f.completedSince } },
+        ...CLOSED_OFF_STATUSES.map((status) => ({
+          status,
+          trackingEvents: { some: { toStatus: status, recordedAt: { gte: f.completedSince } } },
+        })),
       ],
     },
   ];
@@ -221,7 +235,7 @@ export function findRoster(includeInactive: boolean) {
       : {
           OR: [
             { active: true },
-            { consignments: { some: { status: { not: ConsignmentStatus.DELIVERED } } } },
+            { consignments: { some: { status: { in: OPEN_STATUSES } } } },
           ],
         },
     orderBy: { name: 'asc' },

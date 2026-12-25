@@ -20,6 +20,7 @@ const router = Router();
 router.use(authenticate, requireMinRole('operator'));
 
 router.get('/', asyncHandler(controller.list));
+router.get('/updates', asyncHandler(controller.updates));
 router.post('/check', asyncHandler(controller.check));
 router.get(
   '/consignment/:id/events',

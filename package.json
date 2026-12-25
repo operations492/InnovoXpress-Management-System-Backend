@@ -23,6 +23,8 @@
         "db:routes": "tsx prisma/applyConstraints.ts",
         "db:removeWalkIn": "tsx prisma/applyConstraints.ts --remove-walk-in",
         "db:dropTrail": "tsx prisma/applyConstraints.ts --drop-trail",
+        "db:backfillCancelled": "tsx prisma/applyConstraints.ts --backfill-cancelled",
+        "db:clearDriverPasswords": "tsx prisma/applyConstraints.ts --clear-driver-passwords",
         "typecheck": "tsc -p tsconfig.json --noEmit",
         "db:bootstrap": "prisma db push && tsx prisma/applyConstraints.ts",
         "admin:create": "tsx prisma/createAdmin.ts"

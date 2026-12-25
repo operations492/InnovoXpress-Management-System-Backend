@@ -49,9 +49,12 @@ export const docFlagsSchema = z
   .strict();
 
 /**
- * The text that rides alongside a signature: only the printed name of whoever
- * signed. Multipart, so it arrives as a string or not at all; blank means "not
- * given" and becomes null rather than an empty NAME box on the document.
+ * The text that rides alongside a signature: the printed name of whoever signed.
+ * Multipart, so it arrives as a string or not at all; blank means "not given" and
+ * becomes null rather than an empty NAME box on the document.
+ *
+ * `occurredAt` is when they signed, for one the phone sends once it has signal: it is
+ * printed on the document. Absent on every app before 1.2.0.
  */
 export const docSignBodySchema = z
   .object({
@@ -61,6 +64,7 @@ export const docSignBodySchema = z
       .max(120)
       .optional()
       .transform((v) => (v ? v : null)),
+    occurredAt: z.coerce.date().optional(),
   })
   .strict();
 
