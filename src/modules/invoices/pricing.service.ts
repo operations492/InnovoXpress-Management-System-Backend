@@ -258,25 +258,42 @@ export function levelAfterHours(standard: HoursWindows, own: HoursWindows | null
  * throwing — a billing run of fifty jobs must not be stopped by one of them.
  */
 /**
- * How long the driver waited at each stop, in whole minutes: from the newest
- * "arrived" tap to the proof for that stop. `pickedUpAt` / `deliveredAt` are
- * the fallbacks because they are stamped in the very transaction that stores
- * the proof, so a job whose photo was since replaced still has its wait. Null
- * means no wait was recorded (an end is missing), which bills the same as zero.
+ * How long the driver waited at each stop, in whole minutes: from the last
+ * "arrived" step before that stop's current proof to the proof itself.
+ *
+ * A stop with no proof waited 0 minutes. `pickedUpAt` / `deliveredAt` never
+ * stand in for the proof: dispatch can set those by hand, and "arrived until
+ * dispatch corrected the order" is not a wait anyone may be billed for. For the
+ * same reason a proof that came late waited 0. Null means the proof is there but
+ * no arrival was recorded, which bills the same as zero.
  */
 export function waitsOf(
   w: repo.WaitWindow | undefined,
-  job: { pickedUpAt: Date | null; deliveredAt: Date | null },
 ): { pickup: number | null; delivery: number | null } {
-  const span = (from: Date | null | undefined, to: Date | null | undefined) => {
-    if (!from || !to) return null;
+  if (!w) return { pickup: null, delivery: null };
+  const span = (from: Date | null, to: Date | null, late: boolean | undefined) => {
+    if (!to || late) return 0;
+    if (!from) return null;
     // A negative gap means the clocks disagree, not that time ran backwards.
     return Math.max(0, Math.round((to.getTime() - from.getTime()) / 60000));
   };
   return {
-    pickup: span(w?.pickupArrivedAt, w?.pickupProvedAt ?? job.pickedUpAt),
-    delivery: span(w?.deliveryArrivedAt, w?.deliveryProvedAt ?? job.deliveredAt),
+    pickup: span(w.pickupArrivedAt, w.pickupProvedAt, w.pickupProofLate),
+    delivery: span(w.deliveryArrivedAt, w.deliveryProvedAt, w.deliveryProofLate),
   };
+}
+
+/** Says why a stop was charged no waiting: nothing proves when it ended. */
+function noProofNotes(w: repo.WaitWindow | undefined): string[] {
+  if (!w) return [];
+  const notes: string[] = [];
+  const note = (stop: string, provedAt: Date | null, late: boolean | undefined) => {
+    if (!provedAt) notes.push(`No ${stop} proof, so no ${stop} waiting is charged.`);
+    else if (late) notes.push(`The ${stop} proof came in late, so no ${stop} waiting is charged.`);
+  };
+  note('pickup', w.pickupProvedAt, w.pickupProofLate);
+  note('delivery', w.deliveryProvedAt, w.deliveryProofLate);
+  return notes;
 }
 
 /**
@@ -402,11 +419,13 @@ export async function priceConsignment(
    * per stop. A stop with no recorded wait counts as zero; the total is null
    * only when neither stop recorded one.
    *
-   * Each wait ends when that stop's proof lands, with `pickedUpAt` /
-   * `deliveredAt` as the fallback (see `waitsOf`).
+   * Each wait ends when that stop's proof lands. No proof, no wait, and the
+   * line says so (see `waitsOf`).
    */
-  const waits = waitsOf((await repo.findWaitWindows([job.id])).get(job.id), job);
+  const window = (await repo.findWaitWindows([job.id])).get(job.id);
+  const waits = waitsOf(window);
   const waitMinutes = combinedWait(waits);
+  warnings.push(...noProofNotes(window));
 
   /* --- after hours ----------------------------------------------------- */
   /*
@@ -1017,7 +1036,7 @@ export function quotedJob(
     };
   }
 
-  const waits = waitsOf(w, job);
+  const waits = waitsOf(w);
   const waitMinutes = combinedWait(waits);
   const actualKm =
     job.billableDistanceM != null ? round2(job.billableDistanceM / 1000) : cardJob.distanceKm;
@@ -1129,7 +1148,8 @@ export function quotedJob(
     grandTotal: r.grandTotal,
     ratingNotes: notes.join('\n'),
     lines,
-    warnings: r.warnings,
+    // The card side's warnings are not carried here, so the missing proof is said again.
+    warnings: [...noProofNotes(w), ...r.warnings],
     priceSource: 'QUOTE',
     quoteId: q.id,
     quoteNote: null,

@@ -2,7 +2,10 @@ import { Router } from 'express';
 import { authenticate } from '../../middleware/auth.js';
 import { requireMinRole } from '../../middleware/rbac.js';
 import { validate } from '../../middleware/validate.js';
-import { allowOperatorOrAssignedDriver } from '../../middleware/ownership.js';
+import {
+  allowOperatorOrAssignedDriver,
+  allowOperatorOrDriverWhoHadIt,
+} from '../../middleware/ownership.js';
 import { assignDriverSchema } from '../../schemas/assignment.schema.js';
 import { bulkAssignSchema } from '../../schemas/bulkAssign.schema.js';
 import {
@@ -12,10 +15,12 @@ import {
   createConsignmentSchema,
   distancePreviewSchema,
   importConsignmentsSchema,
+  pinsBulkSchema,
   statusBulkSchema,
   updateConsignmentSchema,
 } from '../../schemas/consignment.schema.js';
 import { labelsQuerySchema } from '../../schemas/documents.schema.js';
+import { overrideStatusSchema } from '../../schemas/overrideStatus.schema.js';
 import { pickupBatchSchema } from '../../schemas/pod.schema.js';
 import podRoutes from '../pod/pod.routes.js';
 // The batch pickup is a POD capture for many orders at once; its handler lives
@@ -99,15 +104,29 @@ router.get(
 );
 
 /*
- * One PDF of 4x6 labels for several orders, in the order the ids are given — a
- * planned route's stops in sequence, so the roll comes off the printer in loading
- * order. MUST stay before `/:id`, or "labels.pdf" is read as an order id.
+ * One PDF of 4x6 labels for several orders: a planned route's stops in sequence
+ * (`?routeId=`), so the roll comes off the printer in loading order, or the orders
+ * named in `?ids=`, in the order given. MUST stay before `/:id`, or "labels.pdf" is
+ * read as an order id.
  */
 router.get(
   '/labels.pdf',
   requireMinRole('operator'),
   validate(labelsQuerySchema, 'query'),
   documents.labels,
+);
+
+/*
+ * An operator setting ANY status by hand, forward or back, for one order or many,
+ * with a reason. The driver's path (PATCH '/:id/status', '/status-bulk', proof
+ * upload) keeps its strict order; correcting it is dispatch's job, so operator+.
+ * A literal path, so it sits before '/:id/...' like the other bulk routes.
+ */
+router.post(
+  '/override-status',
+  requireMinRole('operator'),
+  validate(overrideStatusSchema),
+  controller.overrideStatus,
 );
 
 // A driver may open a job they have been assigned — and only that one. The
@@ -168,6 +187,14 @@ router.post(
   requireMinRole('operator'),
   validate(importConsignmentsSchema),
   controller.importConsignments,
+);
+
+// The delivery pins of imported orders, found after they were created.
+router.post(
+  '/pins-bulk',
+  requireMinRole('operator'),
+  validate(pinsBulkSchema),
+  controller.pinsBulk,
 );
 
 /*
@@ -330,11 +357,14 @@ router.delete(
  *
  * This is what makes the sign flags real: until this has been called for every
  * document marked for this leg, POD capture is refused.
+ *
+ * A driver who HAD the job may still send one: a phone that was offline signs
+ * first and uploads later, by when dispatch may have moved the order on.
  */
 router.post(
   '/:id/documents/:kind/sign/:leg',
   validate(docSignParamSchema, 'params'),
-  allowOperatorOrAssignedDriver,
+  allowOperatorOrDriverWhoHadIt,
   uploadDocSignature,
   validate(docSignBodySchema),
   orderDocs.sign,

@@ -1,6 +1,7 @@
 import { Prisma, type InvoiceStatus } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
 import { applyDiscount } from '../../utils/discount.js';
+import { arrivalBefore, type StatusEvent } from '../../utils/stopWait.js';
 
 /* ------------------------------------------------------------- settings */
 
@@ -687,20 +688,24 @@ export function findAfterHoursService() {
 }
 
 /**
- * When the driver said they had arrived at the drop, and when the proof landed.
+ * When the driver arrived at each stop, and when that stop's proof landed.
  *
- * There is no `atDeliveryAt` column, so arrival is the newest tracking event
- * that moved the job to AT_DELIVERY. Either end missing means no waiting was
- * recorded, which is different from a wait of zero but bills the same.
+ * There is no arrival column, so arrival is read from the tracking events: the
+ * last one at or before the stop's CURRENT proof (`arrivalBefore`). A proof
+ * kept in history ends no wait, and a stop with no current proof has no window
+ * at all: both of its ends are null. A proof that came late has both ends, and is
+ * marked: its time is when dispatch ended the stop, not when the driver did.
  */
 export type WaitWindow = {
   pickupArrivedAt: Date | null;
   pickupProvedAt: Date | null;
+  pickupProofLate?: boolean;
   deliveryArrivedAt: Date | null;
   deliveryProvedAt: Date | null;
+  deliveryProofLate?: boolean;
 };
 
-/** The same, for both stops of many jobs in two queries (the invoice screens list dozens). */
+/** Both stops of many jobs in two queries (the invoice screens list dozens). */
 export async function findWaitWindows(ids: string[]): Promise<Map<string, WaitWindow>> {
   const out = new Map<string, WaitWindow>();
   if (ids.length === 0) return out;
@@ -714,26 +719,35 @@ export async function findWaitWindows(ids: string[]): Promise<Map<string, WaitWi
   }
   const [events, proofs] = await Promise.all([
     prisma.trackingEvent.findMany({
-      where: { consignmentId: { in: ids }, toStatus: { in: ['AT_PICKUP', 'AT_DELIVERY'] } },
+      // Every step, not only the arrivals: one that moved the order back
+      // before a stop cancels the arrival recorded there earlier.
+      where: { consignmentId: { in: ids } },
       select: { consignmentId: true, toStatus: true, recordedAt: true },
     }),
     prisma.proofOfDelivery.findMany({
-      where: { consignmentId: { in: ids } },
-      select: { consignmentId: true, leg: true, capturedAt: true },
+      where: { consignmentId: { in: ids }, supersededAt: null },
+      select: { consignmentId: true, leg: true, capturedAt: true, lateAs: true },
     }),
   ]);
-  const newest = (a: Date | null, b: Date) => (a && a >= b ? a : b);
+  const eventsOf = new Map<string, StatusEvent[]>();
   for (const e of events) {
-    const w = out.get(e.consignmentId);
-    if (!w) continue;
-    if (e.toStatus === 'AT_PICKUP') w.pickupArrivedAt = newest(w.pickupArrivedAt, e.recordedAt);
-    else w.deliveryArrivedAt = newest(w.deliveryArrivedAt, e.recordedAt);
+    const own = eventsOf.get(e.consignmentId);
+    if (own) own.push(e);
+    else eventsOf.set(e.consignmentId, [e]);
   }
   for (const p of proofs) {
     const w = out.get(p.consignmentId);
     if (!w) continue;
-    if (p.leg === 'PICKUP') w.pickupProvedAt = newest(w.pickupProvedAt, p.capturedAt);
-    else w.deliveryProvedAt = newest(w.deliveryProvedAt, p.capturedAt);
+    const arrivedAt = arrivalBefore(eventsOf.get(p.consignmentId) ?? [], p.leg, p.capturedAt);
+    if (p.leg === 'PICKUP') {
+      w.pickupArrivedAt = arrivedAt;
+      w.pickupProvedAt = p.capturedAt;
+      w.pickupProofLate = p.lateAs !== null;
+    } else {
+      w.deliveryArrivedAt = arrivedAt;
+      w.deliveryProvedAt = p.capturedAt;
+      w.deliveryProofLate = p.lateAs !== null;
+    }
   }
   return out;
 }

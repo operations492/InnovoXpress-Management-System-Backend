@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { PodLeg } from '@prisma/client';
 import { SCAN_METHODS } from '../utils/scanMatch.js';
-import { MAX_BULK_ASSIGN } from './bulkAssign.schema.js';
+import { MAX_ROUTE_BATCH } from './bulkAssign.schema.js';
+import { fixSchema } from './driver.schema.js';
 
 /** `pickup` / `delivery` in the URL, uppercased to the enum. */
 export const podLegParamSchema = z
@@ -12,6 +13,17 @@ export const podLegParamSchema = z
       .transform((v) => (v === 'pickup' ? PodLeg.PICKUP : PodLeg.DELIVERY)),
   })
   .strict();
+
+/** A list or an object inside a multipart request, where every field is a string. */
+const jsonField = <T extends z.ZodType>(schema: T) =>
+  z.preprocess((raw) => {
+    if (typeof raw !== 'string') return raw;
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch {
+      return raw; // fails the schema itself, with a field error
+    }
+  }, schema);
 
 /**
  * Everything in a multipart request arrives as a string, so any non-string field
@@ -34,6 +46,10 @@ export const podBodySchema = z
     scanCode: z.string().trim().min(1).max(200).optional(),
     /// How `scanCode` was read. Meaningless without the code itself.
     scanMethod: z.enum(SCAN_METHODS).optional(),
+    /// When and where the parcel changed hands, for a proof the phone sends once it
+    /// has signal. Absent on every app before 1.2.0: the proof is then from now.
+    occurredAt: z.coerce.date().optional(),
+    fix: jsonField(fixSchema).optional(),
   })
   .strict()
   .refine((v) => v.scanMethod === undefined || v.scanCode !== undefined, {
@@ -54,26 +70,20 @@ const batchOrderSchema = z
 
 /**
  * Multipart text fields for `POST /api/consignments/pickup-batch`: one shipper
- * name and note for the whole handover, and `orders` as a JSON string (every
- * multipart field is a string), parsed here into the per-order list.
+ * name, note, moment and place for the whole handover, and `orders` as a JSON
+ * string, parsed here into the per-order list.
  */
 export const pickupBatchSchema = z
   .object({
     signedByName: podBodySchema.shape.signedByName,
     note: podBodySchema.shape.note,
-    orders: z.preprocess(
-      (raw) => {
-        if (typeof raw !== 'string') return raw;
-        try {
-          return JSON.parse(raw) as unknown;
-        } catch {
-          return raw; // fails the array check below with a field error
-        }
-      },
+    occurredAt: podBodySchema.shape.occurredAt,
+    fix: podBodySchema.shape.fix,
+    orders: jsonField(
       z
         .array(batchOrderSchema)
         .min(1, 'Add at least one order')
-        .max(MAX_BULK_ASSIGN, `At most ${MAX_BULK_ASSIGN} orders at a time`)
+        .max(MAX_ROUTE_BATCH, `At most ${MAX_ROUTE_BATCH} orders at a time`)
         .refine((orders) => new Set(orders.map((o) => o.consignmentId)).size === orders.length, {
           message: 'Each order may appear only once',
         }),

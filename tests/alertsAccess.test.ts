@@ -54,10 +54,12 @@ afterAll(() => {
 describe('/api/alerts access', () => {
   it('needs a signed-in caller', async () => {
     expect((await api.get('/api/alerts')).status).toBe(401);
+    expect((await api.get('/api/alerts/updates')).status).toBe(401);
   });
 
   it.each([
     ['get', '/api/alerts'],
+    ['get', '/api/alerts/updates'],
     ['post', '/api/alerts/check'],
     ['post', '/api/alerts/a1/claim'],
     ['get', '/api/alerts/consignment/c1/events'],

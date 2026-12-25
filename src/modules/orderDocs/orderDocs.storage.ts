@@ -10,14 +10,19 @@ import { AppError } from '../../utils/httpError.js';
  * became this module's child table. The bucket only ever held order paperwork, so
  * the code belongs to the feature that owns it rather than to consignments.
  *
- * Paths carry a RANDOM segment. POD paths are deterministic so that a retry
- * overwrites its own stale object; here a replacement is rare, the old object is
- * deleted explicitly, and a guessable path buys nothing.
+ * Paths carry a RANDOM segment, as POD paths do: a signature that dispatch has
+ * archived must not be overwritten by the next one. A replaced document's old object
+ * is deleted explicitly.
  */
 export function objectPath(consignmentId: string, slug: string, ext: string): string {
   return `${consignmentId}/${slug}-${randomUUID()}.${ext}`;
 }
 
+/**
+ * A failure here is the storage's, never the file's: the bytes were checked before.
+ * So it is a 503, which says "try again". On a 400 the phone gives up and deletes
+ * the only copy of the signature.
+ */
 export async function uploadObject(
   path: string,
   body: Buffer,
@@ -29,7 +34,7 @@ export async function uploadObject(
   });
 
   if (error) {
-    throw AppError.badRequest(`Could not store the file: ${error.message}`);
+    throw new AppError(503, 'STORAGE_UNAVAILABLE', `Could not store the file: ${error.message}`);
   }
 }
 

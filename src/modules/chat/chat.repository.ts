@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
+import type { OrderNow } from './chat.order.service.js';
 
 /*
  * Every database call for chat lives here. The service layer never imports
@@ -11,12 +12,13 @@ import { prisma } from '../../config/prisma.js';
 /* selects                                                             */
 /* ------------------------------------------------------------------ */
 
-const conversationSelect = {
+export const conversationSelect = {
   id: true,
   type: true,
   name: true,
   description: true,
   directKey: true,
+  consignmentId: true,
   createdById: true,
   lastMessageAt: true,
   createdAt: true,
@@ -31,7 +33,7 @@ const memberSelect = {
   lastReadAt: true,
 } satisfies Prisma.ChatMemberSelect;
 
-const messageSelect = {
+export const messageSelect = {
   id: true,
   conversationId: true,
   senderId: true,
@@ -80,9 +82,23 @@ export function findMembership(conversationId: string, userId: string) {
   });
 }
 
-/// What the route guard attaches to the request. Derived from the query
-/// rather than hand-written, so it cannot drift from what is actually loaded.
-export type ChatMembershipContext = NonNullable<Awaited<ReturnType<typeof findMembership>>>;
+/// Operators are not members of an order's chat, so theirs is found by its kind.
+export function findOrderConversation(id: string) {
+  return prisma.chatConversation.findFirst({
+    where: { id, type: 'ORDER' },
+    select: conversationSelect,
+  });
+}
+
+/// What the route guard attaches to the request.
+export interface ChatMembershipContext {
+  conversation: ChatConversationRow;
+  /// From when this person may read. Set for the driver of an order's chat, whose
+  /// view begins with their own assignment; null = everything.
+  since: Date | null;
+  /// The order as it is now, for its chat; null for every other kind.
+  order: OrderNow | null;
+}
 
 export function listMembers(conversationId: string) {
   return prisma.chatMember.findMany({
@@ -321,6 +337,9 @@ export interface ChatListRow {
  * `count(*)` is bigint, which reaches JS as a BigInt that JSON.stringify
  * refuses to serialise — hence the ::int cast. The enum is cast to text for
  * the same reason: raw results skip Prisma's enum mapping.
+ *
+ * An order's chat lives in the order, never here or in the unread total. It is left
+ * out in the query and not after it, because a driver can have hundreds.
  */
 export function listConversationsForUser(userId: string) {
   return prisma.$queryRaw<ChatListRow[]>`
@@ -353,7 +372,7 @@ export function listConversationsForUser(userId: string) {
         AND m."deletedAt" IS NULL
         AND m."createdAt" > COALESCE(cm."lastReadAt", '-infinity'::timestamp)
     ) unread ON true
-    WHERE cm."userId" = ${userId}
+    WHERE cm."userId" = ${userId} AND c.type <> 'ORDER'
     ORDER BY c."lastMessageAt" DESC NULLS LAST, c."createdAt" DESC
     LIMIT 200
   `;
@@ -374,6 +393,7 @@ export function findAttachment(messageId: string) {
     select: {
       id: true,
       conversationId: true,
+      createdAt: true,
       deletedAt: true,
       attachmentPath: true,
       attachmentName: true,
@@ -384,24 +404,18 @@ export function findAttachment(messageId: string) {
   });
 }
 
-export function findMessageInConversation(conversationId: string, messageId: string) {
+export function findMessageInConversation(
+  conversationId: string,
+  messageId: string,
+  since: Date | null,
+) {
   return prisma.chatMessage.findFirst({
-    where: { id: messageId, conversationId },
+    where: { id: messageId, conversationId, ...(since ? { createdAt: { gte: since } } : {}) },
     select: { id: true, createdAt: true },
   });
 }
 
-/**
- * One clock for both writes. If `createdAt` came from the column default and
- * `lastMessageAt` from JS, the conversation list and the message cursor could
- * disagree about which message is newest.
- *
- * Message first, conversation second, on every path — the conversation row is
- * the hot lock and a fixed order keeps concurrent sends from deadlocking.
- *
- * The insert is what fires the broadcast trigger; see prisma/sql/chat.sql.
- */
-export async function createMessage(params: {
+export interface NewMessage {
   conversationId: string;
   senderId: string;
   body: string;
@@ -414,23 +428,58 @@ export async function createMessage(params: {
     bytes: number;
     isImage: boolean;
   };
-}) {
+}
+
+/// A new message's row, for the two writers: `createMessage` and the one for order chats.
+export function messageData(params: NewMessage, createdAt: Date) {
+  return {
+    conversationId: params.conversationId,
+    senderId: params.senderId,
+    body: params.body,
+    clientMessageId: params.clientMessageId,
+    createdAt,
+    attachmentPath: params.attachment?.path ?? null,
+    attachmentName: params.attachment?.name ?? null,
+    attachmentMime: params.attachment?.mime ?? null,
+    attachmentBytes: params.attachment?.bytes ?? null,
+    attachmentIsImage: params.attachment?.isImage ?? null,
+  };
+}
+
+/**
+ * A retry after a lost response returns the original message rather than duplicating
+ * it — the normal case for a phone on a weak signal. Anything else is thrown again.
+ */
+export async function savedEarlier(error: unknown, params: NewMessage) {
+  if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+    const row = await prisma.chatMessage.findFirstOrThrow({
+      where: {
+        conversationId: params.conversationId,
+        clientMessageId: params.clientMessageId,
+      },
+      select: messageSelect,
+    });
+    return { row, created: false };
+  }
+  throw error;
+}
+
+/**
+ * One clock for both writes. If `createdAt` came from the column default and
+ * `lastMessageAt` from JS, the conversation list and the message cursor could
+ * disagree about which message is newest.
+ *
+ * Message first, conversation second, on every path — the conversation row is
+ * the hot lock and a fixed order keeps concurrent sends from deadlocking.
+ *
+ * The insert is what fires the broadcast trigger; see prisma/sql/chat.sql.
+ */
+export async function createMessage(params: NewMessage) {
   const now = new Date();
   try {
     const [row] = await prisma.$transaction([
       prisma.chatMessage.create({
-        data: {
-          conversationId: params.conversationId,
-          senderId: params.senderId,
-          body: params.body,
-          clientMessageId: params.clientMessageId,
-          createdAt: now,
-          attachmentPath: params.attachment?.path ?? null,
-          attachmentName: params.attachment?.name ?? null,
-          attachmentMime: params.attachment?.mime ?? null,
-          attachmentBytes: params.attachment?.bytes ?? null,
-          attachmentIsImage: params.attachment?.isImage ?? null,
-        },
+        data: messageData(params, now),
         select: messageSelect,
       }),
       prisma.chatConversation.update({
@@ -440,19 +489,7 @@ export async function createMessage(params: {
     ]);
     return { row, created: true };
   } catch (error) {
-    // A retry after a lost response returns the original message rather than
-    // duplicating it — the normal case for a phone on a weak signal.
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      const row = await prisma.chatMessage.findFirstOrThrow({
-        where: {
-          conversationId: params.conversationId,
-          clientMessageId: params.clientMessageId,
-        },
-        select: messageSelect,
-      });
-      return { row, created: false };
-    }
-    throw error;
+    return savedEarlier(error, params);
   }
 }
 
@@ -473,12 +510,14 @@ export function listMessages(params: {
   limit: number;
   before?: { createdAt: Date; id: string };
   after?: { createdAt: Date; id: string };
+  since: Date | null;
 }) {
-  const { conversationId, limit, before, after } = params;
+  const { conversationId, limit, before, after, since } = params;
   return prisma.chatMessage.findMany({
     where: {
       conversationId,
       deletedAt: null,
+      ...(since ? { createdAt: { gte: since } } : {}),
       ...(before
         ? {
             OR: [

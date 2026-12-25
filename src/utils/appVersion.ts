@@ -40,6 +40,14 @@ export function compareVersions(a: number[], b: number[]): number {
 }
 
 /**
+ * Whether the app asking lists every route of the driver. Builds from before that show
+ * one route, and are the same builds that send no version at all.
+ */
+export function showsSeveralRoutes(header: string | undefined): boolean {
+  return parseVersion(header) !== null;
+}
+
+/**
  * The refusal for this request, or null to let it through. Pure, so it is
  * tested on its own — several suites replace `authenticate` wholesale.
  */

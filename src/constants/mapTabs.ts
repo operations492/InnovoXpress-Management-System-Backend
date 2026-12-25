@@ -3,15 +3,14 @@ import { ConsignmentStatus } from '@prisma/client';
 /**
  * The dispatch map's three sidebar tabs, as sets of lifecycle statuses.
  *
- * `constraints.sql` enforces `("driverId" IS NULL) = (status = 'UNASSIGNED')` —
- * a biconditional — so "has a driver" and "is unassigned" are the same fact.
- * That makes the three tabs a clean PARTITION of the eight-value enum, which is
- * why the badge counts can come from one groupBy and why they always sum to the
- * total. Filtering on `driverId` as well would be redundant at best and, if the
- * two ever disagreed, a source of counts that do not add up.
+ * The three tabs are a clean PARTITION of the enum, which is why the badge
+ * counts can come from one groupBy and why they always sum to the total. Filter
+ * on status only, never on `driverId` as well: `constraints.sql` ties the two
+ * together for every open order, but a failed or cancelled one may have a driver
+ * or none.
  *
- * Matches the product rule: a task stays in "Assigned" for as long as it has a
- * driver attached, whatever its status, until it is delivered.
+ * Matches the product rule: a task stays in "Assigned" for as long as it is
+ * open with a driver attached, until it is delivered, failed or cancelled.
  *
  * ⚠️ This is the single source of truth. Both the row filter and the count
  * derivation read it. If a second copy appears they will drift, and the symptom
@@ -27,7 +26,11 @@ export const MAP_TAB_STATUSES = {
     ConsignmentStatus.EN_ROUTE_TO_DELIVERY,
     ConsignmentStatus.AT_DELIVERY,
   ],
-  completed: [ConsignmentStatus.DELIVERED],
+  completed: [
+    ConsignmentStatus.DELIVERED,
+    ConsignmentStatus.FAILED,
+    ConsignmentStatus.CANCELLED,
+  ],
 } as const satisfies Record<string, readonly ConsignmentStatus[]>;
 
 export type MapTab = keyof typeof MAP_TAB_STATUSES;
@@ -39,7 +42,7 @@ export function tabOfStatus(status: ConsignmentStatus): MapTab {
   for (const tab of MAP_TABS) {
     if ((MAP_TAB_STATUSES[tab] as readonly ConsignmentStatus[]).includes(status)) return tab;
   }
-  // Unreachable while the partition is total. If a ninth status is ever added
+  // Unreachable while the partition is total. If another status is ever added
   // to the enum without being placed in a tab, failing loudly here is far
   // better than a badge that silently undercounts.
   throw new Error(`Status ${status} belongs to no map tab`);

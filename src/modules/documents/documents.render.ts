@@ -13,7 +13,8 @@
  *
  * Deliberate departures from the reference, all defects or costs there:
  *   - the receiver line WRAPS instead of running off the label edge,
- *   - the barcode is 150pt wide, not 78pt, so it still scans at 4in,
+ *   - the barcode is 150pt wide, not 78pt, so it still scans at 4in (258pt once
+ *     LABELS_USE_EXTERNAL_ID is on: a customer's own number can be long),
  *   - each POD stop block names its leg; the reference's two blocks are
  *     indistinguishable,
  *   - the POD coordinate prints as numbers, not as a per-image map raster,
@@ -43,6 +44,21 @@ export const A4: [number, number] = [595.28, 841.89];
 const LABEL: [number, number] = [288, 432];
 /** Two copies per A4, receiver's and sender's. */
 const COPY_H = 412;
+
+/** What an order's bars hold and which numbers are printed; `documents.service` decides. */
+export interface PrintNumbers {
+  /** The number in the bars, before a label's piece suffix. */
+  barcode: string;
+  /** The company's own number, printed large with ours small. Null when the order has none. */
+  externalId: string | null;
+}
+
+/**
+ * Barcode boxes once `PrintNumbers` is given. The image brings its own blank margin, so
+ * the label's frame and the docket's text stay clear of the bars whatever their length.
+ */
+const LABEL_CODE_W = 258;
+const DOCKET_CODE_W = 230;
 
 /**
  * Writes text in a box and reports the baseline after it, so a long value pushes
@@ -82,6 +98,12 @@ export function cell(
   doc.text(text, x, y, { width, align, characterSpacing: 0, lineBreak: false, ellipsis: true });
 }
 
+/** The size, at most `max`, at which bold `text` fits `width` on one line; never under `min`, where it wraps. */
+function fitSize(doc: PDFKit.PDFDocument, text: string, width: number, max: number, min: number): number {
+  const w = doc.font(BOLD).fontSize(max).widthOfString(text);
+  return w <= width ? max : Math.max(min, (max * width) / w - 0.05);
+}
+
 export function rule(doc: PDFKit.PDFDocument, x1: number, y: number, x2: number, w = 0.8, dashed = false) {
   doc.moveTo(x1, y).lineTo(x2, y).lineWidth(w).strokeColor(RULE);
   if (dashed) doc.dash(2, { space: 2 }).stroke().undash();
@@ -105,6 +127,7 @@ export function drawLabel(
   codeText: string,
   piece: number,
   pieces: number,
+  numbers?: PrintNumbers,
 ) {
   doc.addPage({ size: LABEL, margin: 0 });
 
@@ -118,7 +141,13 @@ export function drawLabel(
   const rx = 118;
   const rw = 150;
   let ry = flow(doc, fmtDate(o.createdAt), rx, 22, rw, 11.5, REG, INK, 'center');
-  ry = flow(doc, `CN: ${o.orderNo}`, rx, ry, rw, 9.5, BOLD, INK, 'center');
+  const main = numbers?.externalId;
+  if (main) {
+    ry = flow(doc, main, rx, ry, rw, fitSize(doc, main, rw, 15, 7.5), BOLD, INK, 'center');
+    ry = flow(doc, `CN: ${o.orderNo}`, rx, ry, rw, 7.7, REG, MUTED, 'center');
+  } else {
+    ry = flow(doc, `CN: ${o.orderNo}`, rx, ry, rw, 9.5, BOLD, INK, 'center');
+  }
   flow(doc, serviceOf(o), rx, ry + 1, rw, 10, REG, INK, 'center');
 
   flow(doc, 'Sender:', 21, 78, 100, 7.7, BOLD);
@@ -146,7 +175,8 @@ export function drawLabel(
 
   // Bars, then the human-readable number underneath — a scanner reads one, a
   // person reads the other, and on a scuffed label the second is the fallback.
-  doc.image(code, (LABEL[0] - 150) / 2, 332, { width: 150, height: 42 });
+  const codeW = numbers ? LABEL_CODE_W : 150;
+  doc.image(code, (LABEL[0] - codeW) / 2, 332, { width: codeW, height: 42 });
   flow(doc, codeText, 19, 376, 250, 7.8, BOLD, INK, 'center');
 }
 
@@ -159,6 +189,7 @@ function drawDocketCopy(
   copyLabel: string,
   code: Buffer,
   marks?: DocketMarks,
+  numbers?: PrintNumbers,
 ) {
   const m = 20;
   const right = A4[0] - m;
@@ -168,11 +199,19 @@ function drawDocketCopy(
   flow(doc, 'PROOF OF DELIVERY', 0, oy + 22, A4[0], 11, BOLD, INK, 'center');
   flow(doc, serviceOf(o), 380, oy + 22, 120, 8, BOLD, INK, 'right');
   flow(doc, fmtDate(o.createdAt), 505, oy + 22, 70, 8, REG, INK, 'right');
-  flow(doc, o.orderNo, 300, oy + 40, 145, 9, BOLD, NAVY, 'right');
+  if (numbers?.externalId) {
+    const main = numbers.externalId;
+    const next = flow(doc, main, 130, oy + 36, 215, fitSize(doc, main, 215, 11, 6.5), BOLD, NAVY, 'right');
+    flow(doc, `CN: ${o.orderNo}`, 130, next, 215, 6.5, REG, MUTED, 'right');
+  } else {
+    // Ends at 345 beside the wider bars, at 445 beside the narrow ones.
+    flow(doc, o.orderNo, numbers ? 200 : 300, oy + 40, 145, 9, BOLD, NAVY, 'right');
+  }
   // Each copy carries its own barcode, as the reference sheet does. Shorter than
   // the label's 150pt because it has to sit in the header band above the rule —
   // this sheet is scanned at a desk, not read off a carton across a warehouse.
-  doc.image(code, 455, oy + 34, { width: 120, height: 22 });
+  if (numbers) doc.image(code, 581 - DOCKET_CODE_W, oy + 34, { width: DOCKET_CODE_W, height: 22 });
+  else doc.image(code, 455, oy + 34, { width: 120, height: 22 });
 
   rule(doc, m, oy + 58, right, 1.2);
 
@@ -413,12 +452,13 @@ export function drawDocket(
   o: PrintableConsignment,
   code: Buffer,
   marks?: DocketMarks,
+  numbers?: PrintNumbers,
 ) {
   doc.addPage({ size: A4, margin: 0 });
-  drawDocketCopy(doc, o, 0, "RECEIVER'S COPY", code, marks);
+  drawDocketCopy(doc, o, 0, "RECEIVER'S COPY", code, marks, numbers);
   doc.moveTo(20, COPY_H - 6).lineTo(A4[0] - 20, COPY_H - 6).lineWidth(0.5).strokeColor(ORANGE);
   doc.dash(3, { space: 3 }).stroke().undash();
-  drawDocketCopy(doc, o, COPY_H, "SENDER'S COPY", code, marks);
+  drawDocketCopy(doc, o, COPY_H, "SENDER'S COPY", code, marks, numbers);
 }
 
 /**
@@ -444,6 +484,8 @@ export interface PodStop {
   /** When the driver reported arriving, from the audit trail. Null if unrecorded. */
   arrivalAt: Date | null;
   completedAt: Date;
+  /** The proof came after dispatch had moved the order: `completedAt` is theirs. */
+  late: boolean;
   signedByName: string | null;
   itemCount: number | null;
   lat: number | null;
@@ -455,6 +497,14 @@ export interface PodStop {
   photo: Buffer | null;
 }
 
+/** An operator marked the order Delivered and there is no delivery proof. */
+export interface DispatchDelivered {
+  /** The operator's name; blank when nothing recorded who it was. */
+  by: string;
+  at: Date | null;
+  reason: string | null;
+}
+
 /** The report's grid: label column, value column, and one row's pitch. */
 const POD_LX = 27;
 const POD_VX = 135;
@@ -463,6 +513,8 @@ const POD_RVX = 418;
 const POD_ROW = 17;
 /** One stop block, measured off the reference sheet. */
 const POD_BLOCK_H = 255;
+/** The "no proof" block: no signature, but room for a 500-character reason. */
+const POD_DISPATCH_H = 215;
 /** Three picture blocks to a page, as the reference prints them. */
 const POD_SHOT_H = 204;
 const POD_M = 14.2;
@@ -529,12 +581,13 @@ function coordOf(s: PodStop): string {
 /**
  * Whole minutes between reporting arrival and capturing the proof.
  *
- * Null when the driver never tapped "arrived" (or the leg has no proof): an
+ * Null when the driver never tapped "arrived", the leg has no proof, or the proof
+ * came late and nobody knows when the driver was done: an
  * unrecorded wait is not a zero wait, and printing 0 would put a false claim on
  * the customer's copy.
  */
 function waitOf(s: PodStop | undefined): number | null {
-  if (!s?.arrivalAt) return null;
+  if (!s?.arrivalAt || s.late) return null;
   // Rounded and clamped exactly as invoices' `waitsOf` (pricing.service.ts) does,
   // so the report and the bill agree to the minute. Copied, not imported, to
   // keep documents free of a dependency on the invoices module.
@@ -597,13 +650,8 @@ function picture(
   }
 }
 
-/** One stop: the order's identity, who signed, where, and the signature itself. */
-function drawPodStop(
-  doc: PDFKit.PDFDocument,
-  o: PrintableConsignment,
-  s: PodStop,
-  oy: number,
-) {
+/** The three rows every block opens with: which order this is and who it is for. */
+function drawPodIdentity(doc: PDFKit.PDFDocument, o: PrintableConsignment, oy: number) {
   podPair(doc, 'Consignment Number:', o.orderNo, POD_LX, POD_VX, oy, 170);
   podPair(doc, 'Status:', statusWord(o.status), POD_RLX, POD_RVX, oy, 150);
 
@@ -612,6 +660,16 @@ function drawPodStop(
 
   podPair(doc, 'To:', o.receiverName.toUpperCase(), POD_LX, POD_VX, oy + 34, 170);
   podPair(doc, 'Customer:', o.client.name, POD_RLX, POD_RVX, oy + 34, 150);
+}
+
+/** One stop: the order's identity, who signed, where, and the signature itself. */
+function drawPodStop(
+  doc: PDFKit.PDFDocument,
+  o: PrintableConsignment,
+  s: PodStop,
+  oy: number,
+) {
+  drawPodIdentity(doc, o, oy);
 
   // The reference leaves a wider gap here, separating who the job is for from
   // who actually did it. Kept, because it is the one break in a dense page.
@@ -658,6 +716,37 @@ function drawPodStop(
 }
 
 /**
+ * Stands in for the delivery stop when an operator marked the order Delivered
+ * and no proof exists. It repeats the order's identity because it can be the
+ * only block on the sheet, and it says "no proof" outright: a report that simply
+ * left the delivery out would read as if one had been mislaid.
+ */
+function drawPodDispatch(
+  doc: PDFKit.PDFDocument,
+  o: PrintableConsignment,
+  d: DispatchDelivered,
+  oy: number,
+) {
+  drawPodIdentity(doc, o, oy);
+
+  flow(doc, 'Marked delivered by dispatch, no proof', POD_LX, oy + 61, 400, 9.6, BOLD);
+  podPair(doc, 'Marked By:', d.by, POD_LX, POD_VX, oy + 78, 170);
+  podPair(doc, 'Stop:', legWord('DELIVERY'), POD_RLX, POD_RVX, oy + 78, 150);
+  podPair(doc, 'Marked Time:', d.at ? fmtDateTime(d.at) : '', POD_LX, POD_VX, oy + 95, 170);
+  podPairWrapped(
+    doc,
+    'Reason:',
+    // One paragraph, so typed line breaks cannot use up the lines the words need.
+    (d.reason ?? '').replace(/\s+/g, ' ').trim(),
+    POD_LX,
+    POD_VX,
+    oy + 112,
+    A4[0] - POD_M - POD_VX - 12,
+    oy + POD_DISPATCH_H - 14,
+  );
+}
+
+/**
  * The picture sheets: three blocks to a page, each one photo with the context
  * that makes it evidence - who took it, when, and where they were standing.
  */
@@ -697,11 +786,16 @@ function drawPodShots(doc: PDFKit.PDFDocument, stops: PodStop[]) {
  * Printable only once the order is delivered - the service enforces that, since
  * a proof report for a job still in motion would be a half-truth on letterhead.
  *
- * The page fits because a consignment has at most two proofs: the schema's
- * unique index on (consignmentId, leg) makes a third unrepresentable, and both
- * legs must be proved to reach DELIVERED at all.
+ * The page fits because a consignment has at most two current proofs, one per
+ * leg (a partial unique index makes a third unrepresentable), and `byDispatch`
+ * is set only when the delivery one is missing, so it takes that block's place.
  */
-export function drawPodReport(doc: PDFKit.PDFDocument, o: PrintableConsignment, stops: PodStop[]) {
+export function drawPodReport(
+  doc: PDFKit.PDFDocument,
+  o: PrintableConsignment,
+  stops: PodStop[],
+  byDispatch: DispatchDelivered | null = null,
+) {
   doc.addPage({ size: A4, margin: 0 });
 
   const right = A4[0] - POD_M;
@@ -735,6 +829,11 @@ export function drawPodReport(doc: PDFKit.PDFDocument, o: PrintableConsignment, 
   for (const s of stops) {
     drawPodStop(doc, o, s, y);
     y += POD_BLOCK_H;
+    rule(doc, POD_M, y - 9, right, 0.7);
+  }
+  if (byDispatch) {
+    drawPodDispatch(doc, o, byDispatch, y);
+    y += POD_DISPATCH_H;
     rule(doc, POD_M, y - 9, right, 0.7);
   }
 

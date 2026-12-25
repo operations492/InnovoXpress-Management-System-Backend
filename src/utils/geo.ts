@@ -79,9 +79,10 @@ export type ArrivalVerdict =
 
 /**
  * Arrival geofence: may a driver whose latest fix is `fix` say they are at `stop`?
+ * `now` is the moment being judged: the server's, or the tap's when it was sent late.
  *
  * Pure — the caller loads the stop and the fix. A stop with no usable pin cannot be
- * checked (NO_PIN); a missing fix, an unusable one, or one older than `maxAgeS`
+ * checked (NO_PIN); a missing fix, an unusable one, or one more than `maxAgeS` away
  * is NO_FIX. The allowance is the radius plus the fix's own accuracy (capped at
  * 100 m), never more than 500 m in total.
  */
@@ -98,7 +99,10 @@ export function arrivalVerdict(input: {
 
   if (!fix || !plottable(fix.lat, fix.lng)) return { ok: false, reason: 'NO_FIX' };
   const ageMs = now.getTime() - fix.recordedAt.getTime();
-  if (!Number.isFinite(ageMs) || ageMs > maxAgeS * 1000) return { ok: false, reason: 'NO_FIX' };
+  // Both ways: a position from long after a tap says nothing about it either.
+  if (!Number.isFinite(ageMs) || Math.abs(ageMs) > maxAgeS * 1000) {
+    return { ok: false, reason: 'NO_FIX' };
+  }
 
   const distanceM = haversineMetres(
     { lat: stop.lat as number, lng: stop.lng as number },

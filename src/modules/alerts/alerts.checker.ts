@@ -4,13 +4,24 @@
  * process and is started from server.ts (never app.ts), so tests that import
  * the app never start a timer.
  *
- * It only reads the order, position and tracking tables; it writes nothing but
- * its own three tables. A failure is caught, recorded in the heartbeat and
+ * It only reads the order, driver, position, tracking and route tables; it writes nothing
+ * but its own three tables. A failure is caught, recorded in the heartbeat and
  * logged at most every 10 minutes — it never takes the server down, including
  * before alerts.sql has been applied.
  */
 import * as repo from './alerts.repository.js';
-import { lateMinutesFor, THRESHOLDS, wantedAlerts, type DriverSnap } from './alerts.rules.js';
+import {
+  AT_STOP,
+  isStarted,
+  lateMinutesFor,
+  pickupPin,
+  placeKey,
+  THRESHOLDS,
+  waitKey,
+  wantedAlerts,
+  type DriverSnap,
+  type OrderSnap,
+} from './alerts.rules.js';
 import { planSweep } from './alerts.evaluate.js';
 
 export const SWEEP_INTERVAL_MS = 30_000;
@@ -39,31 +50,54 @@ async function sweep(now: Date): Promise<{ ran: boolean }> {
       const t = now.getTime();
       const soon = new Date(t + THRESHOLDS.needsDriverLeadMin * 60_000);
 
-      const orders = await repo.loadOrderCandidates(db, soon);
-      const started = await repo.loadStartedJobs(db);
+      const rows = await repo.loadOrderCandidates(db, soon);
 
+      // Every driver holding one of them, each with their started jobs (often none).
       const byDriver = new Map<string, string[]>();
-      for (const j of started) {
-        const list = byDriver.get(j.driverId as string) ?? [];
-        list.push(j.id);
-        byDriver.set(j.driverId as string, list);
+      for (const o of rows) {
+        if (!o.driverId) continue;
+        const list = byDriver.get(o.driverId) ?? [];
+        if (isStarted(o.status)) list.push(o.id);
+        byDriver.set(o.driverId, list);
       }
-      const driverIds = [...byDriver.keys()];
-      const positions = await repo.loadPositions(db, driverIds);
-      const taps = await repo.loadLastTaps(db, started.map((j) => j.id));
-      const posAt = new Map(positions.map((p) => [p.driverId, p.updatedAt]));
+      const states = await repo.loadDriverStates(db, [...byDriver.keys()]);
+      const taps = await repo.loadLastTaps(db, [...byDriver.values()].flat());
       const tapAt = new Map(taps.map((x) => [x.driverId, x.at]));
 
-      const drivers: DriverSnap[] = driverIds.map((driverId) => ({
-        driverId,
-        orderIds: byDriver.get(driverId) ?? [],
-        lastPositionAt: posAt.get(driverId) ?? null,
-        lastTapAt: tapAt.get(driverId) ?? null,
+      const drivers: DriverSnap[] = states.map((d) => ({
+        driverId: d.id,
+        onShift: d.onShift,
+        shiftStartedAt: d.shiftStartedAt,
+        shiftEndedAt: d.shiftEndedAt,
+        orderIds: byDriver.get(d.id) ?? [],
+        lastPositionAt: d.position?.updatedAt ?? null,
+        lastTapAt: tapAt.get(d.id) ?? null,
       }));
 
-      const wanted = wantedAlerts({ orders, drivers }, now);
+      const arrivals = await repo.loadArrivals(db, rows.filter((o) => AT_STOP[o.status]));
+      const routeStarts = await repo.loadRouteStarts(
+        db,
+        rows.filter((o) => o.status === 'AT_PICKUP').map((o) => o.id),
+      );
+      const orders: OrderSnap[] = rows.map((o) => {
+        const pin =
+          o.status === 'AT_PICKUP'
+            ? pickupPin({ lat: o.senderLat, lng: o.senderLng }, routeStarts.get(o.id))
+            : { lat: o.receiverLat, lng: o.receiverLng };
+        return { ...o, arrivedAt: arrivals.get(o.id) ?? null, place: placeKey(o.id, pin.lat, pin.lng) };
+      });
+
+      // What is open first, what was dismissed after it: read the other way round, an alert
+      // dismissed in between would be in neither, and open again at once.
       const open = await repo.loadOpenAlerts(db);
-      const dismissed = await repo.loadDismissed(db, wanted.map((w) => w.dedupKey));
+      const waits = new Set(orders.map(waitKey).filter((k) => k !== null));
+      const waitsDismissedAt = await repo.loadLastDismissals(db, [...waits]);
+      const wanted = wantedAlerts({ orders, drivers, waitsDismissedAt }, now);
+      // Long wait is left out: its rule has already dropped the orders that were dismissed.
+      const dismissed = await repo.loadDismissed(
+        db,
+        wanted.filter((w) => w.rule !== 'LONG_WAIT').map((w) => w.dedupKey),
+      );
       const plan = planSweep(wanted, open, dismissed, now);
 
       // Record how late each late alert turned out to be as it resolves.

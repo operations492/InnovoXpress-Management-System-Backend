@@ -10,8 +10,9 @@
 --
 -- ⚠️ THE PAYLOAD IS AN INVALIDATION, NOT DATA. ⚠️
 --
--- Every broadcast below carries exactly `{ id, op }` and must keep doing so.
--- Two reasons, and the second is load-bearing:
+-- A broadcast on this topic carries exactly `{ id, op }`, plus `ids` (more order
+-- ids, nothing else) when one statement changed several orders (bulkOrders.sql).
+-- It must stay that way, for two reasons, and the second is load-bearing:
 --
 --  1. Naming columns in the trigger is a trap. `AFTER UPDATE OF status` would
 --     miss a corrected receiverLat/Lng — the pin MOVES and nobody is told —
@@ -73,7 +74,7 @@ GRANT EXECUTE ON FUNCTION public.is_ops_user() TO authenticated;
 -- leak across any future per-client topic such as dispatch:tasks:<clientId>.
 --
 -- No INSERT policy, so a browser cannot broadcast onto this topic at all —
--- only the triggers below can.
+-- only the triggers can.
 
 DROP POLICY IF EXISTS "dispatch tasks read" ON realtime.messages;
 CREATE POLICY "dispatch tasks read" ON realtime.messages
@@ -86,70 +87,11 @@ USING (
 
 
 -- ---------------------------------------------------------------------
--- 3. Task changes
+-- 3. Task and item changes
 -- ---------------------------------------------------------------------
-
-CREATE OR REPLACE FUNCTION public.map_broadcast_task()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path = ''
-AS $fn$
-DECLARE
-  task_id text;
-  op      text;
-BEGIN
-  -- In a DELETE trigger NEW is unassigned and touching it raises, so branch.
-  IF TG_OP = 'DELETE' THEN
-    task_id := OLD.id;
-    op      := 'delete';
-  ELSE
-    task_id := NEW.id;
-    op      := 'upsert';
-  END IF;
-
-  PERFORM realtime.send(
-    jsonb_build_object('id', task_id, 'op', op),
-    'map.task.changed',
-    'dispatch:tasks',
-    true
-  );
-  RETURN NULL;
-END;
-$fn$;
-
-REVOKE ALL ON FUNCTION public.map_broadcast_task() FROM PUBLIC;
-
--- Split in two only because a WHEN clause referencing OLD is invalid on an
--- INSERT trigger.
-CREATE OR REPLACE TRIGGER map_consignments_ins_del
-AFTER INSERT OR DELETE ON public.consignments
-FOR EACH ROW
-EXECUTE FUNCTION public.map_broadcast_task();
-
--- The UPDATE arm skips writes that change nothing, so a no-op save does not
--- wake every open dispatch board.
---
--- `updatedAt` MUST be excluded from that comparison. Prisma's @updatedAt sets it
--- on every single write, so the obvious `OLD.* IS DISTINCT FROM NEW.*` is always
--- true and the guard would be decorative — which is worse than having none,
--- because the next reader would believe it works. `to_jsonb(row) - 'key'` drops
--- the column before comparing.
-CREATE OR REPLACE TRIGGER map_consignments_upd
-AFTER UPDATE ON public.consignments
-FOR EACH ROW
-WHEN (to_jsonb(OLD) - 'updatedAt' IS DISTINCT FROM to_jsonb(NEW) - 'updatedAt')
-EXECUTE FUNCTION public.map_broadcast_task();
-
-
--- ---------------------------------------------------------------------
--- 4. Item changes — the widget shows a quantity
--- ---------------------------------------------------------------------
--- Editing a consignment replaces its items (deleteMany + re-create), so these
--- arrive as a burst for one task. The client must coalesce by id.
---
--- Always 'upsert': the parent still exists in every case except a cascade from
--- a deleted consignment, and that fires the delete above as well. A client
--- that refetches and gets a 404 should treat it as a removal.
+-- The triggers on consignments and items are in bulkOrders.sql: one signal per
+-- statement, not one per row. What stays here is the function of the Ops Log's
+-- trigger (consignmentNotes.sql): one row, one signal naming its order.
 
 CREATE OR REPLACE FUNCTION public.map_broadcast_task_items()
 RETURNS trigger
@@ -176,11 +118,6 @@ END;
 $fn$;
 
 REVOKE ALL ON FUNCTION public.map_broadcast_task_items() FROM PUBLIC;
-
-CREATE OR REPLACE TRIGGER map_items_changed
-AFTER INSERT OR UPDATE OR DELETE ON public.items
-FOR EACH ROW
-EXECUTE FUNCTION public.map_broadcast_task_items();
 
 -- Reminder, as in chat.sql: realtime.send swallows its own failures with a
 -- RAISE WARNING, so delivery is best-effort. Clients must refetch on subscribe,

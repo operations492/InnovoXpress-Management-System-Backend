@@ -15,6 +15,8 @@ export interface OpenAlertRow {
   status: OpenStatus;
   dedupKey: string;
   consignmentId: string | null;
+  notifiedAt: Date;
+  claimedAt: Date | null;
   snoozedUntil: Date | null;
   facts: unknown;
 }
@@ -31,10 +33,13 @@ export interface SweepPlan {
   create: WantedAlert[];
   /** Severity rose (Warning → Critical): re-announce, and wake it if snoozed. */
   escalate: { id: string; severity: AlertSeverity }[];
-  /** A snooze ran out while the problem still holds: back to OPEN, announced again. */
+  /**
+   * Back to OPEN, announced again: a snooze ran out while the problem still holds, or
+   * another load has waited too long since the alert was announced or taken on.
+   */
   wake: string[];
-  /** The facts moved (e.g. a silent driver picked up another job): update quietly. */
-  refresh: { id: string; facts: AlertFacts }[];
+  /** The facts moved (e.g. a silent driver picked up another job), or the severity fell: update quietly. */
+  refresh: { id: string; facts: AlertFacts; severity?: AlertSeverity }[];
   resolve: { id: string; resolution: AutoResolution }[];
 }
 
@@ -56,27 +61,29 @@ export function planSweep(
   const wantedKeys = new Set<string>();
   for (const w of wanted) {
     if (wantedKeys.has(w.dedupKey)) continue; // a rule never emits a key twice; belt and braces
+    // Before looking for an open one: an alert that got worse after a dismissal, and has
+    // fallen back to what was dismissed, closes.
+    const quietUpTo = dismissedRank.get(w.dedupKey);
+    if (quietUpTo !== undefined && SEVERITY_RANK[w.severity] <= quietUpTo) continue;
     wantedKeys.add(w.dedupKey);
 
     const existing = openByKey.get(w.dedupKey);
     if (!existing) {
-      const quietUpTo = dismissedRank.get(w.dedupKey);
-      if (quietUpTo !== undefined && SEVERITY_RANK[w.severity] <= quietUpTo) continue;
       plan.create.push(w);
       continue;
     }
 
-    if (SEVERITY_RANK[w.severity] > (SEVERITY_RANK[existing.severity] ?? 0)) {
+    const rose = SEVERITY_RANK[w.severity] - (SEVERITY_RANK[existing.severity] ?? 0);
+    if (rose > 0) {
       plan.escalate.push({ id: existing.id, severity: w.severity });
-    } else if (
-      existing.status === 'SNOOZED' &&
-      existing.snoozedUntil !== null &&
-      existing.snoozedUntil.getTime() <= now.getTime()
-    ) {
+    } else if (existing.status === 'SNOOZED' ? snoozeEnded(existing, now) : isAnotherLoad(w, existing)) {
       plan.wake.push(existing.id);
     }
 
-    if (stableJson(existing.facts ?? {}) !== stableJson(w.facts)) {
+    // The stored severity must be the true one: it is what a dismissal keeps quiet.
+    if (rose < 0) {
+      plan.refresh.push({ id: existing.id, facts: w.facts, severity: w.severity });
+    } else if (stableJson(existing.facts ?? {}) !== stableJson(w.facts)) {
       plan.refresh.push({ id: existing.id, facts: w.facts });
     }
   }
@@ -91,6 +98,14 @@ export function planSweep(
 
   return plan;
 }
+
+const snoozeEnded = (a: OpenAlertRow, now: Date) =>
+  a.snoozedUntil !== null && a.snoozedUntil.getTime() <= now.getTime();
+
+/** Whether `w` is about a load that came after the alert was last announced or taken on. */
+const isAnotherLoad = (w: WantedAlert, a: OpenAlertRow) =>
+  w.newestArrival !== undefined &&
+  w.newestArrival.getTime() > Math.max(a.notifiedAt.getTime(), a.claimedAt?.getTime() ?? 0);
 
 export function isEmptyPlan(p: SweepPlan): boolean {
   return !p.create.length && !p.escalate.length && !p.wake.length && !p.refresh.length && !p.resolve.length;

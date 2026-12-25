@@ -1,11 +1,19 @@
 import { describe, it, expect } from 'vitest';
 import { ConsignmentStatus } from '@prisma/client';
 import {
+  CLOSED_OFF_STATUSES,
   MANUAL_STATUS_TARGETS,
+  OPEN_STATUSES,
+  TERMINAL_STATUSES,
   canTransition,
   gateFor,
-  isEditable,
+  isBeforeStart,
+  isClosedOff,
+  isOpen,
+  isQuoteOpen,
+  stepOf,
 } from '../src/constants/statusFlow.js';
+import { MAP_TABS, MAP_TAB_STATUSES, tabOfStatus } from '../src/constants/mapTabs.js';
 
 describe('status flow', () => {
   it('walks the happy path with the right gate at each step', () => {
@@ -51,10 +59,40 @@ describe('status flow', () => {
     expect(gateFor('PICKED_UP', 'DELIVERED')).toBeUndefined();
   });
 
-  it('permits editing only before the goods move', () => {
-    expect(isEditable('UNASSIGNED')).toBe(true);
-    expect(isEditable('ASSIGNED')).toBe(true);
-    expect(isEditable('EN_ROUTE_TO_PICKUP')).toBe(false);
-    expect(isEditable('DELIVERED')).toBe(false);
+  // An order may be edited at any status now ("Edit at any status"); from the
+  // start of the run the operator must say why. Quotes lock where they always did.
+  it('asks for a reason, and locks quotes, from the moment the run starts', () => {
+    for (const status of Object.values(ConsignmentStatus)) {
+      const before = status === 'UNASSIGNED' || status === 'ASSIGNED';
+      expect(isBeforeStart(status)).toBe(before);
+      expect(isQuoteOpen(status)).toBe(before);
+    }
+  });
+
+  it('sorts every status into open, delivered or closed off', () => {
+    for (const status of Object.values(ConsignmentStatus)) {
+      const kinds = [isOpen(status), status === 'DELIVERED', isClosedOff(status)];
+      expect(kinds.filter(Boolean)).toHaveLength(1);
+    }
+    expect(OPEN_STATUSES).toHaveLength(7);
+    expect(CLOSED_OFF_STATUSES).toEqual(['FAILED', 'CANCELLED']);
+    expect([...TERMINAL_STATUSES].sort()).toEqual(['CANCELLED', 'DELIVERED', 'FAILED']);
+  });
+
+  it('gives no way in or out of a closed-off status on the ordinary path', () => {
+    for (const closed of CLOSED_OFF_STATUSES) {
+      expect(stepOf(closed)).toBe(-1);
+      for (const other of Object.values(ConsignmentStatus)) {
+        expect(gateFor(closed, other)).toBeUndefined();
+        expect(gateFor(other, closed)).toBeUndefined();
+      }
+    }
+  });
+
+  it('puts every status in exactly one map tab', () => {
+    const placed = MAP_TABS.flatMap((tab) => [...MAP_TAB_STATUSES[tab]]);
+    expect([...placed].sort()).toEqual([...Object.values(ConsignmentStatus)].sort());
+    expect(tabOfStatus('FAILED')).toBe('completed');
+    expect(tabOfStatus('CANCELLED')).toBe('completed');
   });
 });

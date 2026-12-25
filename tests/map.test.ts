@@ -113,6 +113,45 @@ describe('GET /api/map/pins', () => {
     expect(pin.totalQty).toBe(3);
   });
 
+  it('carries the External ID', async () => {
+    await create(withCoords({ clientReference: 'PO-1001' }));
+
+    expect((await pins()).body.data[0].clientReference).toBe('PO-1001');
+  });
+
+  it('names the unfinished route an order is on', async () => {
+    const onRoute = await create(withCoords({ clientReference: 'MAP-R1' }));
+    const loose = await create(withCoords({ clientReference: 'MAP-R2' }));
+    const wasOnRoute = await create(withCoords({ clientReference: 'MAP-R3' }));
+    for (const id of [onRoute, loose, wasOnRoute]) await assignTo(id, ref.driverId);
+
+    const route = (routeNo: number, status: 'ACTIVE' | 'SUPERSEDED', consignmentId: string) =>
+      prisma.route.create({
+        data: {
+          driverId: ref.driverId,
+          status,
+          routeNo,
+          routeDate: new Date('2026-12-24T00:00:00.000Z'),
+          startLat: 31.52,
+          startLng: 74.35,
+          stops: { create: [{ consignmentId, seq: 1, plannedLat: 31.47, plannedLng: 74.41 }] },
+        },
+      });
+    const live = await route(2, 'ACTIVE', onRoute);
+    await route(1, 'SUPERSEDED', wasOnRoute);
+
+    try {
+      const byId = new Map(
+        ((await pins()).body.data as { id: string; route: unknown }[]).map((p) => [p.id, p.route]),
+      );
+      expect(byId.get(onRoute)).toEqual({ id: live.id, routeNo: 2, routeDate: '2026-12-24' });
+      expect(byId.get(loose)).toBeNull();
+      expect(byId.get(wasOnRoute)).toBeNull();
+    } finally {
+      await prisma.route.deleteMany({ where: { driverId: ref.driverId } });
+    }
+  });
+
   it('never exposes the note or the item lines', async () => {
     await create(withCoords());
 

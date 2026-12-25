@@ -259,6 +259,21 @@ function cardPricingOfJob(p: PricedJob): CardPricing {
   };
 }
 
+/**
+ * Dispatch moved the order off Delivered after it was invoiced. The invoice is not
+ * changed by that. Tolerates mocked rows that leave the status out.
+ */
+const movedOffDelivered = (c: { status: string }) => Boolean(c.status) && c.status !== 'DELIVERED';
+
+function mustStillBeDelivered(c: { status: string; orderNo: string }): void {
+  if (!movedOffDelivered(c)) return;
+  throw new AppError(
+    409,
+    'JOB_NOT_DELIVERED',
+    `${c.orderNo} is no longer Delivered. Its price is kept as invoiced.`,
+  );
+}
+
 function toLineDto(
   row: repo.InvoiceLineRow,
   invoiceTaxPct: Prisma.Decimal | number,
@@ -266,7 +281,9 @@ function toLineDto(
   ahKey?: string | null,
 ) {
   const c = row.consignment;
-  const waits = waitsOf(w, c);
+  // Once the order has been moved back its live waits no longer match the total
+  // stored below, so the two parts are left blank rather than contradict it.
+  const waits = movedOffDelivered(c) ? { pickup: null, delivery: null } : waitsOf(w);
   // Tolerates mocked rows that leave the card out.
   const card = row.rateCard ?? null;
   return {
@@ -326,7 +343,10 @@ function toLineDto(
     distanceKm: num(row.distanceKm),
     // Stored when the line was priced, so they match the waiting charge on it.
     ...waitFields(row.waitMinutes, row.freeWaitMinutes),
-    /** Each stop's wait, live: the two parts the combined figure is made of. */
+    /**
+     * Each stop's wait, live: the two parts the combined figure is made of.
+     * Null for a job that is no longer Delivered.
+     */
     pickupWaitMinutes: waits.pickup,
     deliveryWaitMinutes: waits.delivery,
     baseAmount: Number(row.baseAmount),
@@ -787,7 +807,7 @@ function pricedJobDto(p: PricedJob, job: repo.InvoiceableRow, w?: repo.WaitWindo
 }
 
 function summaryOf(job: repo.InvoiceableRow, w?: repo.WaitWindow) {
-  const waits = waitsOf(w, job);
+  const waits = waitsOf(w);
   return {
     /** Each stop's wait; the billed wait is the two combined. */
     pickupWaitMinutes: waits.pickup,
@@ -1654,6 +1674,9 @@ type LineRow = NonNullable<Awaited<ReturnType<typeof repo.findLine>>>;
  * rates back, so a tax % typed for the line is cleared. `extraLogs` is handed
  * the outcome — the new grand total, what priced the job (CARD or QUOTE) and
  * the quote that did — and its rows are written in the same transaction.
+ *
+ * Refused for a job that is no longer Delivered: its delivery date and waits
+ * may be gone, so a fresh price would be for work that was never finished.
  */
 async function repriceCore(
   row: InvoiceRow,
@@ -1664,6 +1687,8 @@ async function repriceCore(
     | Prisma.PriceLogCreateManyInput[]
     | Promise<Prisma.PriceLogCreateManyInput[]> = () => [],
 ): Promise<void> {
+  mustStillBeDelivered(line.consignment);
+
   // Not the pool query: that one filters out anything already invoiced, which
   // is precisely the job being re-priced.
   const job = await repo.findPriceableConsignment(line.consignmentId);
@@ -2036,6 +2061,7 @@ export async function setLinePriceSource(
 
   const line = await repo.findLine(id, lineId);
   if (!line) throw AppError.notFound('That job is not on this invoice');
+  mustStillBeDelivered(line.consignment);
   if (line.priceSource !== 'QUOTE') throw AppError.conflict('This job is not priced from a quote.');
 
   const rows = chargedRowsOf(line);

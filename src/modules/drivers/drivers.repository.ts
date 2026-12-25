@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { ConsignmentStatus } from '@prisma/client';
 import { prisma } from '../../config/prisma.js';
+import { DRIVER_VISIBLE_STATUSES, OPEN_STATUSES } from '../../constants/statusFlow.js';
 
 /**
  * All Prisma access for drivers lives here.
@@ -28,7 +29,7 @@ export function findDriversWithLoad(where: Prisma.DriverWhereInput) {
       user: { select: { email: true } },
       _count: {
         select: {
-          consignments: { where: { status: { not: ConsignmentStatus.DELIVERED } } },
+          consignments: { where: { status: { in: OPEN_STATUSES } } },
         },
       },
     },
@@ -46,24 +47,42 @@ export function findDriverById(id: string) {
 /** Which slice of a driver's work a caller is asking for. */
 export type DriverScope = 'live' | 'delivered' | 'all';
 
-function scopeWhere(driverId: string, scope: DriverScope) {
+/**
+ * `hidden` are orders of routes the phone was not given. They are left out only while
+ * ASSIGNED, and that is decided here rather than when the list was made: work the driver
+ * has started must never vanish from his phone.
+ */
+function scopeWhere(
+  driverId: string,
+  scope: DriverScope,
+  hidden: string[],
+): Prisma.ConsignmentWhereInput {
   if (scope === 'delivered') return { driverId, status: ConsignmentStatus.DELIVERED };
-  if (scope === 'live') return { driverId, status: { not: ConsignmentStatus.DELIVERED } };
-  return { driverId };
+  return {
+    driverId,
+    // Never "everything": installed apps do not know FAILED or CANCELLED.
+    status: { in: scope === 'live' ? OPEN_STATUSES : DRIVER_VISIBLE_STATUSES },
+    NOT: { status: ConsignmentStatus.ASSIGNED, id: { in: hidden } },
+  };
 }
 
 /** How many rows that slice holds — what lets a client show a count it has not downloaded. */
-export function countConsignmentsForDriver(driverId: string, scope: DriverScope) {
-  return prisma.consignment.count({ where: scopeWhere(driverId, scope) });
+export function countConsignmentsForDriver(
+  driverId: string,
+  scope: DriverScope,
+  hidden: string[],
+) {
+  return prisma.consignment.count({ where: scopeWhere(driverId, scope, hidden) });
 }
 
 export function findConsignmentsForDriver(
   driverId: string,
   scope: DriverScope,
+  hidden: string[],
   paging?: { skip: number; take: number },
 ) {
   return prisma.consignment.findMany({
-    where: scopeWhere(driverId, scope),
+    where: scopeWhere(driverId, scope, hidden),
     ...(paging ?? {}),
     /*
      * Delivered history reads newest-first; live work reads by deadline.
@@ -71,8 +90,8 @@ export function findConsignmentsForDriver(
      * The ordering matters far more once a slice is paged. An unpaged client can
      * re-sort whatever it receives, and the app does — but a client holding page
      * 3 of 40 can only sort the twenty rows in its hand, so the server's order
-     * IS the order. `updatedAt` is the moment the job was completed, which is
-     * what "most recent" means for history.
+     * IS the order. `deliveredAt`, not `updatedAt`: a delivered order can still
+     * be edited, and a corrected address must not lift it to the top.
      *
      * `id` breaks ties. Without it two rows sharing a timestamp can swap places
      * between queries, and a row that moves across a page boundary is either
@@ -80,11 +99,12 @@ export function findConsignmentsForDriver(
      */
     orderBy:
       scope === 'delivered'
-        ? [{ updatedAt: 'desc' as const }, { id: 'desc' as const }]
+        ? [{ deliveredAt: { sort: 'desc' as const, nulls: 'last' as const } }, { id: 'desc' as const }]
         : [{ deliverBefore: 'asc' as const }, { createdAt: 'asc' as const }],
     select: {
       id: true,
       orderNo: true,
+      clientReference: true,
       status: true,
       priority: true,
       taskType: true,
@@ -101,6 +121,12 @@ export function findConsignmentsForDriver(
       receiverProvince: true,
       receiverCity: true,
       receiverNotes: true,
+      // The app checks the 100 m rule itself before it queues an Arrived, and has no
+      // other source for a job that is on no route and was never opened.
+      senderLat: true,
+      senderLng: true,
+      receiverLat: true,
+      receiverLng: true,
       pickupAfter: true,
       deliverBefore: true,
       // No `generalNote`: it is the operators' internal note. Pickup and drop
@@ -122,7 +148,8 @@ export function findConsignmentsForDriver(
           heightIn: true,
         },
       },
-      proofs: { select: { leg: true, capturedAt: true } },
+      // Current proofs only: the app deletes its own waiting copy when it sees one.
+      proofs: { where: { supersededAt: null }, select: { leg: true, capturedAt: true } },
     },
   });
 }
@@ -159,7 +186,7 @@ export function findDriverDetail(id: string) {
       user: { select: { id: true, email: true } },
       _count: {
         select: {
-          consignments: { where: { status: { not: ConsignmentStatus.DELIVERED } } },
+          consignments: { where: { status: { in: OPEN_STATUSES } } },
         },
       },
     },

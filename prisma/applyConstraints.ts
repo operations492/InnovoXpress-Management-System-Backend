@@ -12,6 +12,11 @@ import { env } from '../src/config/env.js';
 // rather than constraints, carried here because `prisma db push` cannot be run
 // against this database at all. See the header of that file.
 const SQL_FILES = [
+  // New enum values. Alone and first: a value cannot be used in the transaction
+  // that adds it, and constraints.sql uses two of them.
+  'orderStatuses.sql',
+  // The ORDER kind of chat, for the same reason: chat.sql names it.
+  'orderChatType.sql',
   'constraints.sql',
   'chat.sql',
   'map.sql',
@@ -54,6 +59,22 @@ const SQL_FILES = [
   'consignmentNotes.sql',
   // Route Run: proof scanCode / scanMethod / batchId and routes.sentLine; additive, nullable.
   'routeRun.sql',
+  // Proof history: supersededAt on proofs and document signatures, and "one
+  // current proof per stop" in place of "one proof per stop".
+  'proofHistory.sql',
+  // Several numbered routes per driver: drops "one live route per driver", closes
+  // finished routes and numbers the rest. Needs sentAt from routeDispatch.sql and
+  // COMPLETED from orderStatuses.sql.
+  'multiRoute.sql',
+  // Orders written in blocks: consignments."importKey", and one change signal per
+  // statement on consignments and items. After map.sql, whose old triggers it drops.
+  'bulkOrders.sql',
+  // One-time: gives orders with an old customer cancellation the CANCELLED
+  // status. Opt-in (see OPT_IN below): an older backend cannot read that status.
+  'backfillCancelled.sql',
+  // One-time: empties the readable copies of driver passwords. Opt-in (see
+  // OPT_IN below): an older backend keeps writing new ones.
+  'clearDriverPasswords.sql',
 ];
 
 /**
@@ -66,6 +87,8 @@ const SQL_FILES = [
 const OPT_IN: Record<string, string> = {
   'removeWalkIn.sql': '--remove-walk-in',
   'dropDriverLocations.sql': '--drop-trail',
+  'backfillCancelled.sql': '--backfill-cancelled',
+  'clearDriverPasswords.sql': '--clear-driver-passwords',
 };
 
 /**

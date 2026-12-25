@@ -10,7 +10,9 @@
  *   - PIECE       our 4x6 label, `{orderNo}-{NNN}` with 1 <= NNN <= the order's pieces;
  *   - CLIENT_REF  the client's own tracking id (External ID), when it has one
  *                 and it is not simply the order number again;
- *   - ITEM_REF    any item's Reference (`consignment_items.barcode`).
+ *   - PIECE       again, `{External ID}-{NNN}`, for labels printed with that number;
+ *   - ITEM_REF    any item's Reference (`consignment_items.barcode`), or a code the
+ *                 order had before dispatch edited it (`formerScanCodes`).
  *
  * Everything is compared after `normaliseScan`, so a lowercase keyboard entry
  * or a scanner that pads with spaces still matches.
@@ -50,6 +52,18 @@ export function normaliseScan(code: string): string {
 
 const PIECE_SUFFIX = /^\d{3}$/;
 
+/** The piece number when `code` is `{base}-{NNN}` with 1 <= NNN <= `pieces`, else null. */
+function pieceOf(code: string, base: string, pieces: number): number | null {
+  const prefix = `${base}-`;
+  if (!code.startsWith(prefix)) return null;
+
+  const suffix = code.slice(prefix.length);
+  if (!PIECE_SUFFIX.test(suffix)) return null;
+
+  const piece = Number(suffix);
+  return piece >= 1 && piece <= pieces ? piece : null;
+}
+
 /**
  * Does `code` belong to the order described by `keys`? `null` when it does
  * not, or when the code is empty. `piece` is set only for a PIECE match.
@@ -65,18 +79,17 @@ export function matchScan(
   if (orderNo) {
     if (c === orderNo) return { via: 'ORDER', piece: null };
 
-    const prefix = `${orderNo}-`;
-    if (c.startsWith(prefix)) {
-      const suffix = c.slice(prefix.length);
-      if (PIECE_SUFFIX.test(suffix)) {
-        const piece = Number(suffix);
-        if (piece >= 1 && piece <= keys.pieces) return { via: 'PIECE', piece };
-      }
-    }
+    const piece = pieceOf(c, orderNo, keys.pieces);
+    if (piece !== null) return { via: 'PIECE', piece };
   }
 
   const ref = keys.clientReference ? normaliseScan(keys.clientReference) : '';
-  if (ref && ref !== orderNo && c === ref) return { via: 'CLIENT_REF', piece: null };
+  if (ref && ref !== orderNo) {
+    if (c === ref) return { via: 'CLIENT_REF', piece: null };
+
+    const piece = pieceOf(c, ref, keys.pieces);
+    if (piece !== null) return { via: 'PIECE', piece };
+  }
 
   for (const item of keys.itemCodes ?? []) {
     if (!item) continue;
@@ -99,7 +112,46 @@ export function pieceCount(o: PieceCountSource): number {
   return Math.min(Math.max(qty, 1), 100);
 }
 
-/** The scannable id for one carton: the order number plus a piece suffix. */
-export function pieceCode(orderNo: string, piece: number): string {
-  return `${orderNo}-${String(piece).padStart(3, '0')}`;
+/** The scannable id for one carton: the order's number, ours or the External ID, plus a piece suffix. */
+export function pieceCode(number: string, piece: number): string {
+  return `${number}-${String(piece).padStart(3, '0')}`;
+}
+
+/** An order as it is stored, with everything that is or was a code of it. */
+export interface ScannableOrder {
+  orderNo: string;
+  clientReference: string | null;
+  /** Codes an edit took away once the order had a driver: see `retiredScanCodes`. */
+  formerScanCodes: string[];
+  items: { barcode: string | null; qty: number }[];
+}
+
+/** The codes that belong to one stored order, in the shape `matchScan` reads. */
+export function scanKeysOf(o: ScannableOrder): ScanKeys {
+  return {
+    orderNo: o.orderNo,
+    pieces: pieceCount(o),
+    clientReference: o.clientReference,
+    itemCodes: [...o.items.map((i) => i.barcode), ...o.formerScanCodes],
+  };
+}
+
+/**
+ * The codes an edit takes away from an order. They stay on the parcel, and a phone
+ * without signal may have scanned one already: refusing that proof with
+ * SCAN_MISMATCH makes the app delete the only copy.
+ */
+export function retiredScanCodes(before: ScannableOrder, after: ScannableOrder): string[] {
+  const now = scanKeysOf(after);
+  const pieces = (number: string) =>
+    Array.from({ length: pieceCount(before) }, (_, i) => pieceCode(number, i + 1));
+  const codes = [
+    before.clientReference,
+    ...before.items.map((i) => i.barcode),
+    ...pieces(before.orderNo),
+    ...(before.clientReference ? pieces(before.clientReference) : []),
+  ];
+  return [...new Set(codes)].filter(
+    (c): c is string => c !== null && normaliseScan(c) !== '' && !matchScan(c, now),
+  );
 }

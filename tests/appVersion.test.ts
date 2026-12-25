@@ -4,6 +4,7 @@ import {
   compareVersions,
   driverAppVersionError,
   parseVersion,
+  showsSeveralRoutes,
 } from '../src/utils/appVersion.js';
 
 /** Pure — no database, no Supabase. */
@@ -24,6 +25,21 @@ describe('compareVersions', () => {
     expect(compareVersions([1, 10], [1, 9])).toBe(1);
     expect(compareVersions([1, 0, 9], [1, 1])).toBe(-1);
     expect(compareVersions([1, 1], [1, 1, 0])).toBe(0);
+  });
+});
+
+describe('showsSeveralRoutes', () => {
+  it('is true for every build that says its version', () => {
+    expect(showsSeveralRoutes('1.1.0')).toBe(true);
+    expect(showsSeveralRoutes(' 1.2 ')).toBe(true);
+    // What the app sends when it cannot read its own version.
+    expect(showsSeveralRoutes('0.0.0')).toBe(true);
+  });
+
+  it('is false for the builds from before it, which send nothing', () => {
+    expect(showsSeveralRoutes(undefined)).toBe(false);
+    expect(showsSeveralRoutes('')).toBe(false);
+    expect(showsSeveralRoutes('unknown')).toBe(false);
   });
 });
 

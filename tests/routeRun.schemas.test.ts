@@ -1,9 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { statusBulkSchema } from '../src/schemas/consignment.schema.js';
-import { MAX_BULK_ASSIGN } from '../src/schemas/bulkAssign.schema.js';
+import { MAX_ROUTE_BATCH } from '../src/schemas/bulkAssign.schema.js';
 import { podBodySchema, pickupBatchSchema } from '../src/schemas/pod.schema.js';
 import { labelsQuerySchema, MAX_LABEL_ORDERS } from '../src/schemas/documents.schema.js';
-import { MAX_ROUTE_STOPS } from '../src/schemas/route.schema.js';
 
 /*
  * Route Run request schemas: no database, no network.
@@ -52,14 +51,14 @@ describe('statusBulkSchema', () => {
 
   it('accepts exactly the maximum', () => {
     expect(
-      statusBulkSchema.safeParse({ consignmentIds: ids(MAX_BULK_ASSIGN), status: 'AT_PICKUP' }).success,
+      statusBulkSchema.safeParse({ consignmentIds: ids(MAX_ROUTE_BATCH), status: 'AT_PICKUP' }).success,
     ).toBe(true);
   });
 
   it('rejects more than the maximum', () => {
-    expect(MAX_BULK_ASSIGN).toBe(200);
+    expect(MAX_ROUTE_BATCH).toBe(1_000);
     expect(
-      statusBulkSchema.safeParse({ consignmentIds: ids(MAX_BULK_ASSIGN + 1), status: 'AT_PICKUP' })
+      statusBulkSchema.safeParse({ consignmentIds: ids(MAX_ROUTE_BATCH + 1), status: 'AT_PICKUP' })
         .success,
     ).toBe(false);
   });
@@ -134,7 +133,7 @@ describe('pickupBatchSchema', () => {
   });
 
   it('rejects more orders than the maximum', () => {
-    const many = Array.from({ length: MAX_BULK_ASSIGN + 1 }, (_, i) => order(`c${i}`));
+    const many = Array.from({ length: MAX_ROUTE_BATCH + 1 }, (_, i) => order(`c${i}`));
     expect(pickupBatchSchema.safeParse(body(many)).success).toBe(false);
   });
 
@@ -196,9 +195,19 @@ describe('labelsQuerySchema', () => {
     expect(labelsQuerySchema.safeParse({}).success).toBe(false);
   });
 
-  it('caps at a whole route, so the console can print any route in one request', () => {
-    // RoutePanel sends every stop id in one call; a route holds up to MAX_ROUTE_STOPS orders.
-    expect(MAX_LABEL_ORDERS).toBe(MAX_ROUTE_STOPS);
+  it('takes a route id instead, which has no limit on its orders', () => {
+    const r = labelsQuerySchema.safeParse({ routeId: ' cmroute1 ' });
+    expect(r.success).toBe(true);
+    if (r.success) expect(r.data).toEqual({ routeId: 'cmroute1' });
+
+    expect(labelsQuerySchema.safeParse({ routeId: ' ' }).success).toBe(false);
+  });
+
+  it('rejects ids and a route id together', () => {
+    const r = labelsQuerySchema.safeParse({ ids: 'a', routeId: 'cmroute1' });
+    expect(r.success).toBe(false);
+    // Under a field, because the API's answer lists field errors only.
+    if (!r.success) expect(r.error.flatten().fieldErrors.ids).toEqual(['Give either ids or routeId']);
   });
 
   it(`accepts ${MAX_LABEL_ORDERS} ids`, () => {

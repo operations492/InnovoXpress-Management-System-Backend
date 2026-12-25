@@ -9,7 +9,11 @@
  */
 import PDFDocument from 'pdfkit';
 import bwipjs from 'bwip-js';
+import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
+import { fitsBarcode, hasExternalId, mainNumber } from '../../utils/orderNumber.js';
+import { normaliseScan } from '../../utils/scanMatch.js';
+import { arrivalBefore } from '../../utils/stopWait.js';
 import * as repo from './documents.repository.js';
 import {
   drawDocket,
@@ -17,9 +21,11 @@ import {
   drawPodReport,
   pieceCode,
   pieceCount,
+  type DispatchDelivered,
   type DocketMark,
   type DocketMarks,
   type PodStop,
+  type PrintNumbers,
 } from './documents.render.js';
 /*
  * Reaching into pod's storage rather than copying it: these are POD files in the
@@ -33,10 +39,21 @@ export interface RenderedPdf {
   body: Buffer;
 }
 
-function barcode(text: string, scale: number, height: number) {
+/**
+ * `quiet` puts the blank margin a scanner needs inside the image, so the bars can be
+ * stretched to a box without its frame or the text beside it running into them.
+ */
+function barcode(text: string, scale: number, height: number, quiet: boolean) {
   // includetext: false — the human-readable line is drawn by the layout so its
   // font and position match the rest of the document.
-  return bwipjs.toBuffer({ bcid: 'code128', text, scale, height, includetext: false });
+  return bwipjs.toBuffer({
+    bcid: 'code128',
+    text,
+    scale,
+    height,
+    includetext: false,
+    ...(quiet ? { paddingwidth: 10 } : {}),
+  });
 }
 
 /** pdfkit streams; the response needs one buffer, and these documents are small. */
@@ -56,18 +73,76 @@ async function load(id: string) {
   return o;
 }
 
+/**
+ * Which number each order's bars hold, or null while LABELS_USE_EXTERNAL_ID is off and
+ * paper prints exactly as it did before.
+ *
+ * The External ID, when the order has one, unless the bars cannot hold it or another open
+ * order carries the same one: then ours, so two parcels never share a barcode. It is
+ * printed as text either way.
+ */
+async function printNumbers(
+  orders: repo.PrintableConsignment[],
+): Promise<Map<string, PrintNumbers> | null> {
+  if (env.LABELS_USE_EXTERNAL_ID !== 'true') return null;
+
+  const wanted = orders.filter((o) => hasExternalId(o) && fitsBarcode(mainNumber(o)));
+  // One question for the whole print, never one per label.
+  const holders = await repo.findOpenByExternalId([
+    ...new Set(wanted.map((o) => normaliseScan(mainNumber(o)))),
+  ]);
+  const inBars = new Set(
+    wanted
+      .filter((o) => {
+        const number = normaliseScan(mainNumber(o));
+        return !holders.some((h) => h.number === number && h.id !== o.id);
+      })
+      .map((o) => o.id),
+  );
+
+  return new Map(
+    orders.map((o) => [
+      o.id,
+      {
+        barcode: inBars.has(o.id) ? mainNumber(o) : o.orderNo,
+        externalId: hasExternalId(o) ? mainNumber(o) : null,
+      },
+    ]),
+  );
+}
+
+/** Every piece of every order, in the order given. */
+async function drawLabels(
+  doc: PDFKit.PDFDocument,
+  orders: repo.PrintableConsignment[],
+): Promise<void> {
+  const numbers = await printNumbers(orders);
+  for (const o of orders) {
+    const n = numbers?.get(o.id);
+    const pieces = pieceCount(o);
+    const texts = Array.from({ length: pieces }, (_, i) =>
+      pieceCode(n?.barcode ?? o.orderNo, i + 1),
+    );
+    const codes = await Promise.all(texts.map((t) => barcode(t, 2, 10, !!n)));
+    codes.forEach((code, i) => drawLabel(doc, o, code, texts[i]!, i + 1, pieces, n));
+  }
+}
+
 /** One 4x6 label per piece: `1 / 8` … `8 / 8`, each with its own piece barcode. */
 export async function labelPdf(id: string): Promise<RenderedPdf> {
   const o = await load(id);
-  const pieces = pieceCount(o);
-
-  const texts = Array.from({ length: pieces }, (_, i) => pieceCode(o.orderNo, i + 1));
-  const codes = await Promise.all(texts.map((t) => barcode(t, 2, 10)));
 
   const doc = new PDFDocument({ autoFirstPage: false, info: { Title: `${o.orderNo} labels` } });
-  codes.forEach((code, i) => drawLabel(doc, o, code, texts[i]!, i + 1, pieces));
+  await drawLabels(doc, [o]);
 
   return { filename: `${o.orderNo}-labels.pdf`, body: await collect(doc) };
+}
+
+/** What `labelsPdf` prints for a planned route. */
+export async function routeOrderIds(routeId: string): Promise<string[]> {
+  const ids = await repo.findRouteOrderIds(routeId);
+  if (ids.length === 0) throw AppError.notFound('This route does not exist or has no stops');
+  return ids;
 }
 
 /**
@@ -81,12 +156,7 @@ export async function labelsPdf(ids: string[]): Promise<Buffer> {
   const orders = await Promise.all(ids.map((id) => load(id)));
 
   const doc = new PDFDocument({ autoFirstPage: false, info: { Title: 'Route labels' } });
-  for (const o of orders) {
-    const pieces = pieceCount(o);
-    const texts = Array.from({ length: pieces }, (_, i) => pieceCode(o.orderNo, i + 1));
-    const codes = await Promise.all(texts.map((t) => barcode(t, 2, 10)));
-    codes.forEach((code, i) => drawLabel(doc, o, code, texts[i]!, i + 1, pieces));
-  }
+  await drawLabels(doc, orders);
 
   return collect(doc);
 }
@@ -94,11 +164,12 @@ export async function labelsPdf(ids: string[]): Promise<Buffer> {
 /** One A4 sheet carrying the receiver's copy and the sender's copy. */
 export async function docketPdf(id: string): Promise<RenderedPdf> {
   const o = await load(id);
-  const code = await barcode(o.orderNo, 2, 10);
+  const n = (await printNumbers([o]))?.get(o.id);
+  const code = await barcode(n?.barcode ?? o.orderNo, 2, 10, !!n);
   const marks = await docketMarks(o);
 
   const doc = new PDFDocument({ autoFirstPage: false, info: { Title: `${o.orderNo} docket` } });
-  drawDocket(doc, o, code, marks);
+  drawDocket(doc, o, code, marks, n);
 
   return { filename: `${o.orderNo}-docket.pdf`, body: await collect(doc) };
 }
@@ -111,7 +182,7 @@ export async function docketPdf(id: string): Promise<RenderedPdf> {
  */
 /**
  * The proofs a docket prints at its fixed signature spots: one per leg (a leg
- * has at most one proof). No proof yet → null, and that leg's lines print
+ * has at most one current proof). No proof yet → null, and that leg's lines print
  * blank. A signature that cannot be fetched or drawn still prints its name and
  * time — a storage hiccup must never stop a docket printing.
  */
@@ -133,18 +204,27 @@ function drawableObject(path: string, mime: string): Promise<Buffer | null> {
 }
 
 /**
- * When the driver reported arriving at this stop, which is the only source for
- * `Arrival Time` and therefore for the wait: the proof records the finish, the
- * audit trail records the start. Null when the step was never recorded.
+ * Who marked this order Delivered, when and why, for an order with no current
+ * delivery proof. Null when there is one: the proof then speaks for itself.
+ *
+ * Read from the last event that moved the order INTO Delivered. An order can be
+ * delivered more than once, and giving a delivered order another driver writes a
+ * Delivered -> Delivered event whose reason is about the driver.
  */
-function arrivalOf(
-  events: Array<{ toStatus: string; recordedAt: Date }>,
-  leg: 'PICKUP' | 'DELIVERY',
-  capturedAt: Date,
-): Date | null {
-  const target = leg === 'PICKUP' ? 'AT_PICKUP' : 'AT_DELIVERY';
-  const hits = events.filter((e) => e.toStatus === target && e.recordedAt <= capturedAt);
-  return hits.length ? hits[hits.length - 1]!.recordedAt : null;
+async function dispatchDeliveredOf(o: repo.PrintableConsignment): Promise<DispatchDelivered | null> {
+  if (o.proofs.some((p) => p.leg === 'DELIVERY')) return null;
+
+  const event = o.trackingEvents
+    .filter((e) => e.toStatus === 'DELIVERED' && e.fromStatus !== 'DELIVERED')
+    .at(-1);
+  const name = event?.actorUserId ? await repo.findUserName(event.actorUserId) : null;
+
+  return {
+    by: name ?? event?.actorEmail ?? '',
+    at: event?.recordedAt ?? o.deliveredAt,
+    // Any other event's note is the system's own wording, not an operator's reason.
+    reason: event?.isOverride ? event.note : null,
+  };
 }
 
 /**
@@ -165,7 +245,9 @@ export async function podReportPdf(id: string): Promise<RenderedPdf> {
     o.proofs.map(async (p) => ({
       leg: p.leg,
       driverName: p.capturedByDriver?.name ?? o.driver?.name ?? '',
-      arrivalAt: arrivalOf(o.trackingEvents, p.leg, p.capturedAt),
+      // The proof records the finish; the audit trail is the only record of the start.
+      arrivalAt: arrivalBefore(o.trackingEvents, p.leg, p.capturedAt),
+      late: p.lateAs !== null,
       completedAt: p.capturedAt,
       signedByName: p.signedByName,
       itemCount: p.itemCount,
@@ -182,7 +264,7 @@ export async function podReportPdf(id: string): Promise<RenderedPdf> {
     autoFirstPage: false,
     info: { Title: `${o.orderNo} POD report` },
   });
-  drawPodReport(doc, o, stops);
+  drawPodReport(doc, o, stops, await dispatchDeliveredOf(o));
 
   return { filename: `${o.orderNo}-pod-report.pdf`, body: await collect(doc) };
 }

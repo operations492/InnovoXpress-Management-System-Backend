@@ -7,10 +7,12 @@
 
 -- A driver and the status must agree. An order is UNASSIGNED if and only if it
 -- has no driver, so "assigned but driverless" and "unassigned but has a driver"
--- are both unrepresentable.
+-- are both unrepresentable. FAILED and CANCELLED are exempt: they keep the
+-- driver they had, and an order nobody was assigned to can be cancelled too.
+-- (Both values come from orderStatuses.sql, which runs first.)
 ALTER TABLE consignments DROP CONSTRAINT IF EXISTS consignments_driver_status_agree;
 ALTER TABLE consignments ADD CONSTRAINT consignments_driver_status_agree
-  CHECK (("driverId" IS NULL) = (status = 'UNASSIGNED'));
+  CHECK (status IN ('FAILED', 'CANCELLED') OR ("driverId" IS NULL) = (status = 'UNASSIGNED'));
 
 -- Quantities are positive.
 ALTER TABLE items DROP CONSTRAINT IF EXISTS items_qty_positive;

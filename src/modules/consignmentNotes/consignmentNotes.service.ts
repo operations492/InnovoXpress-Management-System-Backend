@@ -1,10 +1,16 @@
 import { AppError } from '../../utils/httpError.js';
 import { businessDate, zonedParts } from '../../utils/businessTime.js';
 import type { CreateNoteInput, NotesFilter } from '../../schemas/consignmentNote.schema.js';
+import {
+  overrideStatusTx,
+  type OverrideTxInput,
+} from '../consignments/consignments.override.repository.js';
+import { applyOverrideEffects } from '../consignments/consignments.override.service.js';
 import * as repo from './consignmentNotes.repository.js';
 import {
   NOTES_LIST_LIMIT,
   RETRACT_WINDOW_MS,
+  isStandingCancellation,
   matchesFilter,
   mayRetract,
   needsActionFor,
@@ -19,10 +25,13 @@ import {
 /*
  * Ops Log — internal, signed, append-only notes per consignment.
  *
- * Never changes an order's status. The one kind with teeth is CANCELLATION:
- * while it stands, assignment refuses the order (consignments.service) and the
- * alerts sweep ignores it. That gate lives in those modules; this one only
- * records, closes out and reports.
+ * The one kind with teeth is CANCELLATION: writing it cancels the order, and
+ * lifting it (Reinstate, or a retract) reopens the order. The note and the
+ * status change are one transaction, run by the same code as an operator's
+ * Change status (consignments.override), so the two can never disagree. While a
+ * cancellation stands, assignment refuses the order (consignments.service) and
+ * the alerts sweep ignores it; those gates live in those modules. No other note
+ * touches the order.
  */
 
 export interface Actor {
@@ -151,7 +160,92 @@ async function newestMatching(
   }
 }
 
+/* ------------------------------------------------ the order's own status */
+
+/** The reason kept on the status change; a cancellation's text may be longer. */
+const STATUS_REASON_MAX = 500;
+
+type Signer = Awaited<ReturnType<typeof signerOf>>;
+type Db = Parameters<typeof repo.createNote>[1];
+
+/** One status change made by the Ops Log, with the note written inside it. */
+async function moveOrder(
+  move: Pick<OverrideTxInput, 'id' | 'target' | 'reason' | 'within'>,
+  actor: Actor,
+  signer: Signer,
+): Promise<void> {
+  const result = await overrideStatusTx({
+    ...move,
+    actorId: actor.userId,
+    actorEmail: actor.email,
+    actorName: signer.name,
+  });
+  await applyOverrideEffects([result]);
+}
+
+/**
+ * Closes a cancellation note with `close` and, when the order is Cancelled,
+ * reopens it in the same transaction: Picked Up if the parcel had been
+ * collected, since the driver still holds it, otherwise back to Unassigned.
+ *
+ * An order that is not Cancelled (failed since, or a note from before
+ * cancelling changed the status) only has its note closed. Returns how many
+ * notes were closed; 0 means someone else was first, and then nothing moved.
+ */
+async function liftCancellation(
+  consignmentId: string,
+  reason: string,
+  actor: Actor,
+  signer: Signer,
+  close: (db?: Db) => Promise<number>,
+): Promise<number> {
+  const order = await repo.findOrderForReopen(consignmentId);
+  if (!order) throw orderNotFound();
+  if (order.status !== 'CANCELLED') return close();
+
+  const collected = order.pickedUpAt !== null || order.hasPickupProof;
+  const target = collected && order.driverId !== null ? 'PICKED_UP' : 'UNASSIGNED';
+
+  // Thrown to roll the move back, then answered by the caller as a lost race.
+  const lostRace = AppError.conflict('This cancellation no longer stands.');
+  try {
+    await moveOrder(
+      {
+        id: consignmentId,
+        target,
+        reason,
+        within: async (tx, locked) => {
+          if ((await close(tx)) === 0) throw lostRace;
+          // The target was chosen from a read taken before the lock. Moving an
+          // order that has changed since could pull live work back.
+          if (
+            locked.status !== 'CANCELLED' ||
+            locked.driverId !== order.driverId ||
+            (locked.pickedUpAt === null) !== (order.pickedUpAt === null)
+          ) {
+            throw AppError.conflict('This order was changed at the same moment. Please try again.');
+          }
+        },
+      },
+      actor,
+      signer,
+    );
+  } catch (err) {
+    if (err === lostRace) return 0;
+    throw err;
+  }
+  return 1;
+}
+
 /* ----------------------------------------------------------------- add */
+
+const orderDelivered = () =>
+  new AppError(
+    409,
+    'ORDER_DELIVERED',
+    'This order has already been delivered, so a cancellation can no longer be recorded. ' +
+      'Add a customer note instead.',
+  );
 
 export async function addNote(
   consignmentId: string,
@@ -165,14 +259,7 @@ export async function addNote(
   const kind = input.kind;
 
   if (kind === 'CANCELLATION') {
-    if (order.status === 'DELIVERED') {
-      throw new AppError(
-        409,
-        'ORDER_DELIVERED',
-        'This order has already been delivered, so a cancellation can no longer be recorded. ' +
-          'Add a customer note instead.',
-      );
-    }
+    if (order.status === 'DELIVERED') throw orderDelivered();
     const standing = await repo.findStandingCancellation(consignmentId);
     if (standing) throw cancellationOnFile(standing, now);
   }
@@ -182,28 +269,47 @@ export async function addNote(
     throw AppError.forbidden('Only operators and admins can write to the Ops Log');
   }
 
-  const hasDriver = order.driverId !== null;
+  type AtWrite = Pick<repo.OrderForNote, 'status' | 'driverId' | 'driverName'>;
+  const noteAt = (at: AtWrite) => ({
+    consignmentId,
+    kind,
+    body: input.body,
+    contactName: input.contactName ?? null,
+    contactChannel: input.contactChannel ?? null,
+    statusAtWrite: at.status,
+    driverIdAtWrite: at.driverId,
+    driverNameAtWrite: at.driverId !== null ? at.driverName : null,
+    needsAction: needsActionFor(kind, at.driverId !== null, input.needsAction),
+    authorUserId: signer.userId,
+    authorName: signer.name,
+    authorRole: signer.role,
+  });
 
-  let created: NoteRow;
+  if (kind !== 'CANCELLATION') {
+    const created = await repo.createNote(noteAt(order));
+    return { data: toNoteDto(created, actorRef(actor), now) };
+  }
+
+  const written: NoteRow[] = [];
   try {
-    created = await repo.createNote({
-      consignmentId,
-      kind,
-      body: input.body,
-      contactName: input.contactName ?? null,
-      contactChannel: input.contactChannel ?? null,
-      statusAtWrite: order.status,
-      driverIdAtWrite: order.driverId,
-      driverNameAtWrite: hasDriver ? order.driverName : null,
-      needsAction: needsActionFor(kind, hasDriver, input.needsAction),
-      authorUserId: signer.userId,
-      authorName: signer.name,
-      authorRole: signer.role,
-    });
+    await moveOrder(
+      {
+        id: consignmentId,
+        target: 'CANCELLED',
+        reason: input.body.slice(0, STATUS_REASON_MAX),
+        within: async (tx, locked) => {
+          if (locked.status === 'DELIVERED') throw orderDelivered();
+          const driverName = locked.driverId ? await repo.findDriverName(locked.driverId, tx) : null;
+          written.push(await repo.createNote(noteAt({ ...locked, driverName }), tx));
+        },
+      },
+      actor,
+      signer,
+    );
   } catch (err) {
     // The race the pre-check cannot close: the partial unique index allows one
     // standing cancellation per order.
-    if (kind === 'CANCELLATION' && repo.isUniqueViolation(err)) {
+    if (repo.isUniqueViolation(err)) {
       const standing = await repo.findStandingCancellation(consignmentId);
       if (standing) throw cancellationOnFile(standing, now);
       throw new AppError(409, 'CANCELLATION_ON_FILE', 'A cancellation is already on file for this order.');
@@ -211,7 +317,7 @@ export async function addNote(
     throw err;
   }
 
-  return { data: toNoteDto(created, actorRef(actor), now) };
+  return { data: toNoteDto(written[0] as NoteRow, actorRef(actor), now) };
 }
 
 /* ------------------------------------------------------------- resolve */
@@ -268,7 +374,9 @@ export async function withdrawNote(
   if (note.kind !== 'CANCELLATION' || note.withdrawnAt || note.retractedAt) throw explain(note);
 
   const signer = await signerOf(actor);
-  const count = await repo.withdrawNote(consignmentId, noteId, signer, reason, now);
+  const count = await liftCancellation(consignmentId, reason, actor, signer, (db) =>
+    repo.withdrawNote(consignmentId, noteId, signer, reason, now, db),
+  );
   const after = await loadNote(consignmentId, noteId);
   if (count === 0) throw explain(after);
 
@@ -302,7 +410,13 @@ export async function retractNote(
   }
 
   const signer = await signerOf(actor);
-  const count = await repo.retractNote(consignmentId, noteId, signer, reason, now);
+  const retract = (db?: Db) =>
+    repo.retractNote(consignmentId, noteId, signer, reason, now, db);
+  // Only a cancellation that still stands holds the order: retracting one that
+  // was reinstated long ago must not reopen an order cancelled since.
+  const count = isStandingCancellation(note)
+    ? await liftCancellation(consignmentId, reason, actor, signer, retract)
+    : await retract();
   const after = await loadNote(consignmentId, noteId);
   if (count === 0) {
     throw AppError.conflict(

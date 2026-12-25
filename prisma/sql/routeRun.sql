@@ -11,9 +11,9 @@
 --                "scanCode".
 --   "batchId"    shared by every proof captured in one batch pickup (one
 --                shipper signature and one photo for many orders). Each order
---                still has its own proof row and its own copy of the files; the
---                id only says they were signed for together. A partial index
---                answers "how many proofs share this batch" for the POD DTO.
+--                still has its own proof row; the files are stored once and
+--                shared by them. A partial index answers "how many proofs share
+--                this batch" for the POD DTO.
 -- Proofs captured before this file, and every proof from an app build that
 -- does not scan, read null: "not scanned", nothing more.
 --

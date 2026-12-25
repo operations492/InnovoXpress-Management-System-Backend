@@ -1,6 +1,7 @@
 import type { Request } from 'express';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
+import { showsSeveralRoutes } from '../../utils/appVersion.js';
 import { AppError } from '../../utils/httpError.js';
 import type { DriversQuery } from '../../schemas/assignment.schema.js';
 import * as driversService from './drivers.service.js';
@@ -47,6 +48,7 @@ export const myConsignments = asyncHandler(async (req, res) => {
         includeDelivered: q.includeDelivered === 'true',
         page: q.page,
         pageSize: q.pageSize,
+        severalRoutes: showsSeveralRoutes(req.header('x-app-version')),
       }),
     );
 });

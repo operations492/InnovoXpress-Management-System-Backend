@@ -9,7 +9,12 @@ import { NOTES_LIST_LIMIT } from './consignmentNotes.rules.js';
  * one close-out group (resolved / withdrawn / retracted) from all-null to
  * all-set. Every close-out below is an updateMany carrying the null guards, so
  * two people acting at once produce one winner and a count of 0 for the other.
+ *
+ * Writes that travel with a status change (a cancellation, and the reinstate or
+ * retract that lifts it) take the transaction of that change as `db`.
  */
+
+type Db = Prisma.TransactionClient;
 
 export interface CloseOutBy {
   userId: string;
@@ -38,6 +43,31 @@ export async function findOrderForNote(id: string) {
 }
 
 export type OrderForNote = NonNullable<Awaited<ReturnType<typeof findOrderForNote>>>;
+
+/** What decides where a cancelled order goes when its cancellation is lifted. */
+export async function findOrderForReopen(id: string) {
+  const row = await prisma.consignment.findUnique({
+    where: { id },
+    select: {
+      status: true,
+      driverId: true,
+      pickedUpAt: true,
+      proofs: { where: { leg: 'PICKUP', supersededAt: null }, select: { id: true }, take: 1 },
+    },
+  });
+  if (!row) return null;
+  return {
+    status: row.status,
+    driverId: row.driverId,
+    pickedUpAt: row.pickedUpAt,
+    hasPickupProof: row.proofs.length > 0,
+  };
+}
+
+export async function findDriverName(driverId: string, db: Db = prisma): Promise<string | null> {
+  const row = await db.driver.findUnique({ where: { id: driverId }, select: { name: true } });
+  return row?.name ?? null;
+}
 
 /** The author's display name (falling back to their email) and role, or null. */
 export async function findAuthor(userId: string): Promise<{ name: string; role: string } | null> {
@@ -82,8 +112,8 @@ export function findStandingCancellation(consignmentId: string) {
   });
 }
 
-export function createNote(data: Prisma.ConsignmentNoteUncheckedCreateInput) {
-  return prisma.consignmentNote.create({ data });
+export function createNote(data: Prisma.ConsignmentNoteUncheckedCreateInput, db: Db = prisma) {
+  return db.consignmentNote.create({ data });
 }
 
 export async function resolveNote(
@@ -106,8 +136,9 @@ export async function withdrawNote(
   by: CloseOutBy,
   text: string,
   at: Date = new Date(),
+  db: Db = prisma,
 ): Promise<number> {
-  const { count } = await prisma.consignmentNote.updateMany({
+  const { count } = await db.consignmentNote.updateMany({
     where: {
       id: noteId,
       consignmentId,
@@ -131,8 +162,9 @@ export async function retractNote(
   by: CloseOutBy,
   text: string,
   at: Date = new Date(),
+  db: Db = prisma,
 ): Promise<number> {
-  const { count } = await prisma.consignmentNote.updateMany({
+  const { count } = await db.consignmentNote.updateMany({
     where: { id: noteId, consignmentId, retractedAt: null },
     data: {
       retractedAt: at,

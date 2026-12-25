@@ -3,13 +3,18 @@ import * as service from './chat.service.js';
 import { AppError } from '../../utils/httpError.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
 import type { DirectoryQuery, ListMessagesQuery } from '../../schemas/chat.schema.js';
+import type { AuthUser } from '../../types/auth.js';
 
 /* HTTP in, plain arguments out. No business rules live here. */
 
-function viewerId(req: Request): string {
+function viewer(req: Request): AuthUser {
   const user = req.user;
   if (!user) throw AppError.unauthorized();
-  return user.id;
+  return user;
+}
+
+function viewerId(req: Request): string {
+  return viewer(req).id;
 }
 
 /**
@@ -19,17 +24,19 @@ function viewerId(req: Request): string {
  * claim, which is always `authenticated` and is the Postgres role for RLS.
  */
 function viewerRole(req: Request): string {
-  const user = req.user;
-  if (!user) throw AppError.unauthorized();
-  return user.role;
+  return viewer(req).role;
 }
 
 /// The guard already loaded and authorized this; re-reading it from the
 /// request avoids a second query per call.
-function conversation(req: Request) {
+function access(req: Request) {
   const membership = req.chatMembership;
   if (!membership) throw AppError.forbidden('You are not a member of this conversation');
-  return membership.conversation;
+  return membership;
+}
+
+function conversation(req: Request) {
+  return access(req).conversation;
 }
 
 /* ------------------------------------------------------------------ */
@@ -60,12 +67,19 @@ export async function openDirect(req: Request, res: Response) {
   res.status(created ? 201 : 200).json(row);
 }
 
+export async function openOrderChat(req: Request, res: Response) {
+  const { id } = req.params as unknown as { id: string };
+  const { conversation: dto, created } = await service.openOrderChat(viewer(req), id);
+  // As openDirect: the same thread every time, so it is safe to repeat.
+  res.status(created ? 201 : 200).json(dto);
+}
+
 export async function createSpace(req: Request, res: Response) {
   res.status(201).json(await service.createSpace(viewerId(req), req.body));
 }
 
 export async function getConversation(req: Request, res: Response) {
-  res.status(200).json(await service.getConversation(viewerId(req), conversation(req)));
+  res.status(200).json(await service.getConversation(viewerId(req), access(req)));
 }
 
 export async function updateSpace(req: Request, res: Response) {
@@ -95,15 +109,11 @@ export async function leave(req: Request, res: Response) {
 
 export async function listMessages(req: Request, res: Response) {
   const query = getValidatedQuery<ListMessagesQuery>(req);
-  res.status(200).json(await service.listMessages(conversation(req).id, query));
+  res.status(200).json(await service.listMessages(access(req), query));
 }
 
 export async function sendMessage(req: Request, res: Response) {
-  const { message, created } = await service.sendMessage(
-    viewerId(req),
-    conversation(req).id,
-    req.body,
-  );
+  const { message, created } = await service.sendMessage(viewer(req), access(req), req.body);
   // 200 on an idempotent replay of the same clientMessageId.
   res.status(created ? 201 : 200).json(message);
 }
@@ -113,8 +123,8 @@ export async function sendAttachment(req: Request, res: Response) {
   if (!file) throw AppError.badRequest('Attach a file in the "file" field');
 
   const { message, created } = await service.sendAttachment(
-    viewerId(req),
-    conversation(req).id,
+    viewer(req),
+    access(req),
     req.body,
     file,
   );
@@ -123,9 +133,9 @@ export async function sendAttachment(req: Request, res: Response) {
 
 export async function getAttachment(req: Request, res: Response) {
   const { messageId } = req.params as unknown as { messageId: string };
-  res.status(200).json(await service.getAttachment(conversation(req).id, messageId));
+  res.status(200).json(await service.getAttachment(access(req), messageId));
 }
 
 export async function markRead(req: Request, res: Response) {
-  res.status(200).json(await service.markRead(viewerId(req), conversation(req).id, req.body));
+  res.status(200).json(await service.markRead(viewer(req), access(req), req.body));
 }

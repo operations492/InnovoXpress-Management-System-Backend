@@ -3,15 +3,19 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import { AppError } from '../../utils/httpError.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
 import type {
+  CancelRouteInput,
   CreateRouteInput,
+  OptimiseInput,
+  PlanRouteInput,
   RecalculateInput,
   ReorderRouteInput,
 } from '../../schemas/route.schema.js';
+import * as dispatch from './routes.dispatch.service.js';
 import * as service from './routes.service.js';
 
-function actorId(req: Request): string {
+function actorOf(req: Request): { id: string; email: string } {
   if (!req.user) throw AppError.unauthorized();
-  return req.user.id;
+  return { id: req.user.id, email: req.user.email };
 }
 
 /** The signed-in driver's own id. `requireDriver` has already demanded it. */
@@ -26,15 +30,31 @@ const driverIdOf = (req: Request) => (req.params as unknown as { driverId: strin
 const consignmentIdOf = (req: Request) =>
   (req.params as unknown as { consignmentId: string }).consignmentId;
 
+/**
+ * Assign and route in one step. 201 for a new route; 200 for an Add or a repeated request.
+ * Answers the route DTO with `late` and `unplaced` beside its fields, like `recalculate`.
+ */
+export const planRoute = asyncHandler(async (req, res) => {
+  const input = req.body as PlanRouteInput;
+  const { created, route, ...findings } = await dispatch.planRoute(input, actorOf(req));
+  res.status(created ? 201 : 200).json({ ...route, ...findings });
+});
+
+/** Cancel one route, with what becomes of its orders in the body. */
+export const cancelRoute = asyncHandler(async (req, res) => {
+  const input = req.body as CancelRouteInput;
+  res.status(200).json(await dispatch.cancelRoute(routeIdOf(req), input, actorOf(req)));
+});
+
 export const create = asyncHandler(async (req, res) => {
-  const created = await service.createRoute(req.body as CreateRouteInput, actorId(req));
+  const created = await service.createRoute(req.body as CreateRouteInput, actorOf(req).id);
   res.status(201).json(created);
 });
 
 export const forDriver = asyncHandler(async (req, res) => {
-  // 200 with `null` rather than 404: "this driver has no plan" is a normal answer
+  // 200 with an empty list rather than 404: "this driver has no plan" is a normal answer
   // the DRIVERS tab asks for constantly, not an error worth a red toast.
-  res.status(200).json({ route: await service.activeRoute(driverIdOf(req)) });
+  res.status(200).json(await service.routesForDriver(driverIdOf(req)));
 });
 
 export const reorder = asyncHandler(async (req, res) => {
@@ -48,21 +68,23 @@ export const recalculate = asyncHandler(async (req, res) => {
 });
 
 export const optimise = asyncHandler(async (req, res) => {
-  res.status(200).json(await service.optimisePreview(routeIdOf(req)));
+  const { meetDeadlines } = req.body as OptimiseInput;
+  res.status(200).json(await service.optimisePreview(routeIdOf(req), meetDeadlines));
 });
 
-export const clear = asyncHandler(async (req, res) => {
-  res.status(200).json(await service.clearRoute(driverIdOf(req)));
+/** The driver app: all of this driver's Sent routes, unfinished first. */
+export const mine = asyncHandler(async (req, res) => {
+  res.status(200).json(await service.driverRoutes(ownDriverId(req)));
 });
 
-/** The driver app: this driver's Sent route, or `{ data: null }` when none was sent. */
+/** Driver apps before 1.1.0 show one route: that one, or `{ data: null }` when none was sent. */
 export const me = asyncHandler(async (req, res) => {
   res.status(200).json(await service.driverRoute(ownDriverId(req)));
 });
 
-/** Push the current plan to the driver's phone. Same body as `forDriver`: `{ route }`. */
+/** Push the current plan to the driver's phone. Answers `{ route }`. */
 export const send = asyncHandler(async (req, res) => {
-  res.status(200).json({ route: await service.sendRoute(routeIdOf(req), actorId(req)) });
+  res.status(200).json({ route: await service.sendRoute(routeIdOf(req), actorOf(req).id) });
 });
 
 export const removeStop = asyncHandler(async (req, res) => {

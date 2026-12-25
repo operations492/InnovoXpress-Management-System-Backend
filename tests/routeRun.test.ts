@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
 import { Prisma } from '@prisma/client';
 import {
   api,
@@ -45,6 +45,7 @@ let operatorToken: string;
 let driverToken: string;
 let driverBToken: string;
 const createdIds: string[] = [];
+const batchIds = new Set<string>();
 
 /** A depot in south-west Lahore, and drops across the city. */
 const START = { lat: 31.4183, lng: 74.1725, label: 'Sundar Depot' };
@@ -108,16 +109,24 @@ beforeEach(async () => {
   });
 });
 
+afterEach(async () => {
+  const proofs = await prisma.proofOfDelivery.findMany({ select: { batchId: true } });
+  for (const { batchId } of proofs) if (batchId) batchIds.add(batchId);
+});
+
 afterAll(async () => {
   await prisma.route.deleteMany({ where: { driverId: { in: [ref.driverId, ref.driverBId] } } });
   // Storage is not transactional: sweep every object a proof here may have written.
-  const paths = createdIds.flatMap((id) => [
-    `${id}/PICKUP/photo.png`,
-    `${id}/PICKUP/signature.png`,
-    `${id}/DELIVERY/photo.png`,
-    `${id}/DELIVERY/signature.png`,
-  ]);
-  if (paths.length) await supabase.storage.from(POD_BUCKET).remove(paths);
+  // The folders are listed, not the names guessed: every attempt gets its own file name.
+  for (const folder of [
+    ...createdIds.flatMap((id) => [`${id}/PICKUP`, `${id}/DELIVERY`]),
+    ...[...batchIds].map((id) => `batch-${id}/PICKUP`),
+  ]) {
+    const { data } = await supabase.storage.from(POD_BUCKET).list(folder);
+    if (data?.length) {
+      await supabase.storage.from(POD_BUCKET).remove(data.map((f) => `${folder}/${f.name}`));
+    }
+  }
 });
 
 const asAdmin = () => authHeader(adminToken);
@@ -227,7 +236,10 @@ describe('POST /api/consignments/status-bulk', () => {
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.status).toBe('EN_ROUTE_TO_PICKUP');
     expect(res.body.counts).toEqual({ requested: 3, updated: 1, failed: 2 });
-    expect(res.body.updated).toEqual([{ id: mine.id, orderNo: mine.orderNo }]);
+    // Nobody typed an External ID, so our own number stands in that column too.
+    expect(res.body.updated).toEqual([
+      { id: mine.id, orderNo: mine.orderNo, clientReference: mine.orderNo },
+    ]);
 
     const byId = new Map(
       (res.body.failed as { id: string; orderNo: string | null; code: string; message: string }[]).map(
@@ -239,6 +251,7 @@ describe('POST /api/consignments/status-bulk', () => {
       expect(byId.get(id)).toEqual({
         id,
         orderNo: null,
+        clientReference: null,
         code: 'FORBIDDEN',
         message: 'This consignment is not assigned to you',
       });
@@ -254,6 +267,18 @@ describe('POST /api/consignments/status-bulk', () => {
     expect(res.status).toBe(200);
     expect(res.body.counts).toEqual({ requested: 1, updated: 0, failed: 1 });
     expect(res.body.failed[0].code).toBe('FORBIDDEN');
+  });
+
+  it('gives a driver login with no roster entry nothing, not even the orders nobody has', async () => {
+    const nobodys = await newOrder();
+    const { token } = await ensureConsoleUser({
+      email: `no-roster@${TEST_DOMAIN}`,
+      name: 'No Roster',
+      role: 'driver' as never,
+    });
+    const res = await statusBulk([nobodys.id], 'EN_ROUTE_TO_PICKUP', authHeader(token));
+    expect(res.status).toBe(200);
+    expect(res.body.failed).toMatchObject([{ id: nobodys.id, orderNo: null, code: 'FORBIDDEN' }]);
   });
 
   it('counts a repeated id once', async () => {
@@ -283,6 +308,100 @@ describe('POST /api/consignments/status-bulk', () => {
     expect(res.body.counts).toEqual({ requested: 2, updated: 2, failed: 0 });
     expect(await statusOf(a.id)).toBe('EN_ROUTE_TO_PICKUP');
     expect(await statusOf(b.id)).toBe('EN_ROUTE_TO_PICKUP');
+  });
+
+  it('names what it moved and what it refused by both numbers, in the order asked', async () => {
+    const [a, b, c] = [
+      await assignedOrder(ref.driverId, { clientReference: 'PO-1' }),
+      await assignedOrder(ref.driverId, { clientReference: 'PO-2' }),
+      await assignedOrder(ref.driverId, { clientReference: 'PO-3' }),
+    ];
+    await statusBulk([b.id], 'EN_ROUTE_TO_PICKUP');
+
+    const res = await statusBulk([c.id, b.id, a.id], 'EN_ROUTE_TO_PICKUP');
+
+    expect(res.body.updated).toEqual([
+      { id: c.id, orderNo: c.orderNo, clientReference: 'PO-3' },
+      { id: a.id, orderNo: a.orderNo, clientReference: 'PO-1' },
+    ]);
+    expect(res.body.failed).toEqual([
+      {
+        id: b.id,
+        orderNo: b.orderNo,
+        clientReference: 'PO-2',
+        code: 'CONFLICT',
+        message: 'Cannot move from En Route to Pickup to En Route to Pickup',
+      },
+    ]);
+  });
+
+  it("fences each order at its own stop: the ones here arrive, the other one is refused", async () => {
+    const here = [await assignedOrder(), await assignedOrder()];
+    const elsewhere = await assignedOrder(ref.driverId, {
+      sender: { ...FIXTURE.sender, ...DROPS[2] },
+    });
+    const noPin = await assignedOrder(ref.driverId, { sender: FIXTURE.sender });
+    const ids = [here[0]!.id, elsewhere.id, noPin.id, here[1]!.id];
+    await statusBulk(ids, 'EN_ROUTE_TO_PICKUP');
+
+    const silent = await statusBulk(ids, 'AT_PICKUP');
+    expect(silent.body.counts.updated).toBe(0);
+    expect(silent.body.failed.map((f: { code: string }) => f.code)).toEqual([
+      'ARRIVAL_NO_FIX', 'ARRIVAL_NO_FIX', 'ARRIVAL_NO_PIN', 'ARRIVAL_NO_FIX',
+    ]);
+
+    await driverAt(START);
+    const res = await statusBulk(ids, 'AT_PICKUP', asDriver(), { note: 'Gate 4' });
+
+    expect(res.status).toBe(200);
+    expect(res.body.updated.map((u: { id: string }) => u.id)).toEqual(here.map((o) => o.id));
+    expect(res.body.failed.map((f: { id: string; code: string }) => [f.id, f.code])).toEqual([
+      [elsewhere.id, 'ARRIVAL_TOO_FAR'],
+      [noPin.id, 'ARRIVAL_NO_PIN'],
+    ]);
+    const events = await prisma.trackingEvent.findMany({ where: { toStatus: 'AT_PICKUP' } });
+    expect(events.map((e) => e.note)).toEqual(Array(2).fill('Arrived 0 m from pickup (±8 m GPS) · Gate 4'));
+    // One step: they arrived together, whatever their number.
+    expect(new Set(events.map((e) => e.recordedAt.getTime())).size).toBe(1);
+    expect(events.every((e) => e.driverId === ref.driverId && !e.isOverride)).toBe(true);
+  });
+
+  it("never fences dispatch, and notes how far each order's own driver was", async () => {
+    const [a, b] = [await assignedOrder(ref.driverId), await assignedOrder(ref.driverBId)];
+    await statusBulk([a.id, b.id], 'EN_ROUTE_TO_PICKUP', asOperator());
+    await driverAt(START, ref.driverId);
+
+    const res = await statusBulk([a.id, b.id], 'AT_PICKUP', asOperator());
+
+    expect(res.body.counts).toEqual({ requested: 2, updated: 2, failed: 0 });
+    const noteOf = async (id: string) =>
+      (await prisma.trackingEvent.findFirstOrThrow({ where: { consignmentId: id, toStatus: 'AT_PICKUP' } })).note;
+    expect(await noteOf(a.id)).toBe('Marked by dispatch — driver was 0 m away (fix 0 min old)');
+    expect(await noteOf(b.id)).toBe('Marked by dispatch');
+  });
+
+  it('starts a route of 300 orders in one request, well before the phone gives up', async () => {
+    const first = await assignedOrder();
+    const { id: _, orderNo, ...row } = await prisma.consignment.findUniqueOrThrow({
+      where: { id: first.id },
+    });
+    await prisma.consignment.createMany({
+      data: Array.from({ length: 299 }, (__, i) => ({
+        ...row,
+        orderNo: `${orderNo}-R${i}`,
+        clientReference: `ROUTE-${i}`,
+      })) as Prisma.ConsignmentCreateManyInput[],
+    });
+    const ids = (await prisma.consignment.findMany({ select: { id: true } })).map((c) => c.id);
+    expect(ids).toHaveLength(300);
+
+    const startedAt = Date.now();
+    const res = await statusBulk(ids, 'EN_ROUTE_TO_PICKUP');
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.counts).toEqual({ requested: 300, updated: 300, failed: 0 });
+    expect(res.body.updated.map((u: { id: string }) => u.id)).toEqual(ids);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
 
   it('walks a run from Start route to Arrived at pickup', async () => {
@@ -355,11 +474,12 @@ describe('POST /api/consignments/pickup-batch', () => {
       expect(p.batchId).toBe(res.body.batchId);
       expect(p.signedByName).toBe('Warehouse Lead');
       expect(p.idempotencyKey).toBe(`${key}:${p.consignmentId}`);
-      // Each order holds its own copy of the one photo and signature.
-      expect(p.photoPath.startsWith(`${p.consignmentId}/PICKUP/`)).toBe(true);
-      expect(p.signaturePath.startsWith(`${p.consignmentId}/PICKUP/`)).toBe(true);
+      // The one photo and signature are stored once, in the batch's own folder.
+      expect(p.photoPath.startsWith(`batch-${res.body.batchId}/PICKUP/`)).toBe(true);
+      expect(p.signaturePath.startsWith(`batch-${res.body.batchId}/PICKUP/`)).toBe(true);
     }
-    expect(new Set(proofs.map((p) => p.photoPath)).size).toBe(2);
+    expect(new Set(proofs.map((p) => p.photoPath)).size).toBe(1);
+    expect(new Set(proofs.map((p) => p.signaturePath)).size).toBe(1);
 
     const pa = proofs.find((p) => p.consignmentId === a.id)!;
     expect(pa.scanCode).toBe(`${a.orderNo}-001`);
@@ -750,7 +870,8 @@ describe('GET /api/routes/me', () => {
       seq: 2,
       consignmentId: elsewhere.id,
       pickupMode: 'ELSEWHERE',
-      clientReference: null,
+      // Left blank when it was logged, so it holds our own number.
+      clientReference: elsewhere.orderNo,
       pieces: FIXTURE_PIECES,
     });
 

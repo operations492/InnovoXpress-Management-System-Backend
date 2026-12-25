@@ -510,7 +510,7 @@ async function wipeStorage() {
 
   const paths: string[] = [];
   for (const folder of folders ?? []) {
-    // Objects live at {consignmentId}/{LEG}/{photo|signature}.{ext}, so the
+    // Objects live at {consignmentId}/{LEG}/{photo|signature}-{random}.{ext}, so the
     // listing is two levels deep before there is anything to delete.
     for (const leg of ['PICKUP', 'DELIVERY']) {
       const { data: files } = await supabase.storage

@@ -9,16 +9,30 @@ import { UserRole } from '@prisma/client';
 const trimmed = (max: number) => z.string().trim().max(max);
 
 /**
- * Supabase enforces a minimum of 6, but these accounts are handed out by an
- * admin and typed once into a phone, so 8 is a cheap improvement.
+ * Supabase enforces a minimum of 6, but these accounts are handed out by the
+ * office and typed once into a phone, so 8 is a cheap improvement. Never trimmed:
+ * the app sends what the driver types, spaces included.
  */
-const password = z.string().min(8, 'Password must be at least 8 characters').max(72);
+const password = z
+  .string({ error: 'Password is required' })
+  .min(8, 'Password must be at least 8 characters')
+  .max(72, 'Password must be at most 72 characters');
+
+/**
+ * A driver's sign-in email, typed by an operator. Cleaned up before the format
+ * check, and lowercased because Supabase stores it that way.
+ */
+const loginEmail = z
+  .string({ error: 'Email is required' })
+  .trim()
+  .toLowerCase()
+  .pipe(z.email('Enter a valid email').max(160));
 
 /**
  * A staff account (admin or operator). Drivers are not created here: a driver
  * and their app login are made together on the Drivers page
- * (POST /api/users/drivers), with a generated address and password, so there is
- * no way left to end up with a courier who cannot sign in.
+ * (POST /api/users/drivers), so there is no way left to end up with a courier
+ * who cannot sign in.
  */
 export const createUserSchema = z
   .object({
@@ -33,13 +47,20 @@ export const createUserSchema = z
     message: 'Drivers are added on the Drivers page, which creates their login too',
   });
 
-/** A driver and their app login in one step. The email and password are generated. */
+/** A driver and their app login in one step, with the email and password typed by an operator. */
 export const createDriverAccountSchema = z
   .object({
     name: trimmed(120).min(1, 'Name is required'),
     code: trimmed(20).min(1, 'Driver code is required'),
     mobile: trimmed(40).min(1, 'Mobile is required'),
+    email: loginEmail,
+    password,
   })
+  .strict();
+
+/** `email` only creates a missing login; it never changes the address of an existing one. */
+export const setDriverPasswordSchema = z
+  .object({ password, email: loginEmail.optional() })
   .strict();
 
 export const updateUserSchema = z
@@ -68,5 +89,6 @@ export const shiftSchema = z.object({ onShift: z.boolean() }).strict();
 
 export type CreateUserInput = z.infer<typeof createUserSchema>;
 export type CreateDriverAccountInput = z.infer<typeof createDriverAccountSchema>;
+export type SetDriverPasswordInput = z.infer<typeof setDriverPasswordSchema>;
 export type UpdateUserInput = z.infer<typeof updateUserSchema>;
 export type UsersQuery = z.infer<typeof usersQuerySchema>;

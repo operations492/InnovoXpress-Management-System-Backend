@@ -6,6 +6,7 @@ import {
   MAP_TAB_STATUSES,
   type MapTab,
 } from '../../constants/mapTabs.js';
+import { CLOSED_OFF_STATUSES } from '../../constants/statusFlow.js';
 import type { MapDriversQuery, MapPinsQuery } from '../../schemas/map.schema.js';
 import { signedUrl } from '../../utils/driverDocs.js';
 
@@ -104,6 +105,7 @@ function toPinDto(row: repo.PinRow, totalQty: number) {
   return {
     id: row.id,
     orderNo: row.orderNo,
+    clientReference: row.clientReference,
     status: row.status,
     taskType: row.taskType,
     priority: row.priority,
@@ -139,6 +141,7 @@ function toPinDto(row: repo.PinRow, totalQty: number) {
     driver: row.driver
       ? { id: row.driver.id, name: row.driver.name, colorIndex: colorOf(row.driver) }
       : null,
+    route: repo.orderRouteOf(row.routeStops),
   };
 }
 
@@ -240,9 +243,14 @@ export async function pins(query: MapPinsQuery) {
 export async function drivers(query: MapDriversQuery) {
   // Counted over the map's own default window, so the sidebar figure and the
   // number of pins on screen agree.
-  const countsWhere = repo.buildPinWhere({
-    completedSince: new Date(Date.now() - DEFAULT_COMPLETED_WINDOW_MS),
-  });
+  // A failed or cancelled order keeps its driver for the record, but it is not
+  // work they hold.
+  const countsWhere = {
+    AND: [
+      repo.buildPinWhere({ completedSince: new Date(Date.now() - DEFAULT_COMPLETED_WINDOW_MS) }),
+      { status: { notIn: CLOSED_OFF_STATUSES } },
+    ],
+  };
 
   const [roster, driverRows] = await Promise.all([
     repo.findRoster(query.includeInactive === 'true'),
