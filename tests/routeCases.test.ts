@@ -44,7 +44,7 @@ let bilalToken: string;
 
 const auth = () => authHeader(token);
 /** The new driver app: the one that shows several routes. */
-const phone = (who: string) => ({ ...authHeader(who), 'X-App-Version': '1.1.0' });
+const phone = (who: string) => ({ ...authHeader(who), 'X-App-Version': '1.2.0' });
 
 beforeAll(async () => {
   ref = await seedReference();

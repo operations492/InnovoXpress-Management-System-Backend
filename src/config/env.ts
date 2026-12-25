@@ -142,7 +142,7 @@ const envSchema = z.object({
   ALERTS_ENABLED: z.enum(['true', 'false']).default('true'),
   /**
    * 'true' prints an order's External ID on its labels and docket, in the bars and as the
-   * large number. Switch it on only when every driver has app 1.1.0: older ones refuse
+   * large number. Switch it on only when every driver has app 1.2.0: older ones refuse
    * those labels.
    */
   LABELS_USE_EXTERNAL_ID: z.enum(['true', 'false']).default('false'),

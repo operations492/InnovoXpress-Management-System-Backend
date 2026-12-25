@@ -43,7 +43,7 @@ afterAll(async () => {
 
 const auth = () => authHeader(token);
 /** The build that lists several routes. */
-const newApp = () => ({ ...authHeader(driverToken), 'X-App-Version': '1.1.0' });
+const newApp = () => ({ ...authHeader(driverToken), 'X-App-Version': '1.2.0' });
 /** The build on phones today. */
 const oldApp = () => authHeader(driverToken);
 
@@ -210,6 +210,9 @@ describe('several Sent routes', () => {
 
     expect((await listed(newApp())).ids).toEqual(new Set([first, second, loose]));
     expect((await listed(oldApp())).ids).toEqual(new Set([first, loose]));
+    // 1.1.0 says its version, but it shows one route like the builds before it.
+    const app110 = { ...oldApp(), 'X-App-Version': '1.1.0' };
+    expect((await listed(app110)).ids).toEqual(new Set([first, loose]));
     const page = await listed(oldApp(), { scope: 'live', page: '1', pageSize: '20' });
     expect(page.total).toBe(2);
   });
