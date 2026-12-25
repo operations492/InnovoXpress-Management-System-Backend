@@ -665,7 +665,7 @@ itself before it queues an Arrived. While order chat is on, each row has `chatUn
 
 **Orders waiting for a route are left out**: an order still at `ASSIGNED` that is on one of the driver's
 unfinished routes but was never Sent with it (`routes.service.hiddenFromDriver`). It appears when the route
-is Sent, comes off it, or is cancelled. Work already started is never hidden. An app older than 1.1.0
+is Sent, comes off it, or is cancelled. Work already started is never hidden. An app older than 1.2.0
 (`X-App-Version`, or none) shows one route only, so there the orders of the other Sent routes wait too.
 
 ```
@@ -847,7 +847,7 @@ locked while saving.
 | POST | `/:id/optimise` | `{ meetDeadlines? }` or nothing | **preview only, saves nothing**, not even the choice: `{ consignmentIds, version, meetDeadlines, unchanged, current, proposed, saves, late, unplaced }`. `unchanged` looks at the work ahead only. `current` and `saves` are null unless the saved totals are those of the route as it is: drawn for this `version`, with nothing delivered since. 503 if the engine is down, 409 if nothing is left to deliver |
 | POST | `/:id/send` | | `{ route }`. Stamps `sentAt` / `sentById` / `sentVersion` (`firstSentAt` once), stores the `sentStops` copy and `sentLine`, the saved line when it was drawn for this version. Pressing it twice sends one message. 409 if the route is not ACTIVE |
 | GET | `/mine` | | **Driver only.** `{ data: DriverRoute[] }`: every route he was Sent, unfinished first, then those finished today |
-| GET | `/me` | | **Driver only**, for apps older than 1.1.0: one route, or `{ data: null }`. The one with work under way, else one already begun, else the one Sent first, so it stays the **same** route until its work is done |
+| GET | `/me` | | **Driver only**, for apps older than 1.2.0: one route, or `{ data: null }`. The one with work under way, else one already begun, else the one Sent first, so it stays the **same** route until its work is done |
 
 **What `POST /plan` checks** (`sortPlanOrders`, pure, and again under the locks in `savePlan`):
 
@@ -1230,8 +1230,8 @@ anything but plain keyboard characters (`fitsBarcode`), or another **open** orde
 carries the same one, compared without capitals and spaces (one query per print,
 `findOpenByExternalId`); it is still printed as text. An order without an External ID prints ours.
 File names and PDF titles always use our number, and the POD report has no barcode. Every label
-printed either way keeps scanning in app 1.1.0. **Switch it on last**: apps before 1.1.0 refuse
-`{External ID}-NNN`, so raise `MIN_DRIVER_APP_VERSION` to 1.1.0 first, and scan a real 24 and a real
+printed either way keeps scanning in app 1.2.0. **Switch it on last**: apps before 1.2.0 refuse
+`{External ID}-NNN`, so raise `MIN_DRIVER_APP_VERSION` to 1.2.0 first, and scan a real 24 and a real
 28 character print with a phone (print at 100 %, never "fit to page").
 
 **Both are rebuilt on every request and sent `Cache-Control: no-store`** — a reprint after an edit
@@ -1472,7 +1472,7 @@ open action / a standing cancellation).
 ### 4.18 Route run — `/consignments/status-bulk`, `/consignments/pickup-batch`, `/consignments/labels.pdf`
 
 How a driver works a **Sent** planned route (§4.10): orders sharing one pickup at `route.start` and many
-drops. With several routes the app (1.1.0 and later) lists them, and each is loaded, signed and delivered
+drops. With several routes the app (1.2.0 and later) lists them, and each is loaded, signed and delivered
 on its own; an older app shows one at a time. The run of one route:
 
 1. **Start route** — `POST /consignments/status-bulk` → `EN_ROUTE_TO_PICKUP` for the pickup list.
@@ -1979,7 +1979,7 @@ longer schedules anything (location pruning went with the GPS trail).
 | `POD_SIGNED_URL_TTL` | `300` s | proof links |
 | `POSITION_LIVE_SECONDS` | `120` | how recent a ping must be to count as live |
 | `ALERTS_ENABLED` | `true` | `false` stops the alerts checker ("Operator alerts") |
-| `LABELS_USE_EXTERNAL_ID` | `false` | `true` prints the External ID in the bars and as the large number on labels and dockets (§4.15). Only once every driver has app 1.1.0 |
+| `LABELS_USE_EXTERNAL_ID` | `false` | `true` prints the External ID in the bars and as the large number on labels and dockets (§4.15). Only once every driver has app 1.2.0 |
 | `ORDER_CHAT_ENABLED` | `false` | `true` switches on the chat inside each order, for operators and drivers at once (§4.11). Only once every driver has app 1.2.0 |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |

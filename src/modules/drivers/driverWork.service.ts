@@ -69,7 +69,7 @@ export interface MyConsignmentsQuery {
   includeDelivered?: boolean;
   page?: number;
   pageSize?: number;
-  /** The app lists every Sent route. Builds that send no version show one at a time. */
+  /** The app lists every Sent route. Builds before 1.2.0 show one at a time. */
   severalRoutes?: boolean;
 }
 

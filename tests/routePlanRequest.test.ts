@@ -202,7 +202,7 @@ function tour(count: number, over: Partial<TourPlan> = {}): TourPlan {
 const jobsOf = async (ids: string[]) => {
   const res = await api
     .get('/api/drivers/me/consignments')
-    .set({ ...authHeader(aliToken), 'X-App-Version': '1.1.0' });
+    .set({ ...authHeader(aliToken), 'X-App-Version': '1.2.0' });
   expect(res.status, JSON.stringify(res.body)).toBe(200);
   const listed = new Set((res.body.data as { id: string }[]).map((j) => j.id));
   return ids.filter((id) => listed.has(id));

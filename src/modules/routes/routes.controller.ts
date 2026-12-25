@@ -77,7 +77,7 @@ export const mine = asyncHandler(async (req, res) => {
   res.status(200).json(await service.driverRoutes(ownDriverId(req)));
 });
 
-/** Driver apps before 1.1.0 show one route: that one, or `{ data: null }` when none was sent. */
+/** Driver apps before 1.2.0 show one route: that one, or `{ data: null }` when none was sent. */
 export const me = asyncHandler(async (req, res) => {
   res.status(200).json(await service.driverRoute(ownDriverId(req)));
 });

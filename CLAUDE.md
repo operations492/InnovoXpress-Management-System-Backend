@@ -46,7 +46,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Release letter | Optional document per order (PDF or image), uploaded by operators, readable by the assigned driver on a signed link |
 | POD coordinates | Every proof keeps where it was taken and the device's time of that position: what app 1.2.0 sends with a proof made without signal, else the driver's live position, snapshotted at capture |
 | Working without signal | App 1.2.0 sends steps, proofs and document signatures later, with `occurredAt` and `fix` (`utils/lateTap.ts`): the tap's own time is recorded and its wait billed, a repeat is `alreadyDone`, and what dispatch took back since goes to history. Without `occurredAt` nothing is different. README §4.6, §4.18 |
-| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded, with the pickup and delivery proof (signature, name, time) printed at fixed spots once captured; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request. `LABELS_USE_EXTERNAL_ID` (default `false`) puts an order's External ID in the bars and as the large number; ours when it is over 28 characters, not plain ASCII, or on another open order. Switch on only when every driver has app 1.1.0 |
+| Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded, with the pickup and delivery proof (signature, name, time) printed at fixed spots once captured; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request. `LABELS_USE_EXTERNAL_ID` (default `false`) puts an order's External ID in the bars and as the large number; ours when it is over 28 characters, not plain ASCII, or on another open order. Switch on only when every driver has app 1.2.0 |
 | Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
 | GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
@@ -397,7 +397,7 @@ logged.
   *order* goes (unassigned, swapped, failed, cancelled, moved to another route), its stop leaves the plan
   and the copy at once (`dropStopsForOrders`, never throws, no Google call) and `sentVersion` keeps up, so
   no Resend is needed. **Orders of an unsent route are hidden** from `/drivers/me/consignments`
-  (`hiddenFromDriver`) while they are still `ASSIGNED`. An app older than 1.1.0 shows one route: `GET /me`
+  (`hiddenFromDriver`) while they are still `ASSIGNED`. An app older than 1.2.0 shows one route: `GET /me`
   gives it the same one (work under way first, then begun, then Sent first) until its work is done, and the
   orders of the others wait.
 - **One operator action sends a driver at most one message**, a route message names the route's number, and

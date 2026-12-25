@@ -39,12 +39,13 @@ export function compareVersions(a: number[], b: number[]): number {
   return 0;
 }
 
-/**
- * Whether the app asking lists every route of the driver. Builds from before that show
- * one route, and are the same builds that send no version at all.
- */
+/** The first build that lists every route of the driver. 1.1.0 sends its version too, but shows one. */
+const SEVERAL_ROUTES_SINCE = [1, 2, 0];
+
+/** Whether the app asking lists every route of the driver. */
 export function showsSeveralRoutes(header: string | undefined): boolean {
-  return parseVersion(header) !== null;
+  const current = parseVersion(header);
+  return current !== null && compareVersions(current, SEVERAL_ROUTES_SINCE) >= 0;
 }
 
 /**

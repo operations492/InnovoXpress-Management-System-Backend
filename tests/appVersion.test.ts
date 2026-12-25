@@ -29,14 +29,18 @@ describe('compareVersions', () => {
 });
 
 describe('showsSeveralRoutes', () => {
-  it('is true for every build that says its version', () => {
-    expect(showsSeveralRoutes('1.1.0')).toBe(true);
+  it('is true from 1.2.0 on', () => {
+    expect(showsSeveralRoutes('1.2.0')).toBe(true);
     expect(showsSeveralRoutes(' 1.2 ')).toBe(true);
-    // What the app sends when it cannot read its own version.
-    expect(showsSeveralRoutes('0.0.0')).toBe(true);
+    expect(showsSeveralRoutes('1.10.0')).toBe(true);
   });
 
-  it('is false for the builds from before it, which send nothing', () => {
+  it('is false for 1.1.0, which says its version and shows one route', () => {
+    expect(showsSeveralRoutes('1.1.0')).toBe(false);
+    expect(showsSeveralRoutes('1.1.9')).toBe(false);
+  });
+
+  it('is false for the builds from before that, which send nothing', () => {
     expect(showsSeveralRoutes(undefined)).toBe(false);
     expect(showsSeveralRoutes('')).toBe(false);
     expect(showsSeveralRoutes('unknown')).toBe(false);

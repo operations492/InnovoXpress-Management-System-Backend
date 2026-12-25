@@ -929,7 +929,7 @@ async function routeOnOldApp(
 }
 
 /**
- * GET /me: the one route an app from before 1.1.0 shows. It stays the same one until its
+ * GET /me: the one route an app from before 1.2.0 shows. It stays the same one until its
  * work is done. With nothing open it is the last one finished today, so the driver sees
  * that it is complete.
  */
