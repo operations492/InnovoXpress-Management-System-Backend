@@ -354,6 +354,8 @@ logged.
   **Invoices** ignore a quote's discount (a "Quoted with x% discount" note only) and carry their own,
   admin-only, via `PATCH /api/invoices/:id { discountPct }`, refused once `APPROVED`; `refreshTotals`
   re-applies it on every line change and `grandTotal` is the amount payable. README §4.16.
+- **`isNew` on a list row** means `UNASSIGNED` and `updatedAt` = `createdAt` (the console's New tab). A write
+  the system makes by itself (measured distance, `pins-bulk`) must therefore leave `updatedAt` alone.
 - **Order numbers** are `{CLIENTCODE}-{YYYYMMDD}-{0001}`, allocated by one atomic upsert on
   `order_counters` **before and outside** the insert transaction. Holding that lock for a whole
   transaction made concurrent creates queue and time out. A failed insert burns a number; gaps are fine.
