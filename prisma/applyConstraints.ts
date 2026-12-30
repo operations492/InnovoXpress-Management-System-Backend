@@ -72,6 +72,9 @@ const SQL_FILES = [
   // Dashboard: indexes over delivered and failed rows, and each person's saved
   // card layout; additive only.
   'dashboard.sql',
+  // In-house drivers, and which logins still have the default password. Two flags;
+  // additive only.
+  'inHouseDrivers.sql',
   // One-time: gives orders with an old customer cancellation the CANCELLED
   // status. Opt-in (see OPT_IN below): an older backend cannot read that status.
   'backfillCancelled.sql',

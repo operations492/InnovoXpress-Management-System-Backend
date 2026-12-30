@@ -42,19 +42,51 @@ export function findByEmail(email: string) {
   return prisma.user.findUnique({ where: { email }, select: listSelect });
 }
 
-export function createProfile(data: {
+/** Which of these (lowercase) emails have an account. An older one may be stored with capitals. */
+export async function findUsedEmails(emails: string[]): Promise<string[]> {
+  const rows = await prisma.$queryRaw<{ email: string }[]>`
+    SELECT lower(email) AS email FROM users WHERE lower(email) = ANY(${emails}::text[])
+  `;
+  return rows.map((r) => r.email);
+}
+
+export interface NewProfile {
   id: string;
   email: string;
   name: string;
   role: UserRole;
   driverId: string | null;
-}) {
+  /** The login still has DEFAULT_DRIVER_PASSWORD. The password itself is never stored here. */
+  defaultPassword: boolean;
+}
+
+export function createProfile(data: NewProfile) {
   return prisma.user.create({ data, select: listSelect });
+}
+
+export function createProfiles(data: NewProfile[]) {
+  return prisma.user.createMany({ data });
+}
+
+/** Fine to repeat: a profile that was saved before under this id is left as it is. */
+export function ensureProfile(data: NewProfile) {
+  return prisma.user.upsert({
+    where: { id: data.id },
+    create: data,
+    update: {},
+    select: { id: true },
+  });
 }
 
 export function updateProfile(
   id: string,
-  data: { email?: string; name?: string; role?: UserRole; active?: boolean },
+  data: {
+    email?: string;
+    name?: string;
+    role?: UserRole;
+    active?: boolean;
+    defaultPassword?: boolean;
+  },
 ) {
   return prisma.user.update({ where: { id }, data, select: listSelect });
 }
@@ -84,15 +116,15 @@ export function countActiveAdmins() {
 /* drivers                                                             */
 /* ------------------------------------------------------------------ */
 
-export function findDriverByCode(code: string) {
-  return prisma.driver.findUnique({ where: { code }, select: { id: true } });
-}
-
-export function findDriverById(id: string) {
-  return prisma.driver.findUnique({
-    where: { id },
-    select: { id: true, name: true, code: true, active: true, user: { select: { id: true } } },
-  });
+/**
+ * The drivers an import wants to change, and those who hold a code it wants to give
+ * out. Give the codes in lowercase: capitals make no difference in an External ID.
+ */
+export function findDriversByIdOrCode(ids: string[], codes: string[]) {
+  return prisma.$queryRaw<{ id: string; code: string | null }[]>`
+    SELECT id, code FROM drivers
+    WHERE id = ANY(${ids}::text[]) OR lower(code) = ANY(${codes}::text[])
+  `;
 }
 
 export function createDriver(data: {
@@ -102,12 +134,75 @@ export function createDriver(data: {
   /** The roster's contact email: the sign-in address the driver was created with. */
   email?: string;
   mapColorIndex?: number;
+  inHouse?: boolean;
 }) {
   return prisma.driver.create({ data, select: { id: true, name: true, code: true } });
 }
 
+/** A driver of an import. The id is made beforehand, so that the rows can be told apart after. */
+export interface NewDriver {
+  id: string;
+  name: string;
+  code: string | null;
+  mobile: string | null;
+  email: string;
+  mapColorIndex: number;
+  inHouse: boolean;
+}
+
+export function createDrivers(data: NewDriver[]) {
+  return prisma.driver.createMany({ data });
+}
+
+/** Fine to repeat: a driver who was saved before under this id is left as they are. */
+export function ensureDriver(data: NewDriver) {
+  return prisma.driver.upsert({
+    where: { id: data.id },
+    create: data,
+    update: {},
+    select: { id: true },
+  });
+}
+
+/** What an import changes on a driver. What is left out stays as it is. */
+export interface DriverChange {
+  id: string;
+  name?: string;
+  code?: string;
+  mobile?: string;
+  inHouse?: boolean;
+}
+
+/** All in one statement. `updatedAt` by hand: raw SQL bypasses Prisma's `@updatedAt`. */
+export function updateDrivers(changes: DriverChange[]) {
+  return prisma.$executeRaw`
+    UPDATE drivers d
+    SET name = COALESCE(c.name, d.name),
+        code = COALESCE(c.code, d.code),
+        mobile = COALESCE(c.mobile, d.mobile),
+        "inHouse" = COALESCE(c."inHouse", d."inHouse"),
+        "updatedAt" = now() AT TIME ZONE 'utc'
+    FROM jsonb_to_recordset(${JSON.stringify(changes)}::jsonb)
+      AS c(id text, name text, code text, mobile text, "inHouse" boolean)
+    WHERE d.id = c.id
+  `;
+}
+
+export function updateDriver({ id, ...data }: DriverChange) {
+  return prisma.driver.update({ where: { id }, data, select: { id: true } });
+}
+
+/**
+ * Only for taking back a driver whose login could not be made. Nobody can delete a
+ * driver: one who has left is deactivated.
+ */
 export function deleteDriver(id: string) {
   return prisma.driver.delete({ where: { id } });
+}
+
+/** The same for the drivers of an import. */
+export function deleteDrivers(ids: string[]) {
+  return prisma.driver.deleteMany({ where: { id: { in: ids } } });
 }
 
 /** Roster drivers with no login yet — what the create form offers to link. */
@@ -117,19 +212,6 @@ export function findUnlinkedDrivers() {
     select: { id: true, name: true, code: true, mobile: true },
     orderBy: { name: 'asc' },
   });
-}
-
-/**
- * Whether a driver carries history. A driver who has ever been assigned a job,
- * or captured proof, must be deactivated rather than deleted — otherwise the
- * record of who delivered what disappears.
- */
-export async function driverFootprint(driverId: string) {
-  const [consignments, proofs] = await Promise.all([
-    prisma.consignment.count({ where: { driverId } }),
-    prisma.proofOfDelivery.count({ where: { capturedByDriverId: driverId } }),
-  ]);
-  return { consignments, proofs };
 }
 
 export async function setDriverActive(id: string, active: boolean) {

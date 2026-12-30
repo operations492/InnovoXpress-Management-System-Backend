@@ -260,6 +260,10 @@ model Driver {
   /// name. This is what "removing" a driver almost always means.
   active Boolean @default(true)
 
+  /// Our own driver, not an outside one. The phone app shows the vehicle
+  /// inspection form to in-house drivers only.
+  inHouse Boolean @default(false)
+
   /// Availability, set by the driver from their phone. True = clocked in and
   /// assignable right now. There is no nightly reset (removed on purpose): it
   /// stays true until the driver clocks off or an admin deactivates them.
@@ -396,6 +400,10 @@ model User {
   /// driver's app password, emptied by prisma/sql/clearDriverPasswords.sql. The
   /// column stays so that `prisma db push` has nothing to drop.
   appPasswordEnc String?
+
+  /// This login still has the default password (src/constants/drivers.ts).
+  /// Written wherever a password is written; the password itself is never kept.
+  defaultPassword Boolean @default(false)
 
   /// Where this person's profile photo sits in the private `avatars` bucket —
   /// a bucket-relative key like `b3f1…/avatar.jpg`, never a URL.

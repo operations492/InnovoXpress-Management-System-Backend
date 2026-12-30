@@ -7,6 +7,7 @@ import { asyncHandler } from '../../utils/asyncHandler.js';
 import {
   createDriverAccountSchema,
   createUserSchema,
+  importDriversSchema,
   setDriverPasswordSchema,
   updateUserSchema,
   userIdParamSchema,
@@ -14,7 +15,7 @@ import {
 } from '../../schemas/user.schema.js';
 
 /**
- * User administration — admin only, except the two driver-login routes below.
+ * User administration — admin only, except the three driver-login routes below.
  *
  * This is the one part of the API that can create the credentials to reach the
  * rest of it, so there is no operator-level read here: an operator cannot even
@@ -25,15 +26,21 @@ const router = Router();
 router.use(authenticate);
 
 /*
- * What an operator may do here: add a driver with their app login, and set a
- * driver's password. Neither can touch a staff account (the service checks).
- * Multi-segment paths, so neither can be taken for /:id.
+ * What an operator may do here: add a driver with their app login, add or update
+ * many from a file, and set a driver's password. None can touch a staff account
+ * (the service checks). Multi-segment paths, so none can be taken for /:id.
  */
 router.post(
   '/drivers',
   requireMinRole('operator'),
   validate(createDriverAccountSchema),
   asyncHandler(controller.createDriverAccount),
+);
+router.post(
+  '/drivers/import',
+  requireMinRole('operator'),
+  validate(importDriversSchema),
+  asyncHandler(controller.importDrivers),
 );
 router.post(
   '/drivers/:id/password',
@@ -63,12 +70,5 @@ router.patch(
 );
 
 router.delete('/:id', validate(userIdParamSchema, 'params'), asyncHandler(controller.remove));
-
-/** Remove a courier from the roster entirely — only if they have no history. */
-router.delete(
-  '/drivers/:id',
-  validate(userIdParamSchema, 'params'),
-  asyncHandler(controller.removeDriver),
-);
 
 export default router;

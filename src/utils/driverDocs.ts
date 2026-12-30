@@ -59,3 +59,29 @@ export async function signedUrl(path: string | null): Promise<string | null> {
   }
   return data.signedUrl;
 }
+
+/**
+ * The same links for a whole roster, in ONE Storage call however many drivers there are.
+ *
+ * Keyed by path. A path that could not be signed is absent, so its driver shows initials.
+ */
+export async function signedUrls(
+  paths: (string | null | undefined)[],
+): Promise<Map<string, string>> {
+  const urls = new Map<string, string>();
+  const wanted = paths.filter((path): path is string => Boolean(path));
+  if (wanted.length === 0) return urls;
+
+  const { data, error } = await supabase.storage
+    .from(DRIVER_DOCS_BUCKET)
+    .createSignedUrls(wanted, env.DRIVER_DOCS_SIGNED_URL_TTL);
+
+  if (error || !data) {
+    console.error('Failed to sign driver document URLs', error);
+    return urls;
+  }
+  for (const row of data) {
+    if (row.path && row.signedUrl) urls.set(row.path, row.signedUrl);
+  }
+  return urls;
+}

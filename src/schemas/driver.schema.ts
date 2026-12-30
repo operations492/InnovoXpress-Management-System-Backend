@@ -99,9 +99,18 @@ export const createDriverSchema = z
 export const updateDriverSchema = z
   .object({
     name: driverName.optional(),
-    code: driverCode.nullable().optional(),
+    /** Blank means "none": '' would be a value, and only one driver could have it. */
+    code: z
+      .string()
+      .trim()
+      .max(20)
+      .transform((v) => v || null)
+      .nullable()
+      .optional(),
     mobile: z.string().trim().max(40).nullable().optional(),
     email: z.string().trim().max(160).nullable().optional(),
+    /** Our own driver: their phone app shows the vehicle inspection form. */
+    inHouse: z.boolean().optional(),
     /** Deactivating also clocks them off and stamps the shift's end. */
     active: z.boolean().optional(),
   })

@@ -40,10 +40,11 @@ export async function createDriverAccount(req: Request, res: Response) {
   res.status(201).json(await service.createDriverAccount(req.body));
 }
 
-export async function setDriverPassword(req: Request, res: Response) {
-  res.status(200).json(await service.setDriverPassword(idOf(req), req.body));
+export async function importDrivers(req: Request, res: Response) {
+  // Always 200: a refused row is in `failed`, by its index in the request.
+  res.status(200).json(await service.importDrivers(req.body.rows));
 }
 
-export async function removeDriver(req: Request, res: Response) {
-  res.status(200).json(await service.removeDriver(idOf(req)));
+export async function setDriverPassword(req: Request, res: Response) {
+  res.status(200).json(await service.setDriverPassword(idOf(req), req.body));
 }

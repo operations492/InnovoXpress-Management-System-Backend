@@ -1,4 +1,5 @@
 import * as repo from './auth.repository.js';
+import { env } from '../../config/env.js';
 import { AppError } from '../../utils/httpError.js';
 import { signedUrl } from '../../utils/driverDocs.js';
 // The driver's photo is a roster document, owned by the drivers module. This
@@ -64,6 +65,9 @@ export async function me(userId: string) {
           code: user.driver.code,
           active: user.driver.active,
           onShift: user.driver.onShift,
+          /** The vehicle inspection form, for in-house drivers only. Null hides it in the app. */
+          inspectionUrl:
+            user.role === 'driver' && user.driver.inHouse ? env.INSPECTION_FORM_URL || null : null,
         }
       : null,
   };

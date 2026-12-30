@@ -195,6 +195,15 @@ const envSchema = z.object({
     .regex(/^(\d+(\.\d+)*)?$/, 'MIN_DRIVER_APP_VERSION must look like 1.1.0')
     .default(''),
 
+  /** The vehicle inspection form an in-house driver opens from the phone app. Empty = hidden for everyone. */
+  INSPECTION_FORM_URL: z
+    .string()
+    .trim()
+    .regex(/^(https?:\/\/\S+)?$/, 'INSPECTION_FORM_URL must be empty or a web address')
+    .default(
+      'https://script.google.com/macros/s/AKfycbzt-xP-_mQofdluhKaWyq6WOPs8xKgMZ3ywgZ_YZImi9AnSxIVc80tnOR4x8N3coPSC4Q/exec',
+    ),
+
   /**
    * The one time zone the business runs on, as an IANA name. Every time of day
    * the system reasons about (after hours, the date in an order number, what a
