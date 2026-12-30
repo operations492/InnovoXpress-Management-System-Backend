@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import {
   TEST_DOMAIN,
   api,
@@ -84,6 +84,65 @@ describe('taskType filter', () => {
       .query({ taskType: 'All' });
 
     expect(res.status).toBe(400);
+  });
+});
+
+describe('isNew', () => {
+  it('is true until somebody changes the order, and never comes back', async () => {
+    const tag = `LFN-${Date.now()}`;
+    // With pins, or there is no distance to measure.
+    const plain = buildConsignment(ref.clientId);
+    const pinned = {
+      sender: { ...plain.sender, lat: 43.6532, lng: -79.3832 },
+      receiver: { ...plain.receiver, lat: 43.589, lng: -79.6441 },
+    };
+    const [untouched, edited, returned] = [
+      await make({ ...pinned, clientReference: `${tag}-1` }),
+      await make({ ...pinned, clientReference: `${tag}-2` }),
+      await make({ ...pinned, clientReference: `${tag}-3` }),
+    ];
+    const ids = [untouched, edited, returned];
+    const newOnes = async () => {
+      const rows = (await listBy({}, tag)) as Array<{ id: string; status: string; isNew: boolean }>;
+      expect(rows).toHaveLength(3);
+      return ids.filter((id) => rows.find((r) => r.id === id)?.isNew);
+    };
+
+    // The system measuring the distance by itself is not somebody changing the order.
+    await vi.waitFor(
+      async () => {
+        const measured = await prisma.consignment.count({
+          where: { id: { in: ids }, billableDistanceM: { not: null } },
+        });
+        expect(measured).toBe(3);
+      },
+      { timeout: 8_000 },
+    );
+    for (const o of await prisma.consignment.findMany({ where: { id: { in: ids } } })) {
+      expect(o.updatedAt.getTime() - o.createdAt.getTime()).toBeLessThan(50);
+    }
+
+    // As if they were logged an hour ago.
+    await prisma.$executeRaw`
+      UPDATE consignments SET "createdAt" = "createdAt" - interval '1 hour', "updatedAt" = "updatedAt" - interval '1 hour'
+      WHERE id = ANY(${ids})
+    `;
+    expect(await newOnes()).toEqual(ids);
+
+    const edit = await api.put(`/api/consignments/${edited}`).set(asOperator()).send({ priority: 'HIGH' });
+    expect(edit.status).toBe(200);
+    expect(await newOnes()).toEqual([untouched, returned]);
+
+    const assign = await api
+      .post(`/api/consignments/${returned}/assign`)
+      .set(asOperator())
+      .send({ driverId: ref.driverId });
+    expect(assign.status).toBe(200);
+    const back = await api.post('/api/consignments/unassign-bulk').set(asOperator()).send({ consignmentIds: [returned] });
+    expect(back.status).toBe(200);
+    const row = (await listBy({}, `${tag}-3`))[0] as unknown as { status: string };
+    expect(row.status).toBe('UNASSIGNED');
+    expect(await newOnes()).toEqual([untouched]);
   });
 });
 

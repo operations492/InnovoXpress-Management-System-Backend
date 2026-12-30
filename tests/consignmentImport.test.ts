@@ -704,8 +704,8 @@ describe('pins-bulk', () => {
       receiverPostcode: 'L5B 1M2',
       senderPostcode: before.senderPostcode,
     });
-    expect(after.updatedAt.getTime()).toBeGreaterThan(before.updatedAt.getTime());
-    expect(Math.abs(after.updatedAt.getTime() - Date.now())).toBeLessThan(60_000);
+    // Still new to the operators: nobody changed it, the import only finished.
+    expect(after.updatedAt).toEqual(before.updatedAt);
     expect(after.lastUpdatedByUserId).toBe(before.createdByUserId);
     expect(await one(typed)).toMatchObject({
       receiverLat: HOUSE.lat,
@@ -717,6 +717,7 @@ describe('pins-bulk', () => {
       expect((await one(empty)).billableDistanceM).toBeGreaterThanOrEqual(0);
       expect((await one(typed)).billableDistanceM).not.toBeNull();
     });
+    expect((await one(empty)).updatedAt).toEqual(before.updatedAt);
     // The pins are one signal, and a measured distance is none.
     const feedNow = await feed();
     expect(feedNow).toHaveLength(1);

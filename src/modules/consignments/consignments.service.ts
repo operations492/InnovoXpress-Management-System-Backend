@@ -348,6 +348,20 @@ function openingEvent(actor: Actor) {
   };
 }
 
+/** Logging an order writes both times at once; the margin is for clocks only. */
+const LOGGING_MS = 1_000;
+
+/**
+ * Logged, and nobody has done anything to it since: the console's New tab. Every edit,
+ * assign, unassign and status change moves `updatedAt`; the distance and the pins the
+ * system fills in by itself do not.
+ */
+export function isNewOrder(o: { status: ConsignmentStatus; createdAt: Date; updatedAt: Date }): boolean {
+  return (
+    o.status === ConsignmentStatus.UNASSIGNED && o.updatedAt.getTime() - o.createdAt.getTime() <= LOGGING_MS
+  );
+}
+
 function toSummary(row: repo.SummaryRow) {
   return {
     id: row.id,
@@ -389,6 +403,7 @@ function toSummary(row: repo.SummaryRow) {
     invoiceNumber: row.invoiceLine?.invoice.number ?? null,
     route: repo.orderRouteOf(row.routeStops),
     createdAt: row.createdAt,
+    isNew: isNewOrder(row),
     ...totalsOf(row.items),
   };
 }

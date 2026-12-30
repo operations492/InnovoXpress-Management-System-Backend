@@ -117,6 +117,8 @@ export const summarySelect = {
   pickedUpAt: true,
   documents: { select: { kind: true } },
   createdAt: true,
+  // Only to tell a new order from one somebody changed: see `isNewOrder`.
+  updatedAt: true,
   client: { select: { id: true, name: true, code: true } },
   driver: { select: { id: true, name: true } },
   serviceLevel: { select: { id: true, name: true } },
@@ -491,16 +493,22 @@ export function findDistancePins(id: string) {
 /**
  * Store a measured distance — only if the pins are still the ones measured and
  * nothing is stored yet, so a pin moved meanwhile never inherits a stale figure.
+ *
+ * Raw on purpose: `updatedAt` stays as it was, because nobody changed the order, and
+ * a new order would otherwise stop being new seconds after it was logged.
  */
-export function storeBillableDistance(
+export async function storeBillableDistance(
   id: string,
   pins: { senderLat: number; senderLng: number; receiverLat: number; receiverLng: number },
   metres: number,
-) {
-  return prisma.consignment.updateMany({
-    where: { id, ...pins, billableDistanceM: null },
-    data: { billableDistanceM: metres },
-  });
+): Promise<{ count: number }> {
+  const count = await prisma.$executeRaw`
+    UPDATE consignments SET "billableDistanceM" = ${metres}::int
+    WHERE id = ${id} AND "billableDistanceM" IS NULL
+      AND "senderLat" = ${pins.senderLat}::float8 AND "senderLng" = ${pins.senderLng}::float8
+      AND "receiverLat" = ${pins.receiverLat}::float8 AND "receiverLng" = ${pins.receiverLng}::float8
+  `;
+  return { count };
 }
 
 export function findDriverById(id: string) {
@@ -913,7 +921,8 @@ export interface ReceiverPin {
  * Give each of these orders its delivery pin, only where there is none: one a person
  * set stands, also when they set it while this waited for the order. Answers the ids
  * that took theirs. One UPDATE, so one change signal; raw, because every order gets
- * values of its own, so `updatedAt` is written by hand.
+ * values of its own. `updatedAt` stays as it was: this is the end of the import that
+ * made the order, and an imported order is still new after it.
  */
 export function fillReceiverPins(pins: ReceiverPin[], actorId: string): Promise<string[]> {
   return prisma.$transaction(async (tx) => {
@@ -924,8 +933,7 @@ export function fillReceiverPins(pins: ReceiverPin[], actorId: string): Promise<
         "receiverLng" = p.lng,
         "receiverProvince" = COALESCE(NULLIF(c."receiverProvince", ''), NULLIF(p.province, '')),
         "receiverPostcode" = COALESCE(NULLIF(c."receiverPostcode", ''), NULLIF(p.postcode, '')),
-        "lastUpdatedByUserId" = ${actorId},
-        "updatedAt" = now() AT TIME ZONE 'utc'
+        "lastUpdatedByUserId" = ${actorId}
       FROM jsonb_to_recordset(${JSON.stringify(pins)}::jsonb)
         AS p(id text, lat float8, lng float8, province text, postcode text)
       WHERE c.id = p.id AND (c."receiverLat" IS NULL OR c."receiverLng" IS NULL)

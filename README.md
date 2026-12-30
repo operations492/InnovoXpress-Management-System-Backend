@@ -386,9 +386,13 @@ pickedUpAt,                             // when it was collected, or null
 proofLegs: ('PICKUP' | 'DELIVERY')[],   // stops with a current proof
 invoiceNumber: string | null,           // the invoice the order is on
 route: { id, routeNo, routeDate } | null, // the unfinished route it is on (§4.10)
+isNew: boolean,                         // UNASSIGNED and never edited or assigned since it was logged
 chatUnread: number,                     // unread driver messages; absent while order chat is off (§4.11)
 itemCount, totalQty, totalWeightLb, totalCubic
 ```
+
+`isNew` compares `updatedAt` with `createdAt`, so **a write the system makes by itself must not move
+`updatedAt`**: the measured distance and `pins-bulk` are raw SQL that leaves it alone.
 
 **Detail DTO** (create, get, update, status, assign all return it):
 
