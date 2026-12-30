@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ConsignmentStatus, TaskType } from '@prisma/client';
 import { MAP_TABS } from '../constants/mapTabs.js';
+import { ORDER_BOARDS } from '../utils/orderBoard.js';
 
 export const listConsignmentsQuerySchema = z
   .object({
@@ -13,6 +14,9 @@ export const listConsignmentsQuerySchema = z
 
     /** Dispatch map sidebar grouping — an enum over MAP_TABS so the two cannot drift. */
     tab: z.enum(MAP_TABS).optional(),
+
+    /** A number on the dashboard: lists exactly the orders it counted. */
+    board: z.enum(ORDER_BOARDS).optional(),
 
     from: z.coerce.date().optional(),
     to: z.coerce.date().optional(),

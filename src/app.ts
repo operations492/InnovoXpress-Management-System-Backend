@@ -24,6 +24,7 @@ import orderChatRoutes from './modules/chat/chat.order.routes.js';
 import routePlanRoutes from './modules/routes/routes.routes.js';
 import mapRoutes from './modules/map/map.routes.js';
 import alertRoutes from './modules/alerts/alerts.routes.js';
+import dashboardRoutes from './modules/dashboard/dashboard.routes.js';
 import quoteRoutes from './modules/quotes/quotes.routes.js';
 import consignmentQuoteRoutes from './modules/quotes/consignmentQuotes.routes.js';
 import quoteReportRoutes from './modules/quotes/quoteReports.routes.js';
@@ -70,6 +71,7 @@ app.use('/api/users', userRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/map', mapRoutes);
 app.use('/api/alerts', alertRoutes);
+app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/routes', routePlanRoutes);
 
 // keep last
