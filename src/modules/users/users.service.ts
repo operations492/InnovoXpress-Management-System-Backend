@@ -1,18 +1,27 @@
+import { randomUUID } from 'node:crypto';
 import type { UserRole } from '@prisma/client';
 import { supabase } from '../../config/supabase.js';
+import { DEFAULT_DRIVER_PASSWORD } from '../../constants/drivers.js';
 import { AppError } from '../../utils/httpError.js';
 import { forgetProfile } from '../../middleware/auth.js';
 import * as repo from './users.repository.js';
-import { nextColorIndex } from '../map/map.service.js';
-import type {
-  CreateDriverAccountInput,
-  CreateUserInput,
-  SetDriverPasswordInput,
-  UpdateUserInput,
-  UsersQuery,
+import { nextColorIndex, nextColorIndexes } from '../map/map.service.js';
+import {
+  importDriverUpdateSchema,
+  importNewDriverSchema,
+  type CreateDriverAccountInput,
+  type CreateUserInput,
+  type ImportDriverUpdateInput,
+  type ImportNewDriverInput,
+  type SetDriverPasswordInput,
+  type UpdateUserInput,
+  type UsersQuery,
 } from '../../schemas/user.schema.js';
 
 const EMAIL_TAKEN = 'That email already has an account';
+
+/** Kept on the profile, so that the console can show who still has it. */
+const isDefaultPassword = (password: string) => password === DEFAULT_DRIVER_PASSWORD;
 
 /**
  * User administration.
@@ -96,19 +105,19 @@ export async function create(input: CreateUserInput) {
   return toDto(profile);
 }
 
-/**
- * The Supabase account plus our profile row, or neither. Without the rollback
- * the account would exist in Supabase, sign in, and resolve to no profile — a
- * ghost that fails every request with a confusing 403.
- */
-async function createLogin(input: {
+interface LoginInput {
   email: string;
   password: string;
   name: string;
   role: UserRole;
   driverId: string | null;
-}) {
+}
+
+/** The Supabase account on its own. The caller must add the profile, or take it back. */
+async function createAuthUser(input: LoginInput): Promise<string> {
+  const id = randomUUID();
   const { data, error } = await supabase.auth.admin.createUser({
+    id,
     email: input.email,
     password: input.password,
     // Nobody ever receives a confirmation mail: these addresses are handed out
@@ -121,18 +130,31 @@ async function createLogin(input: {
   // it catches what our own lookup by email misses.
   if (error?.code === 'email_exists') throw AppError.conflict(EMAIL_TAKEN);
   if (error || !data.user) {
+    // It may exist all the same, with only the answer lost on the way.
+    await supabase.auth.admin.deleteUser(id).catch(() => {});
     throw AppError.badRequest(`Could not create the login: ${error?.message ?? 'unknown error'}`);
   }
+  return data.user.id;
+}
+
+/**
+ * The Supabase account plus our profile row, or neither. Without the rollback
+ * the account would exist in Supabase, sign in, and resolve to no profile — a
+ * ghost that fails every request with a confusing 403.
+ */
+async function createLogin(input: LoginInput) {
+  const id = await createAuthUser(input);
   try {
     return await repo.createProfile({
-      id: data.user.id,
+      id,
       email: input.email,
       name: input.name,
       role: input.role,
       driverId: input.driverId,
+      defaultPassword: isDefaultPassword(input.password),
     });
   } catch (e) {
-    await supabase.auth.admin.deleteUser(data.user.id).catch(() => {});
+    await supabase.auth.admin.deleteUser(id).catch(() => {});
     throw e;
   }
 }
@@ -146,8 +168,8 @@ async function createLogin(input: {
 export async function createDriverAccount(input: CreateDriverAccountInput) {
   if (await repo.findByEmail(input.email)) throw AppError.conflict(EMAIL_TAKEN);
   // Looked up only for the message: the unique index still settles two at once.
-  if (await repo.findDriverByCode(input.code)) {
-    throw AppError.conflict('That driver code is already in use');
+  if (input.code && (await repo.findDriversByIdOrCode([], [input.code.toLowerCase()])).length > 0) {
+    throw AppError.conflict('That External ID is already in use');
   }
 
   // Claim a map colour up front so the read path never has to fall back to
@@ -160,6 +182,7 @@ export async function createDriverAccount(input: CreateDriverAccountInput) {
     mobile: input.mobile,
     email: input.email,
     mapColorIndex,
+    inHouse: input.inHouse,
   });
 
   try {
@@ -175,6 +198,261 @@ export async function createDriverAccount(input: CreateDriverAccountInput) {
     throw e;
   }
   return { driverId: driver.id, email: input.email };
+}
+
+/* ------------------------------------------------------------------ */
+/* import                                                              */
+/* ------------------------------------------------------------------ */
+
+/** What became of each row of an import, by its 0-based index in the request. */
+export interface ImportDriversResult {
+  created: { index: number; id: string }[];
+  updated: { index: number; id: string }[];
+  failed: { index: number; code: string; message: string }[];
+  counts: { requested: number; created: number; updated: number; failed: number };
+}
+
+type RefuseRow = (index: number, err: unknown) => void;
+
+interface NewDriverRow {
+  index: number;
+  password: string;
+  driver: repo.NewDriver;
+}
+
+interface ChangedDriverRow {
+  index: number;
+  change: repo.DriverChange;
+}
+
+/** Logins made at the same time. Each is a call to Supabase Auth, which has no call for many. */
+const LOGIN_CONCURRENCY = 10;
+
+// An import has many rows, so its answers name the value.
+const emailInUse = (email: string) => AppError.conflict(`The email ${email} is already in use`);
+const codeInUse = (code: string) => AppError.conflict(`External ID ${code} is already in use`);
+
+/** A unique index refused the write. */
+const isDuplicate = (err: unknown) => (err as { code?: string } | null)?.code === 'P2002';
+
+/**
+ * Add and change drivers from a spreadsheet. A row that is refused never stops the
+ * others, and nobody is left half made: a driver whose login fails is taken back.
+ *
+ * Everything that is the same for all rows is read and written in one statement, so
+ * a longer file does not mean more round trips; only the logins go one at a time.
+ */
+export async function importDrivers(rows: unknown[]): Promise<ImportDriversResult> {
+  const failed: ImportDriversResult['failed'] = [];
+  const refuse: RefuseRow = (index, err) => {
+    if (err instanceof AppError) {
+      failed.push({ index, code: err.code, message: err.message });
+    } else {
+      console.error('[import] driver row', index, 'not saved', err);
+      failed.push({ index, code: 'INTERNAL', message: 'Could not save this driver' });
+    }
+  };
+
+  const parsed: { index: number; input: ImportNewDriverInput | ImportDriverUpdateInput }[] = [];
+  for (const [index, row] of rows.entries()) {
+    const isUpdate = typeof row === 'object' && row !== null && 'updateId' in row;
+    const result = isUpdate
+      ? importDriverUpdateSchema.safeParse(row)
+      : importNewDriverSchema.safeParse(row);
+    if (result.success) {
+      parsed.push({ index, input: result.data });
+      continue;
+    }
+    // The same code the error handler gives a Zod failure on a single create.
+    const message = result.error.issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+      .join('; ');
+    refuse(index, AppError.badRequest(message));
+  }
+
+  const emails: string[] = [];
+  const codes: string[] = [];
+  const updateIds: string[] = [];
+  for (const { input } of parsed) {
+    if ('updateId' in input) updateIds.push(input.updateId);
+    else emails.push(input.email);
+    if (input.code) codes.push(input.code.toLowerCase());
+  }
+  const [usedEmails, known, colors] = await Promise.all([
+    repo.findUsedEmails(emails),
+    repo.findDriversByIdOrCode(updateIds, codes),
+    nextColorIndexes(emails.length),
+  ]);
+
+  const emailsInUse = new Set(usedEmails);
+  const codeOf = new Map(known.map((d) => [d.id, d.code]));
+  const holderOf = new Map(known.map((d) => [d.code?.toLowerCase(), d.id]));
+  const adding: NewDriverRow[] = [];
+  const changing: ChangedDriverRow[] = [];
+  for (const { index, input } of parsed) {
+    const id = 'updateId' in input ? input.updateId : randomUUID();
+    if ('updateId' in input) {
+      if (!codeOf.has(id)) {
+        refuse(index, AppError.notFound('Driver not found'));
+        continue;
+      }
+      if (changing.some((row) => row.change.id === id)) {
+        refuse(index, AppError.conflict('An earlier row already changes this driver'));
+        continue;
+      }
+    } else if (emailsInUse.has(input.email)) {
+      refuse(index, emailInUse(input.email));
+      continue;
+    }
+    // From here on the rows below find this email and External ID used, as if they
+    // were saved, and the External ID this driver had before free.
+    if (input.code) {
+      const key = input.code.toLowerCase();
+      if ((holderOf.get(key) ?? id) !== id) {
+        refuse(index, codeInUse(input.code));
+        continue;
+      }
+      holderOf.delete(codeOf.get(id)?.toLowerCase());
+      holderOf.set(key, id);
+    }
+
+    const { name, code, mobile, inHouse } = input;
+    if ('updateId' in input) {
+      changing.push({ index, change: { id, name, code, mobile, inHouse } });
+      continue;
+    }
+    emailsInUse.add(input.email);
+    adding.push({
+      index,
+      password: input.password ?? DEFAULT_DRIVER_PASSWORD,
+      driver: {
+        id,
+        name: input.name,
+        code: code ?? null,
+        mobile: mobile ?? null,
+        email: input.email,
+        mapColorIndex: colors[adding.length],
+        inHouse: inHouse ?? false,
+      },
+    });
+  }
+
+  // Changes first: a new driver may get the External ID that one of them gives up.
+  const updated = await saveTogether(
+    changing,
+    (all) => repo.updateDrivers(all.map((row) => row.change)),
+    (row) => repo.updateDriver(row.change),
+    ({ index, change }, err) =>
+      refuse(index, isDuplicate(err) && change.code ? codeInUse(change.code) : err),
+  );
+  const created = await addDrivers(adding, refuse);
+
+  // Rows are settled at several points; the answer follows the sheet.
+  created.sort((a, b) => a.index - b.index);
+  failed.sort((a, b) => a.index - b.index);
+  return {
+    created,
+    updated: updated.map(({ index, change }) => ({ index, id: change.id })),
+    failed,
+    counts: {
+      requested: rows.length,
+      created: created.length,
+      updated: updated.length,
+      failed: failed.length,
+    },
+  };
+}
+
+/**
+ * All rows in one statement. If that one is refused, one by one, so that only the
+ * rows at fault are. Answers the rows that were saved.
+ */
+async function saveTogether<T>(
+  rows: T[],
+  saveAll: (rows: T[]) => Promise<unknown>,
+  saveOne: (row: T) => Promise<unknown>,
+  onRefused: (row: T, err: unknown) => unknown,
+): Promise<T[]> {
+  if (rows.length === 0) return [];
+  try {
+    await saveAll(rows);
+    return rows;
+  } catch (err) {
+    console.warn('[import] drivers not saved together, trying them one by one', err);
+  }
+  const saved: T[] = [];
+  for (const row of rows) {
+    try {
+      await saveOne(row);
+      saved.push(row);
+    } catch (err) {
+      await onRefused(row, err);
+    }
+  }
+  return saved;
+}
+
+/** Roster rows, then their logins, then their profiles. Whoever misses one of the three is taken back. */
+async function addDrivers(
+  rows: NewDriverRow[],
+  refuse: RefuseRow,
+): Promise<ImportDriversResult['created']> {
+  if (rows.length === 0) return [];
+  const inserted = await saveTogether(
+    rows,
+    (all) => repo.createDrivers(all.map((row) => row.driver)),
+    (row) => repo.ensureDriver(row.driver),
+    ({ index, driver }, err) =>
+      refuse(index, isDuplicate(err) && driver.code ? codeInUse(driver.code) : err),
+  );
+
+  const logins: { index: number; driverId: string; profile: repo.NewProfile }[] = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < inserted.length) {
+      const { index, password, driver } = inserted[next++];
+      const login = {
+        email: driver.email,
+        name: driver.name,
+        role: 'driver' as const,
+        driverId: driver.id,
+      };
+      try {
+        const id = await createAuthUser({ ...login, password });
+        logins.push({
+          index,
+          driverId: driver.id,
+          profile: { id, ...login, defaultPassword: isDefaultPassword(password) },
+        });
+      } catch (err) {
+        const taken = err instanceof AppError && err.code === 'CONFLICT';
+        refuse(index, taken ? emailInUse(driver.email) : err);
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(LOGIN_CONCURRENCY, inserted.length) }, worker),
+  );
+
+  const saved = await saveTogether(
+    logins,
+    (all) => repo.createProfiles(all.map((row) => row.profile)),
+    (row) => repo.ensureProfile(row.profile),
+    async ({ index, profile }, err) => {
+      await supabase.auth.admin.deleteUser(profile.id).catch(() => {});
+      refuse(index, isDuplicate(err) ? emailInUse(profile.email) : err);
+    },
+  );
+
+  const complete = new Set(saved.map((row) => row.driverId));
+  const unfinished = rows.map((row) => row.driver.id).filter((id) => !complete.has(id));
+  if (unfinished.length > 0) {
+    await repo.deleteDrivers(unfinished).catch((err: unknown) => {
+      console.error('[import] drivers without a login not taken back', unfinished, err);
+    });
+  }
+  return saved.map(({ index, driverId }) => ({ index, id: driverId }));
 }
 
 /**
@@ -221,6 +499,7 @@ export async function setDriverPassword(driverId: string, input: SetDriverPasswo
     password: input.password,
   });
   if (error) throw AppError.badRequest(`Could not set the password: ${error.message}`);
+  await repo.updateProfile(d.user.id, { defaultPassword: isDefaultPassword(input.password) });
   return { driverId: d.id, email: d.user.email };
 }
 
@@ -256,6 +535,15 @@ export async function update(id: string, input: UpdateUserInput, actorId: string
     });
   }
 
+  // Guard 4 — every operator knows the default password, and the Drivers page shows
+  // them which logins have it, also the login of a driver who was promoted.
+  const role = input.role ?? existing.role;
+  if (role !== 'driver' && input.password && isDefaultPassword(input.password)) {
+    throw AppError.badRequest('New drivers start with this password. Choose another one', {
+      password: ['Choose another password'],
+    });
+  }
+
   if (input.email && input.email !== existing.email) {
     if (await repo.findByEmail(input.email)) throw AppError.conflict(EMAIL_TAKEN);
   }
@@ -274,6 +562,7 @@ export async function update(id: string, input: UpdateUserInput, actorId: string
     ...(input.name ? { name: input.name } : {}),
     ...(input.role ? { role: input.role } : {}),
     ...(input.active !== undefined ? { active: input.active } : {}),
+    ...(input.password ? { defaultPassword: isDefaultPassword(input.password) } : {}),
   });
 
   if (input.role) await syncClaims(id, input.role, profile.driverId);
@@ -302,8 +591,8 @@ export async function remove(id: string, actorId: string) {
     throw AppError.badRequest('This is the last active admin — promote someone else first');
   }
 
-  // Deleting the LOGIN is always allowed; deleting the DRIVER is not, if they
-  // have worked. The two are separate on purpose.
+  // Only the LOGIN goes. The driver stays on the roster: nobody can delete one,
+  // because it would erase who delivered what.
   await supabase.auth.admin.deleteUser(id).catch((e: unknown) => {
     console.error('Could not delete the Supabase user', e);
   });
@@ -311,34 +600,6 @@ export async function remove(id: string, actorId: string) {
   forgetProfile(id);
 
   return { deleted: true, driverKept: existing.driverId !== null };
-}
-
-/**
- * Remove a driver from the roster entirely.
- *
- * Only possible while they have no history. `consignments.driverId` is
- * `onDelete: Restrict`, so Postgres would refuse anyway — this turns a raw
- * foreign-key error into an answer the operator can act on.
- */
-export async function removeDriver(driverId: string) {
-  const driver = await repo.findDriverById(driverId);
-  if (!driver) throw AppError.notFound('Driver not found');
-
-  const { consignments, proofs } = await repo.driverFootprint(driverId);
-  if (consignments > 0 || proofs > 0) {
-    throw AppError.conflict(
-      `${driver.name} has ${consignments} consignment(s) and ${proofs} proof(s) on record. ` +
-        'Deactivate them instead — deleting would erase who delivered what.',
-    );
-  }
-
-  if (driver.user) {
-    await supabase.auth.admin.deleteUser(driver.user.id).catch(() => {});
-    await repo.deleteProfile(driver.user.id);
-    forgetProfile(driver.user.id);
-  }
-  await repo.deleteDriver(driverId);
-  return { deleted: true };
 }
 
 /* ------------------------------------------------------------------ */

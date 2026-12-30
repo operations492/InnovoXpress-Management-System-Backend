@@ -223,12 +223,12 @@ describe('POST /api/users/drivers', () => {
     });
   });
 
-  it('refuses a driver code in use before any login exists', async () => {
+  it('refuses an External ID in use before any login exists', async () => {
     await newDriver();
     const res = await createDriver(operator, body({ email: mail('second') }));
     expect(res.status).toBe(409);
     // The form has two unique fields, so the answer names the one to change.
-    expect(res.body.error.message).toBe('That driver code is already in use');
+    expect(res.body.error.message).toBe('That External ID is already in use');
     expect((await authAccounts()).map((u) => u.email)).toEqual([mail('new')]);
   });
 
@@ -459,7 +459,6 @@ describe('who may do what under /api/users', () => {
       ['post', '/api/users'],
       ['patch', `/api/users/${id}`],
       ['delete', `/api/users/${id}`],
-      ['delete', `/api/users/drivers/${driverId}`],
       ['get', `/api/users/drivers/${driverId}/credentials`],
     ] as const;
     for (const [method, path] of routes) {

@@ -47,7 +47,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | POD coordinates | Every proof keeps where it was taken and the device's time of that position: what app 1.2.0 sends with a proof made without signal, else the driver's live position, snapshotted at capture |
 | Working without signal | App 1.2.0 sends steps, proofs and document signatures later, with `occurredAt` and `fix` (`utils/lateTap.ts`): the tap's own time is recorded and its wait billed, a repeat is `alreadyDone`, and what dispatch took back since goes to history. Without `occurredAt` nothing is different. README §4.6, §4.18 |
 | Printing | 4x6 labels, one per piece with its own Code 128; a two-up A4 docket, each copy barcoded, with the pickup and delivery proof (signature, name, time) printed at fixed spots once captured; and a POD report gated on `DELIVERED`. Three separate PDFs, rebuilt per request. `LABELS_USE_EXTERNAL_ID` (default `false`) puts an order's External ID in the bars and as the large number; ours when it is over 28 characters, not plain ASCII, or on another open order. Switch on only when every driver has app 1.2.0 |
-| Drivers | Own tab: roster CRUD, live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off) |
+| Drivers | Own tab, all of it operator+: add, edit, deactivate (**nobody can delete a driver**), import from a spreadsheet (`POST /api/users/drivers/import`, up to 100 rows a request, partial success), live load, clock on/off with shift window, photo + ID card (no nightly auto clock-off). `code` is the **External ID**, optional. `inHouse` drivers get the vehicle inspection form in the phone app (`inspectionUrl` on `/api/auth/me`, `INSPECTION_FORM_URL`); `users.defaultPassword` is true while a login still has `DEFAULT_DRIVER_PASSWORD`. README §4.13 |
 | GPS | Batched pings; one live position row per driver, one write per batch; no movement history (the trail was removed) |
 | Dispatch map | One `/pins` call feeding map + sidebar + counts; driver roster with colours; Realtime invalidations |
 | Routing | Nearest drivers by drive time (Google Routes, straight-line fallback), road line driver → pickup |
@@ -172,7 +172,7 @@ Confusing these is the usual source of security bugs here.
 file-wide `router.use(authenticate, requireMinRole('admin'))` per router; an operator gets 403.
 `GET /api/clients` and `GET /api/clients/:id` are admin too (client writes always were), with only
 `GET /api/clients/search` and `POST /api/clients/quick` left operator for the Quick quote and the
-consignment form. `/api/users` is admin too, except adding a driver and setting a driver's password.
+consignment form. `/api/users` is admin too, except adding or importing drivers and setting a driver's password.
 Operators keep `/api/quotes` and
 `/api/consignments/:id/quotes` (overrides with reasons, every change in quote versions and the immutable
 `price_log`), all of `/api/consignments/*` incl. `/services/:clientId` and `/distance`, `/api/reference`,
@@ -193,15 +193,15 @@ in `users.service`. `public.users` is a **profile** keyed by the same uuid holdi
 `driverId`. A driver row can have at most one login (`users.driverId` is unique).
 
 ### The driver lifecycle — three separate states
-- `active` — employment, admin-set. Deactivating also clocks the driver off.
+- `active` — employment, set by dispatch (`PATCH /api/drivers/:id`, operator+). Deactivating also clocks the driver off.
 - `onShift` — clocked in, driver-set from the phone. `shiftStartedAt` / `shiftEndedAt` are the window of
   the current or last shift; `shiftEndedAt` is null exactly while a shift is open. There is **no** nightly
   auto clock-off (removed on purpose): a shift ends only when the driver clocks off or is deactivated.
 - Having a login — operator-set, with the driver.
 
 **Assignment refuses an off-shift driver with a 409** (`assignDriver`, bulk assign, route creation). The
-console greying them out is presentation; the service is the enforcement. **Removing a driver means
-deactivating**: `DELETE /api/users/drivers/:id` is a 409 once they have any consignment or proof.
+console greying them out is presentation; the service is the enforcement. **A driver cannot be
+deleted**, only deactivated: there is no route for it, because it would erase who delivered what.
 
 ---
 
@@ -480,7 +480,7 @@ logged.
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
   ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
   → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql
-  → multiRoute.sql → bulkOrders.sql → dashboard.sql`
+  → multiRoute.sql → bulkOrders.sql → dashboard.sql → inHouseDrivers.sql`
   (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone; `routeRun.sql` is additive — POD
   `scanCode` / `scanMethod` / `batchId`, `routes.sentLine`). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
@@ -492,8 +492,10 @@ logged.
   GPS trail table `driver_locations` and is **opt-in** the same way: only `npm run db:dropTrail`
   runs it, after the backend that no longer writes the trail is deployed.
   **Run `db:constraints` before deploying this backend** (it reads the columns of `proofHistory.sql`,
-  `multiRoute.sql`, `bulkOrders.sql` and `chat.sql` and the table of `dashboard.sql`) and once more after it, to number a route the old backend made in between. **Before
-  that, Send or cancel every unsent route**: its orders disappear from the phones. Then run
+  `multiRoute.sql`, `bulkOrders.sql`, `chat.sql` and `inHouseDrivers.sql` and the table of `dashboard.sql`) and once more after it, to number a route the old backend made in between. **Before
+  that, Send or cancel every unsent route**: its orders disappear from the phones. **For this release do not
+  run `db:push` first**: `inHouseDrivers.sql` marks who has the default password today only in the run that adds
+  the column. Then run
   the opt-in `npm run db:backfillCancelled` once, after it is live. So too `npm run
   db:clearDriverPasswords` (`clearDriverPasswords.sql`: empties the unused `users.appPasswordEnc`), once the
   old backend has stopped, because that one still writes copies. **SQL, backend, console, phone app, in that
@@ -554,6 +556,7 @@ logged.
   sign-in). `super_admin` role.
 - Generated or readable driver passwords: `GET /api/users/drivers/:id/credentials`, `utils/secretBox.ts`,
   `utils/driverLogin.ts`, `DRIVER_LOGIN_DOMAIN`, `DRIVER_PASSWORD_KEY`.
+- Deleting a driver: `DELETE /api/drivers/:id`, `DELETE /api/users/drivers/:id`.
 - One active route per driver: `routes_one_active_per_driver`, `DELETE /api/routes/driver/:driverId`,
   `{ route }` from `GET /api/routes/driver/:driverId` (now `{ routes, nextRouteNo }`), and the stop limits
   `ROUTE_MAX_STOPS` and `MAX_ROUTE_STOPS`. The console no longer assigns first and routes second.

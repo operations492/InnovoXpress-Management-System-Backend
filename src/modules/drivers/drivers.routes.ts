@@ -74,7 +74,7 @@ router.get(
   locations.lastPosition,
 );
 
-// The Drivers tab owns the roster. Reads are operator+, writes are admin.
+// The Drivers tab owns the roster. Reads and writes are operator+.
 router.get('/:id', requireMinRole('operator'), validate(driverIdParamSchema, 'params'), controller.get);
 
 // No POST here any more: a driver is created together with their app login by
@@ -82,21 +82,16 @@ router.get('/:id', requireMinRole('operator'), validate(driverIdParamSchema, 'pa
 
 router.patch(
   '/:id',
-  requireMinRole('admin'),
+  requireMinRole('operator'),
   validate(driverIdParamSchema, 'params'),
   validate(updateDriverSchema),
   controller.update,
 );
 
-// Moved from /api/users/drivers/:id, which still works and calls the same code.
-router.delete(
-  '/:id',
-  requireMinRole('admin'),
-  validate(driverIdParamSchema, 'params'),
-  controller.remove,
-);
+// No DELETE on purpose: a driver is deactivated, never removed, so who delivered
+// what is never lost.
 
-// Photo + ID card. Both links in one read; uploads and removals are admin-only.
+// Photo + ID card. Both links in one read.
 router.get(
   '/:id/documents',
   requireMinRole('operator'),
@@ -106,16 +101,16 @@ router.get(
 
 router.post(
   '/:id/documents/:kind',
-  requireMinRole('admin'),
+  requireMinRole('operator'),
   validate(driverDocKindParamSchema, 'params'),
   uploadDriverDoc,
   controller.putDocument,
 );
 
-// Admin removes a wrong upload. Answers with the fresh links, like the upload.
+// Removes a wrong upload. Answers with the fresh links, like the upload.
 router.delete(
   '/:id/documents/:kind',
-  requireMinRole('admin'),
+  requireMinRole('operator'),
   validate(driverDocKindParamSchema, 'params'),
   controller.deleteDocument,
 );

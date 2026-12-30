@@ -8,7 +8,7 @@ import {
 } from '../../constants/mapTabs.js';
 import { CLOSED_OFF_STATUSES } from '../../constants/statusFlow.js';
 import type { MapDriversQuery, MapPinsQuery } from '../../schemas/map.schema.js';
-import { signedUrl } from '../../utils/driverDocs.js';
+import { signedUrls } from '../../utils/driverDocs.js';
 
 /*
  * Business rules for the dispatch map. Never imports prisma.
@@ -79,6 +79,12 @@ const colorOf = (driver: { id: string; mapColorIndex: number | null }) =>
  * of failing to be created.
  */
 export async function nextColorIndex(): Promise<number> {
+  const [index] = await nextColorIndexes(1);
+  return index;
+}
+
+/** The same for `n` new drivers at once, in one query: each one counts for the next. */
+export async function nextColorIndexes(n: number): Promise<number[]> {
   const used = await repo.countDriversByColor();
 
   const tally = new Array<number>(MAP_COLOR_COUNT).fill(0);
@@ -88,11 +94,16 @@ export async function nextColorIndex(): Promise<number> {
     tally[row.mapColorIndex] += row._count._all;
   }
 
-  let best = 0;
-  for (let i = 1; i < MAP_COLOR_COUNT; i += 1) {
-    if (tally[i] < tally[best]) best = i;
+  const picked: number[] = [];
+  while (picked.length < n) {
+    let best = 0;
+    for (let i = 1; i < MAP_COLOR_COUNT; i += 1) {
+      if (tally[i] < tally[best]) best = i;
+    }
+    tally[best] += 1;
+    picked.push(best);
   }
-  return best;
+  return picked;
 }
 
 /* ------------------------------------------------------------------ */
@@ -262,24 +273,23 @@ export async function drivers(query: MapDriversQuery) {
     if (row.driverId) counts.set(row.driverId, row._count._all);
   }
 
+  // One Storage call for every photo, not one per driver.
+  const photoUrls = await signedUrls(roster.map((d) => d.photoPath));
+
   // Left-merged onto the roster: groupBy only returns drivers who have rows, and
   // a driver with nothing to do must still appear — they are precisely the one a
   // dispatcher is looking for.
   return {
-    data: await Promise.all(
-      // One signed link per driver — eight rows, fetched once. If this roster ever
-      // gets large, move the photo out to a separate lookup instead.
-      roster.map(async (d) => ({
-        id: d.id,
-        name: d.name,
-        code: d.code,
-        active: d.active,
-        onShift: d.onShift,
-        colorIndex: colorOf(d),
-        assignedCount: counts.get(d.id) ?? 0,
-        /** The driver's own face for the waypoint popup; null until one is uploaded. */
-        photoUrl: await signedUrl(d.photoPath),
-      })),
-    ),
+    data: roster.map((d) => ({
+      id: d.id,
+      name: d.name,
+      code: d.code,
+      active: d.active,
+      onShift: d.onShift,
+      colorIndex: colorOf(d),
+      assignedCount: counts.get(d.id) ?? 0,
+      /** The driver's own face for the waypoint popup; null until one is uploaded. */
+      photoUrl: d.photoPath ? (photoUrls.get(d.photoPath) ?? null) : null,
+    })),
   };
 }

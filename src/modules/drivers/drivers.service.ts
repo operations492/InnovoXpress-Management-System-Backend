@@ -7,6 +7,7 @@ import {
   objectPath,
   removeObjects,
   signedUrl,
+  signedUrls,
   uploadObject,
   type DriverDocKind,
 } from '../../utils/driverDocs.js';
@@ -32,26 +33,30 @@ export async function listDrivers(query: DriversQuery) {
   }
 
   const drivers = await repo.findDriversWithLoad(where);
+  // One Storage call for the whole list, not one per driver.
+  const photoUrls = await signedUrls(drivers.map((d) => d.photoPath));
 
   return {
-    data: await Promise.all(
-      drivers.map(async (d) => ({
-        id: d.id,
-        name: d.name,
-        code: d.code,
-        mobile: d.mobile,
-        active: d.active,
-        onShift: d.onShift,
-        shiftStartedAt: d.shiftStartedAt,
-        // Null while a shift is open; otherwise when the last one closed, so the
-        // console can say "off shift since 18:40" rather than just "off shift".
-        shiftEndedAt: d.shiftEndedAt,
-        activeLoad: d._count.consignments,
-        /** The app sign-in address; null only for a driver with no login. */
-        loginEmail: d.user?.email ?? null,
-        photoUrl: await signedUrl(d.photoPath),
-      })),
-    ),
+    data: drivers.map((d) => ({
+      id: d.id,
+      name: d.name,
+      code: d.code,
+      mobile: d.mobile,
+      email: d.email,
+      inHouse: d.inHouse,
+      active: d.active,
+      onShift: d.onShift,
+      shiftStartedAt: d.shiftStartedAt,
+      // Null while a shift is open; otherwise when the last one closed, so the
+      // console can say "off shift since 18:40" rather than just "off shift".
+      shiftEndedAt: d.shiftEndedAt,
+      activeLoad: d._count.consignments,
+      /** The app sign-in address; null only for a driver with no login. */
+      loginEmail: d.user?.email ?? null,
+      /** Their login still has the password every new driver starts with. */
+      defaultPassword: d.user?.defaultPassword ?? false,
+      photoUrl: (d.photoPath && photoUrls.get(d.photoPath)) || null,
+    })),
   };
 }
 
@@ -73,13 +78,15 @@ export async function getDriver(id: string) {
     code: d.code,
     mobile: d.mobile,
     email: d.email,
+    inHouse: d.inHouse,
     active: d.active,
     onShift: d.onShift,
     shiftStartedAt: d.shiftStartedAt,
     shiftEndedAt: d.shiftEndedAt,
     activeLoad: d._count.consignments,
     /** The linked login, if one was ever created. Accounts live under /api/users. */
-    login: d.user,
+    login: d.user && { id: d.user.id, email: d.user.email },
+    defaultPassword: d.user?.defaultPassword ?? false,
     photoUrl,
     idCardUrl,
     hasPhoto: d.photoPath !== null,
@@ -103,6 +110,10 @@ export async function updateDriver(id: string, input: UpdateDriverInput) {
   if (!existing) throw AppError.notFound('Driver not found');
 
   const { active, ...rest } = input;
+  // Looked up only for the message: the unique index still settles two at once.
+  if (rest.code && rest.code !== existing.code && (await repo.isCodeTaken(rest.code, id))) {
+    throw AppError.conflict('That External ID is already in use');
+  }
   if (Object.keys(rest).length > 0) await repo.updateDriver(id, rest);
   // Separate call on purpose: deactivating has to close an open shift, which is
   // a transaction, not a column write.
@@ -128,7 +139,7 @@ export async function driverDocuments(id: string) {
 }
 
 /**
- * Take a document down. The counterpart of `putDriverDocument`. Used by an admin
+ * Take a document down. The counterpart of `putDriverDocument`. Used by dispatch
  * removing a wrong upload (`DELETE /api/drivers/:id/documents/:kind`) and by a
  * driver removing their own avatar. Removing what is already absent is a no-op
  * that still answers with the current links.

@@ -28,7 +28,15 @@ export function findProfileWithDriver(id: string) {
       active: true,
       driverId: true,
       driver: {
-        select: { id: true, name: true, code: true, active: true, onShift: true, photoPath: true },
+        select: {
+          id: true,
+          name: true,
+          code: true,
+          active: true,
+          onShift: true,
+          photoPath: true,
+          inHouse: true,
+        },
       },
     },
   });

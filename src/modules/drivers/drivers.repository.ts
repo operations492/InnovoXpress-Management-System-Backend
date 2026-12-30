@@ -21,12 +21,14 @@ export function findDriversWithLoad(where: Prisma.DriverWhereInput) {
       name: true,
       code: true,
       mobile: true,
+      email: true,
+      inHouse: true,
       active: true,
       onShift: true,
       shiftStartedAt: true,
       shiftEndedAt: true,
       photoPath: true,
-      user: { select: { email: true } },
+      user: { select: { email: true, defaultPassword: true } },
       _count: {
         select: {
           consignments: { where: { status: { in: OPEN_STATUSES } } },
@@ -174,6 +176,7 @@ export function findDriverDetail(id: string) {
       code: true,
       mobile: true,
       email: true,
+      inHouse: true,
       active: true,
       onShift: true,
       shiftStartedAt: true,
@@ -183,7 +186,7 @@ export function findDriverDetail(id: string) {
       idCardPath: true,
       createdAt: true,
       updatedAt: true,
-      user: { select: { id: true, email: true } },
+      user: { select: { id: true, email: true, defaultPassword: true } },
       _count: {
         select: {
           consignments: { where: { status: { in: OPEN_STATUSES } } },
@@ -195,6 +198,14 @@ export function findDriverDetail(id: string) {
 
 export function createDriver(data: Prisma.DriverCreateInput) {
   return prisma.driver.create({ select: { id: true }, data });
+}
+
+/** Does another driver have this External ID? Capitals make no difference, as in an import. */
+export async function isCodeTaken(code: string, exceptId: string): Promise<boolean> {
+  const rows = await prisma.$queryRaw<unknown[]>`
+    SELECT 1 FROM drivers WHERE lower(code) = ${code.toLowerCase()} AND id <> ${exceptId} LIMIT 1
+  `;
+  return rows.length > 0;
 }
 
 export function updateDriver(id: string, data: Prisma.DriverUpdateInput) {

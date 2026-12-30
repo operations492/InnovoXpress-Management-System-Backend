@@ -186,7 +186,7 @@ from `users.role` by `users.service.syncClaims`, and the middleware reads it fro
 `router.use(authenticate, requireMinRole('admin'))`, so an operator gets 403. `GET /api/clients` and
 `GET /api/clients/:id` are admin too (client writes always were); `GET /api/clients/search` and
 `POST /api/clients/quick` stay operator+ because the Quick quote window and the consignment form use
-them. `/api/users` is admin-only too, except adding a driver and setting a driver's password (§4.13).
+them. `/api/users` is admin-only too, except adding or importing drivers and setting a driver's password (§4.13).
 Operators keep `/api/quotes` and
 `/api/consignments/:id/quotes` (Quick quote, the Quoted price tab, overrides with reasons — each change
 lands in quote versions and the immutable `price_log`), all of `/api/consignments` including
@@ -220,13 +220,15 @@ proofs"). Never put it on a read.
 - `public.users` is the profile: same uuid as `id`, `email`, `name`, `role`, `active`, `driverId`
   (unique — one login per driver at most).
 - `GET /api/auth/me` returns `{ id, email, name, role, active, driver: { id, name, code, active,
-  onShift } | null }` so the driver app learns its roster row and shift state in one call.
+  onShift, inspectionUrl } | null }` so the driver app learns its roster row and shift state in one call.
+  `inspectionUrl` is `INSPECTION_FORM_URL` for an in-house driver (`drivers.inHouse`) and null for everybody
+  else; the app shows its Vehicle inspection button only when there is one.
 
 ### The driver lifecycle — three separate states
 
 | State | Column | Set by | Meaning |
 |---|---|---|---|
-| Employed | `drivers.active` | admin (`PATCH /api/users/:id`) | deactivating also clocks off and stamps `shiftEndedAt` if a shift was open |
+| Employed | `drivers.active` | operator+ (`PATCH /api/drivers/:id`), or an admin through the login (`PATCH /api/users/:id`) | deactivating also clocks off and stamps `shiftEndedAt` if a shift was open |
 | On shift | `drivers.onShift` + `shiftStartedAt` / `shiftEndedAt` | driver (`POST /api/drivers/me/shift`) | assignable only while on shift |
 | Has login | `users.driverId` | operator+ (`POST /api/users/drivers`, created with the driver) | one login per driver; the operator types the email and password |
 
@@ -282,7 +284,8 @@ consignments referencing the level; the console offers Delete only at zero.
 
 ### 4.4 Users — `/users` (admin only)
 
-Two routes under `/users` are open to operators, `POST /drivers` and `POST /drivers/:id/password`: §4.13.
+Three routes under `/users` are open to operators, `POST /drivers`, `POST /drivers/import` and
+`POST /drivers/:id/password`: §4.13.
 They are declared before the admin gate, so a route added after it is closed by default.
 
 | Method | Path | Body / query | Behaviour |
@@ -291,10 +294,10 @@ They are declared before the admin gate, so a route added after it is closed by 
 | GET | `/unlinked-drivers` | | active roster rows with no login yet |
 | GET | `/:id` | | 404 if unknown |
 | POST | `/` | `{ email, password (8–72), name, role }` | 201 `{ user }`. Staff only: `role: driver` is a 400, a driver and their login are made together by `POST /drivers`. Creates the Supabase user with `email_confirm: true` and `app_metadata = { role, driver_id }`, then the profile; on profile failure the auth user is deleted again. Email taken → 409 |
-| POST | `/drivers` | `{ name, code, mobile, email, password }` | **operator+** — a driver and their login in one step, §4.13. 409 "That email already has an account", or "That driver code is already in use" |
-| PATCH | `/:id` | `{ email?, password?, name?, role?, active? }` | Cannot demote or deactivate yourself, or the last active admin (400). **Changing a driver to operator or admin needs a new `password` in the same request** (400 with `details.password` otherwise): any operator may know a driver's password, so it must not become a staff one. Role change re-syncs `app_metadata`. Deactivating a driver user clocks them off. Clears the profile cache |
+| POST | `/drivers` | `{ name, code?, mobile, email, password, inHouse? }` | **operator+** — a driver and their login in one step, §4.13. 409 "That email already has an account", or "That External ID is already in use" |
+| POST | `/drivers/import` | `{ rows }` | **operator+** — add and change up to 100 drivers, §4.13 |
+| PATCH | `/:id` | `{ email?, password?, name?, role?, active? }` | Cannot demote or deactivate yourself, or the last active admin (400). **Changing a driver to operator or admin needs a new `password` in the same request** (400 with `details.password` otherwise): any operator may know a driver's password, so it must not become a staff one. For the same reason a staff account is refused `DEFAULT_DRIVER_PASSWORD` here (400). Role change re-syncs `app_metadata`. Deactivating a driver user clocks them off. Clears the profile cache |
 | DELETE | `/:id` | | `{ deleted: true, driverKept }` — deletes login and profile, keeps the roster row. Same self / last-admin guards |
-| DELETE | `/drivers/:id` | | Removes a driver from the roster **only if they have no consignments and no proofs**, else 409. Deletes their login and profile too |
 
 User DTO: `{ id, email, name, role, active, createdAt, driver: { id, name, code, active, onShift } | null }`.
 
@@ -1081,20 +1084,26 @@ that customer. No name is reserved — a customer called "Walk-in" is created li
 
 ### 4.13 Drivers — roster writes and documents
 
-The Drivers tab owns the roster. Reads are operator+. An operator may also add a driver and set a driver's
-password; every other write is admin.
+The Drivers tab owns the roster, and all of it is operator+. **Nobody can delete a driver**, admins included:
+one who has left is deactivated, because a delete would erase who delivered what. (The two delete routes,
+`/api/drivers/:id` and `/api/users/drivers/:id`, are gone.) `code` is what the screens call the **External ID**:
+optional, and unique when there is one, whatever its capitals.
+
+A driver is **in-house** (`inHouse`, our own) or normal. That changes one thing: the phone app of an in-house
+driver shows the vehicle inspection form (`GET /api/auth/me`, §3).
 
 | Method | Path | Who | Body | Notes |
 |---|---|---|---|---|
-| GET | `/api/drivers/:id` | operator+ | | one driver with live load, linked login and signed document links |
+| GET | `/api/drivers` | operator+ | | the roster (§4.7). Rows carry `email`, `inHouse` and `defaultPassword`: true while the login still has `DEFAULT_DRIVER_PASSWORD` |
+| GET | `/api/drivers/:id` | operator+ | | one driver with live load, linked login, `inHouse`, `defaultPassword` and signed document links |
 | ~~POST~~ | ~~`/api/drivers`~~ | — | — | **Removed** — use `POST /api/users/drivers`, which creates the login too. Was: 201; claims a `mapColorIndex` least-used-first; duplicate `code` is a 409 |
-| PATCH | `/api/drivers/:id` | admin | `{ name?, code?, mobile?, email?, active? }` | deactivating closes an open shift and stamps `shiftEndedAt` |
-| POST | `/api/users/drivers` | operator+ | `{ name, code, mobile, email, password }` | 201 `{ driverId, email }`. Creates the roster row **and** its app login in one step, with the email and password the operator typed. The email is trimmed and lowercased; the password is 8–72 characters and never trimmed. An email any account holds (staff, driver, or a leftover Supabase account with no profile) is a 409 "That email already has an account". Rolls the driver back if the login fails. `POST /api/drivers` no longer exists, so a driver who cannot sign in cannot be made |
+| PATCH | `/api/drivers/:id` | operator+ | `{ name?, code?, mobile?, email?, inHouse?, active? }` | a blank `code` is stored as null; deactivating closes an open shift and stamps `shiftEndedAt` |
+| POST | `/api/users/drivers` | operator+ | `{ name, code?, mobile, email, password, inHouse? }` | 201 `{ driverId, email }`. Creates the roster row **and** its app login in one step, with the email and password the operator typed. The email is trimmed and lowercased; the password is 8–72 characters and never trimmed. An email any account holds (staff, driver, or a leftover Supabase account with no profile) is a 409 "That email already has an account". Rolls the driver back if the login fails. `POST /api/drivers` no longer exists, so a driver who cannot sign in cannot be made |
 | POST | `/api/users/drivers/:id/password` | operator+ | `{ password, email? }` | 200 `{ driverId, email }`. Sets the password, and Supabase ends the driver's sessions: the app asks them to sign in again when its access token runs out, within about an hour. **403 when the linked account is no longer a driver's** (a driver promoted to staff keeps the link), for admins too. A driver with no login needs `email` (else 400 with `details.email`) and gets one. For a driver who has a login, `email` must match it (ignoring capitals), else 409: this never changes an address. 404 no such driver |
-| DELETE | `/api/drivers/:id` | admin | | **409 once they have any consignment or proof.** Moved from `/api/users/drivers/:id`, which still works and calls the same function |
+| POST | `/api/users/drivers/import` | operator+ | `{ rows }`, 1–100 | many at once, below |
 | GET | `/api/drivers/:id/documents` | operator+ | | `{ driverId, photoUrl, idCardUrl }`, both signed, null when absent |
-| POST | `/api/drivers/:id/documents/:kind` | admin | multipart, field `file` | `kind` is `photo` or `id-card`; PNG/JPEG/WebP by magic bytes |
-| DELETE | `/api/drivers/:id/documents/:kind` | admin | — | Removes a wrong upload: clears the column first, then the Storage object; absent is a no-op. Answers with the fresh links |
+| POST | `/api/drivers/:id/documents/:kind` | operator+ | multipart, field `file` | `kind` is `photo` or `id-card`; PNG/JPEG/WebP by magic bytes |
+| DELETE | `/api/drivers/:id/documents/:kind` | operator+ | — | Removes a wrong upload: clears the column first, then the Storage object; absent is a no-op. Answers with the fresh links |
 
 Documents live in a third private bucket, `driver-docs`. **Object paths carry a random segment**, as POD
 paths do. Unlike a proof, a replaced document's previous object is deleted explicitly once the new path
@@ -1102,12 +1111,27 @@ is committed — so a failed swap leaves the old document intact. Storage is wri
 never the reverse.
 
 Both rosters — `GET /api/drivers` and `GET /api/map/drivers` — now carry a signed `photoUrl`, which
-is what puts the driver’s own face on a map waypoint popup instead of a generic avatar. One signed
-link per driver is cheap at this scale; if the roster ever grows, move the photo to its own lookup.
+is what puts the driver’s own face on a map waypoint popup instead of a generic avatar. All of them are
+signed in one Storage call (`signedUrls` in `utils/driverDocs.ts`).
 
 `GET /api/users/unlinked-drivers` stays in `users` — it is about linking logins, not the roster.
 
-**Passwords are not stored.** Neither answer above carries the password, and `GET
+**Many drivers from a spreadsheet** (`POST /api/users/drivers/import`; the console reads the file). Each row is
+checked on its own and a refused one never stops the others:
+
+- a **new** driver: `{ name, email, mobile?, code?, password?, inHouse? }`. Without a password they get
+  `DEFAULT_DRIVER_PASSWORD` (`constants/drivers.ts`), and `users.defaultPassword` stays true until another one
+  is set, whichever way;
+- one who **is there already**: `{ updateId, name?, mobile?, code?, inHouse? }`. Only what is sent and not blank
+  changes; an email or a password here is a `BAD_REQUEST`, so a file can never change how somebody signs in.
+
+Always 200 with `{ created[{ index, id }], updated[{ index, id }], failed[{ index, code, message }], counts }`, by
+0-based row `index`; `id` is the driver's. `code` is `BAD_REQUEST`, `CONFLICT` (email or External ID in use, also by
+an earlier row), `NOT_FOUND` or `INTERNAL`. The rows are read and written in a fixed number of statements, and one
+by one only if such a statement is refused; the logins are made 10 at a time. A driver whose login or profile
+cannot be made is taken back whole. Sending the same rows again makes nobody twice: their emails are in use by then.
+
+**Passwords are not stored.** No answer above carries the password, and `GET
 /api/users/drivers/:id/credentials` is gone. `users."appPasswordEnc"` used to hold a sealed copy; nothing
 reads or writes it now, and `npm run db:clearDriverPasswords` empties it. Logins made before this, with a
 generated address (`drv-009@drivers.innovoxpress.com`) and password, keep working.
@@ -1741,8 +1765,8 @@ Alerts card shows the alerts the console has loaded already ("Operator alerts").
 |---|---|---|
 | `clients` | who owns the parcels | `name` and `code` unique; `code` prefixes order numbers; `active`; a nullable default pickup address (contact, `line1`, `city`, `province`, `postcode`, `lat`/`lng`, `instructions`) copied into an order's sender snapshot |
 | `service_levels` | admin-managed carriage types | `name` unique; `active`; `sortOrder`; index `(active, sortOrder)` |
-| `drivers` | the roster | `active`, `onShift`, `shiftStartedAt`, `shiftEndedAt`, `mapColorIndex` (0–7, not unique); at most one `users` row |
-| `users` | profile for a Supabase login | `id` **is** `auth.users.id`; `email` unique; `role`; `active`; `driverId` unique |
+| `drivers` | the roster | `active`, `onShift`, `shiftStartedAt`, `shiftEndedAt`, `mapColorIndex` (0–7, not unique); `code` (the External ID) unique, nullable; `inHouse` (`inHouseDrivers.sql`, §4.13); at most one `users` row |
+| `users` | profile for a Supabase login | `id` **is** `auth.users.id`; `email` unique; `role`; `active`; `driverId` unique; `defaultPassword` (`inHouseDrivers.sql`, §4.13) |
 | `consignments` | the job | snapshots of sender and receiver (never references); `orderNo` unique; `(clientId, clientReference)` unique; `serviceLevelId` FK **Restrict**; `clientId`/`driverId` FK **Restrict**; four NOT NULL windows; `assignedAt`/`pickedUpAt`/`deliveredAt`; `formerScanCodes` text[] (§4.18, `proofHistory.sql`); `importKey` unique, null for an order that was not imported (§4.19, `bulkOrders.sql`); indexes on `(clientId,status)`, `(driverId,status)`, `serviceLevelId`, `status`, `createdAt`, `deliverBefore`, and two partial ones over delivered orders (§4.20, `dashboard.sql`) |
 | `items` | lines on a job | `barcode` (the "Reference"), `description`, `qty`, `weightLb` Decimal(10,3), `lengthIn`/`widthIn`/`heightIn` Decimal(8,2); **no cubic column** |
 | `proofs_of_delivery` | photo + signature per leg, kept when replaced | one **current** row per `(consignmentId, leg)` (partial unique where `supersededAt IS NULL`); `(consignmentId, leg, idempotencyKey)` unique; `supersededAt` / `supersededReason`, nullable `lateAs` `COUNTED` \| `HISTORY` and `lateTimeKnown` (`proofHistory.sql`, §4.6); file paths, mimes, byte counts; `signedByName`; `capturedByDriverId` (SetNull), `capturedByUserId`, `idempotencyKey`, `replacedAt`; nullable `scanCode` / `scanMethod` / `batchId` (§4.18) |
@@ -2073,6 +2097,7 @@ longer schedules anything (location pruning went with the GPS trail).
 | `ALERTS_ENABLED` | `true` | `false` stops the alerts checker ("Operator alerts") |
 | `LABELS_USE_EXTERNAL_ID` | `false` | `true` prints the External ID in the bars and as the large number on labels and dockets (§4.15). Only once every driver has app 1.2.0 |
 | `ORDER_CHAT_ENABLED` | `false` | `true` switches on the chat inside each order, for operators and drivers at once (§4.11). Only once every driver has app 1.2.0 |
+| `INSPECTION_FORM_URL` | the form's `script.google.com` address | the vehicle inspection form in-house drivers open from the phone app (§4.13). Empty hides it for everyone |
 | `GOOGLE_ROUTES_API_KEY` | `''` (empty) | Google Routes key. Empty means every routing feature degrades instead of the app refusing to boot |
 | `GOOGLE_ROUTES_TIMEOUT_MS` | `5000` | short on purpose: a stale ranking is worth less than one that appears |
 | `GOOGLE_ROUTES_TRAFFIC` | `TRAFFIC_AWARE` | `TRAFFIC_UNAWARE` is cheapest, `TRAFFIC_AWARE_OPTIMAL` costs materially more for a marginal gain |
@@ -2111,7 +2136,7 @@ switches stay off until the phones are updated.
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `orderStatuses.sql` and `orderChatType.sql` (new enum values, alone and first: Postgres cannot use one in the transaction that adds it) `→ constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql → multiRoute.sql → bulkOrders.sql → dashboard.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Run it before deploying this backend**, which reads the columns of `proofHistory.sql`, `multiRoute.sql`, `bulkOrders.sql` and `chat.sql` and the table of `dashboard.sql`. `multiRoute.sql` also numbers the routes there are, closes the finished ones and drops the one-route-per-driver index, so **run it once more after the deploy**: a route the old backend made in between has no number yet. **Skips** the opt-in `backfillCancelled.sql`, `clearDriverPasswords.sql`, `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `orderStatuses.sql` and `orderChatType.sql` (new enum values, alone and first: Postgres cannot use one in the transaction that adds it) `→ constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql → multiRoute.sql → bulkOrders.sql → dashboard.sql → inHouseDrivers.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Run it before deploying this backend**, which reads the columns of `proofHistory.sql`, `multiRoute.sql`, `bulkOrders.sql`, `chat.sql` and `inHouseDrivers.sql` and the table of `dashboard.sql`. `multiRoute.sql` also numbers the routes there are, closes the finished ones and drops the one-route-per-driver index, so **run it once more after the deploy**: a route the old backend made in between has no number yet. **For this release do not run `db:push` first**: `inHouseDrivers.sql` marks who has the default password today only in the run that adds `users."defaultPassword"`. **Skips** the opt-in `backfillCancelled.sql`, `clearDriverPasswords.sql`, `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `db:backfillCancelled` | the same applier with `--backfill-cancelled`: everything above, then `backfillCancelled.sql` (gives orders with an old standing customer cancellation the `CANCELLED` status, and takes every cancelled order off its driver's ACTIVE route and `sentStops`). Run it once, **after** this backend is live: an older one fails on every list holding such a row — §4.17 |
@@ -2237,7 +2262,9 @@ prisma/
   sql/bulkOrders.sql        consignments.importKey; one change signal per statement on consignments and
                             items, in place of map.sql's one per row
   sql/dashboard.sql         dashboard_layouts, and three partial indexes over delivered orders and FAILED
-                            events (§4.20); additive; last of the ordinary files
+                            events (§4.20); additive
+  sql/inHouseDrivers.sql    drivers.inHouse and users.defaultPassword (§4.13); the run that adds the second
+                            marks the logins that have the default password today; last of the ordinary files
   sql/backfillCancelled.sql one-time CANCELLED for old customer cancellations, off their routes; opt-in
                             (`npm run db:backfillCancelled`), after this backend is live
   sql/clearDriverPasswords.sql  empties the unused users."appPasswordEnc"; opt-in
@@ -2324,6 +2351,8 @@ delivered orders with no proof.
 | `pod` | 19 | real Storage, signed URLs, magic bytes, idempotent replay, admin replace |
 | `drivers` | 28 | roster, my consignments + nextAction, shift rules, ownership 403s |
 | `driverLogins` | 36 | an operator adds a driver and sets a password; emails in use, staff accounts refused, every other `/api/users` route closed, no password answered or saved |
+| `driverImport` | 21 | new and existing drivers from a spreadsheet, every refusal, nobody left half made, a fixed number of statements |
+| `inHouseDrivers` | 14 | the inspection form on `/auth/me`, in-house and External ID edits by an operator, no way to delete a driver, documents, the default-password flag |
 | `locations` | 12 | ping batching, the live row, windows |
 | `map` · `mapRealtime` | 20 · 19 | pins, counts, filters; who may join `dispatch:*` topics |
 | `nearestDrivers` · `driverRoute` | 15 · 14 | written to pass **with or without a routing key**; degraded behaviour asserted |
@@ -2367,7 +2396,7 @@ credentials for the user's and break every later Storage upload.
 | `PUT /consignments/:id` once past `ASSIGNED`, without `editReason` | 400 `EDIT_REASON_REQUIRED` |
 | Change the customer of an order that is on an invoice | 409 `ON_INVOICE` |
 | `PATCH /users/:id` from driver to operator or admin without a new `password` | 400 |
-| `POST /users/drivers` with a code another driver has | 409 "That driver code is already in use" |
+| `POST /users/drivers` or `PATCH /drivers/:id` with an External ID another driver has | 409 "That External ID is already in use" |
 | `POST /override-status` without a reason, or `driverForAll` without `driverId` | 400 |
 | `POST /override-status` on an order with no driver, to a status that needs one, with no `driverId` | 200, that id in `failed[]` as `DRIVER_REQUIRED` |
 | Assign a cancelled order | 409 `CANCELLATION_ON_FILE` |
@@ -2386,7 +2415,7 @@ credentials for the user's and break every later Storage upload.
 | Driver token on any `/dashboard` route | 403 |
 | Driver token on another driver's order, or on a nonexistent id | 403 (never 404) |
 | Operator token on `POST /users` | 403 |
-| Delete a driver with any consignment or proof | 409 |
+| Delete a driver, as anybody | 404: there is no such route, deactivate them |
 | Delete a service level in use | 409 |
 | Demote or deactivate yourself, or the last active admin | 400 |
 | Plan a route while Google is down, or past the daily stop limit | 503, and nothing was saved |
