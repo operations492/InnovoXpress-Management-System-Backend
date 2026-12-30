@@ -6,6 +6,7 @@ import { dayOf, rangeEnd, rangeStart } from '../../utils/businessTime.js';
 import { MAP_TAB_STATUSES } from '../../constants/mapTabs.js';
 import { isBeforeStart } from '../../constants/statusFlow.js';
 import type { TapEvent } from '../../utils/lateTap.js';
+import { boardWhere } from '../../utils/orderBoard.js';
 import { retiredScanCodes } from '../../utils/scanMatch.js';
 import type { ListConsignmentsQuery } from '../../schemas/query.schema.js';
 // The order's chat changes hands in the same transaction as the order.
@@ -178,6 +179,10 @@ export function buildWhere(q: ListConsignmentsQuery): Prisma.ConsignmentWhereInp
     if (!q.status) where.status = { in: [...tabStatuses] };
     else if (!tabStatuses.includes(q.status)) where.status = { in: [] };
   }
+
+  // Always ANDed: a board has a status and a deadline of its own, and must narrow the
+  // filters beside it, never replace one.
+  if (q.board) where.AND = [where.AND ?? [], boardWhere(q.board)].flat();
 
   if (q.taskType) where.taskType = q.taskType;
 

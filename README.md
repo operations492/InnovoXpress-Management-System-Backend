@@ -86,15 +86,16 @@ routes → controller → service → repository → Prisma
 
 `grep -r "config/prisma" backend/src/modules/*/*.service.ts` must print nothing.
 
-**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · documents · drivers · locations · map · pod · quotes
-· reference · routes · routing · serviceLevels · users`. `locations` has no routes file; `drivers.routes.ts` mounts
-its handlers. `pod` is mounted under `/api/consignments/:id/pod` with `mergeParams`. `routing` owns the
+**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · dashboard · documents · drivers
+· locations · map · pod · quotes · reference · routes · routing · serviceLevels · users`. `locations` has no routes
+file; `drivers.routes.ts` mounts its handlers. `pod` is mounted under `/api/consignments/:id/pod` with `mergeParams`. `routing` owns the
 Google Routes client (`routing.google.ts`); `routes` imports that client for geometry. `quotes` has three
 routers: `/api/quotes`, `/api/quote-reports` and `/api/consignments/:id/quotes` (§4.16).
 
 Tolerated cross-module imports (do not add more): `locations.service → drivers.repository`,
-`users.service → map.service` (`nextColorIndex`), `consignments.repository` has its own
-`findDriverById`. **Routes and orders change together** (§4.10), so these two lean on each other, and the
+`users.service → map.service` (`nextColorIndex`), `dashboard.service → locations.repository`
+(`findLivePositions`, §4.20), `consignments.repository` has its own `findDriverById`.
+**Routes and orders change together** (§4.10), so these two lean on each other, and the
 direction is per file so that nothing is circular:
 
 - `routes.service → routing.optimization` (planning) and `routing.google` (its error type only).
@@ -125,7 +126,7 @@ for a quoted job).
 3. `GET /health` → runs `SELECT 1`, returns `{ status: "ok" }`.
 4. Routers: `/api/auth`, `/api/reference`, `/api/clients`, `/api/service-levels`, `/api/quotes`,
    `/api/quote-reports`, `/api/consignments/:id/quotes` and `/api/consignments/:id/chat` (**before** `/api/consignments`), `/api/consignments`,
-   `/api/drivers`, `/api/users`, `/api/chat`, `/api/map`, `/api/routes`.
+   `/api/drivers`, `/api/users`, `/api/chat`, `/api/map`, `/api/dashboard`, `/api/routes`.
 5. `notFound` → 404 `Route not found: METHOD /path`.
 6. `errorHandler` → every error leaves as `{ error: { code, message, details? } }`.
 
@@ -190,9 +191,9 @@ Operators keep `/api/quotes` and
 `/api/consignments/:id/quotes` (Quick quote, the Quoted price tab, overrides with reasons — each change
 lands in quote versions and the immutable `price_log`), all of `/api/consignments` including
 `/services/:clientId` and `/distance`, `/api/reference`, the GET reads of `/api/service-levels`,
-`/api/freight-items` and `/api/additional-services`, and drivers, chat, map and routes. Server-side
-quoting calls the rate-card, zone and pricing services in-process, so locking their HTTP routes does not
-touch it. The console hides Finance (Clients included) and Users from non-admins, and its
+`/api/freight-items` and `/api/additional-services`, and drivers, chat, map, routes and
+the dashboard. Server-side quoting calls the rate-card, zone and pricing services in-process, so locking
+their HTTP routes does not touch it. The console hides Finance (Clients included) and Users from non-admins, and its
 `AdminOnlyRoute` shows a "Not available" card to anyone else who types one of those URLs — presentation
 only; this gate is the enforcement.
 
@@ -367,6 +368,7 @@ What create does, in order: validate client and service level → pre-check `cli
 | `clientId`, `driverId` | exact match |
 | `unassigned=true` | `driverId IS NULL` **and** status `UNASSIGNED` (a cancelled order may have no driver either); narrows `status` / `tab` |
 | `tab` | `unassigned` \| `assigned` \| `completed` → the tab's status set from `mapTabs.ts`. Combined with an explicit `status` by intersection: a status outside the tab yields an empty page rather than one filter overriding the other |
+| `board` | the orders behind a number on the dashboard: `active` \| `overdue` \| `due-today` \| `not-due` \| `delivered-today` \| `unassigned` \| `unassigned-due` \| `failed`, as defined in `utils/orderBoard.ts` (§4.20). Always ANDed: it narrows every other filter and never replaces one. An unknown word is a 400 |
 | `from`, `to` | `createdAt` range; a `to` at exactly midnight is widened to the end of that day |
 | `q` | 1–120 chars, case-insensitive substring over `orderNo`, `clientReference`, `senderName`, `receiverName`, `senderCity`, `receiverCity`, `receiverProvince` |
 | `page` (default 1), `pageSize` (1–500, default 20) | 500, so the console shows a big import at once; the number of queries does not depend on it |
@@ -700,7 +702,7 @@ kept, and stays in the shape so installed driver apps keep working. Rules (`loca
 `recordedAt` is within the window — default `POSITION_LIVE_SECONDS` (120), overridable with
 `withinMinutes` (1–1440; no default on purpose so it cannot silently widen the window). `onShiftOnly`
 defaults to `true`. Returns `{ data: [{ driverId, name, lat, lng, accuracyM?, speedMps?, headingDeg?,
-recordedAt }], meta: { withinSeconds, onShiftOnly } }`.
+recordedAt, mapColorIndex? }], meta: { withinSeconds, onShiftOnly } }`.
 
 ### 4.8 Dispatch map — `/map` (operator+)
 
@@ -1646,6 +1648,89 @@ Excel**, three steps and then the create:
 
 **Pins found after Create** (`pinBacklog.ts`, started once per signed-in page by `PinBacklogRunner` in `providers.tsx`) — an order created before its address was found gets its pin in the background, also after the window is closed. Orders wait in blocks of 50 in localStorage (`innovo.import.v1.pins.*`, at most 7 days; in memory if the browser will not store them) and are saved with one `pins-bulk` request per block, so a closed browser goes on the next time the console opens on that computer. One tab works at a time (Web Locks, one block per turn), and a hidden tab keeps its pace because it waits on a worker's timer. A save gets one minute; without an answer it is sent again after 2 s and 10 s. Whatever is still left is tried again after 10 minutes, doubling to at most 160 while nothing succeeds, and a block that was tried goes behind the others. The Review window says to wait before planning a route until the server has the pins it shows.
 
+### 4.20 Dashboard — `/dashboard` (operator+)
+
+The numbers behind the console's first page, and each person's arrangement of its cards. Module
+`src/modules/dashboard/`, SQL `prisma/sql/dashboard.sql`. The whole router is behind
+`authenticate, requireMinRole('operator')`: the answer holds every customer's orders and every driver's
+position, so a driver token gets 403.
+
+| Method | Path | Body | Result / errors |
+|---|---|---|---|
+| GET | `/dashboard` | — | Everything the cards show, in one answer (below). It carries an `ETag`; a browser that already holds that answer gets a 304 without a body |
+| GET | `/dashboard/layout` | — | `{ widgets: [{ id, x, y, w, h }] \| null }`, the caller's own. `null`: never changed, so the console's default applies |
+| PUT | `/dashboard/layout` | `{ widgets }`, the same shape (`saveLayoutSchema`, strict) | The same shape back. `null` deletes the saved layout. 400 for more than 30 cards, a card twice, or a card outside the 12-column grid (whole numbers; `w` 1–12, `h` 1–20, `x + w` ≤ 12). Which cards exist is the console's business: any `id` of 1–40 characters `a-z 0-9 -` is accepted |
+
+**The answer.** Times are ISO with a zone, and an empty list is `[]`, never null.
+
+```
+day,                          // the business day "today" stands for, YYYY-MM-DD
+byStatus { STATUS: n },       // open orders; a status nobody is in is left out
+fresh,                        // UNASSIGNED and untouched since it was logged: the list's `isNew`
+customers [{ id, name, overdue, today, later, delivered }],   // the first three are open orders by deadline
+                              // and `delivered` is today's; most overdue + today first
+drivers [{ id, open, onShift }],   // active drivers on shift, or off shift and still holding open orders
+history [{ day, created, completed }],                        // the last 4 business days, oldest first
+failed [{ id, orderNo, clientReference, receiverName, line1, city, at }],
+                              // the 10 latest of the orders that are FAILED now; `at` is the last FAILED event
+lastDeliveries [{ driverId, driver, id, orderNo, clientReference, receiverName, city, at }],
+                              // each active driver's latest, of any day, newest first
+unassigned {                  // UNASSIGNED and due today or overdue
+  customers [{ id, name, orders, qty, weightLb, cubic }],     // these totals cover every such order
+  rows [{ id, orderNo, clientReference, clientId, deliverBefore, senderName, senderCity, receiverName, city,
+          qty, weightLb, cubic, instructions, services }]     // the 25 most urgent per customer, 400 in all
+},
+positions [{ driverId, name, lat, lng, accuracyM, speedMps, headingDeg, recordedAt, mapColorIndex }]
+                              // each active driver's last position, when it is from today; on shift or not
+```
+
+`weightLb` is the sum of the lines as typed, never times `qty`; `cubic` is rounded per line, as on the order.
+`instructions` is `receiverNotes` cut at 200 characters, and `services` the names, comma separated.
+
+**What "overdue" and "due today" mean is decided in one place, `src/utils/orderBoard.ts`.** The dashboard counts
+with its day limits (`boardDay`), and `GET /api/consignments?board=…` (§4.5) lists with its `boardWhere`, so a
+number equals the list it opens:
+
+| `board` | Orders |
+|---|---|
+| `active` | every open one (`OPEN_STATUSES`) |
+| `overdue` · `due-today` · `not-due` | open, with `deliverBefore` before today, today, after today |
+| `delivered-today` | `DELIVERED` **and** `deliveredAt` today. Both, because an order moved from Delivered to Failed can keep its delivered time |
+| `unassigned` · `unassigned-due` | `UNASSIGNED`; the same, due today or overdue |
+| `failed` | `FAILED` |
+
+`dashboard.repository` has to say those conditions again in SQL, so a change of meaning goes into both.
+`tests/orderBoard.test.ts` compares every number with its list and fails when they part. The one number without a
+board of its own is `fresh`: the console opens `unassigned` on its New tab.
+
+**One read, shared by everyone who asks** (`src/utils/shareRun.ts`). The numbers are one SQL statement, so they are
+all of the same moment; `findLivePositions` runs beside it. At most one such run is in progress and one is waiting.
+A caller who finds a run in progress shares the **next** one with everybody else who asks meanwhile, because the
+one in progress may have read the data before the change he is asking about. So many open dashboards cost the
+database no more than one, and no answer is older than its question. **It is not a cache with a lifetime; do not add
+one.** The answer is kept as text with its hash, so it is also serialised once per run. A failed run is an error only for
+those who shared it, and one that hangs stops holding the next one back after 15 s. The sharing is per process: a
+second instance does its own runs.
+
+**SQL** (`dashboard.sql`, additive and idempotent, after `bulkOrders.sql`):
+
+- `dashboard_layouts`: one row per person who changed the default layout, removed with its user. RLS on, no
+  policies, no grants, like every table. Its own table and not a column on `users`, so that a database without this
+  file never breaks sign-in.
+- Three partial indexes: `consignments_delivered_at` (orders with a delivered time, by that time; not `WHERE
+  status = 'DELIVERED'`, which Postgres cannot match to the parameter Prisma sends, so the list behind the number
+  would read the whole table), `consignments_driver_delivered_at` (delivered orders per driver), `tracking_events_failed_at` (FAILED events by time). Delivered and failed orders only grow,
+  and the dashboard wants today's or the newest few. They live only in the SQL; `schema.prisma` mirrors the table.
+
+**Deploy.** Run `npm run db:constraints` before deploying this backend. Without the table both `/dashboard/layout`
+calls are a 500: the console then draws its default layout and nobody can save one. Without the indexes the numbers
+are right, but every read has to go through the old orders. Backend before console, as always: an older backend has no
+`/dashboard`, and it is the page people land on.
+
+**Console** (`frontend/innovo-frontend/src/features/dashboard/`) — eleven cards, ten of them from this one answer; the
+Alerts card shows the alerts the console has loaded already ("Operator alerts"). It asks again on
+`map.task.changed` and every 60 s. The cards, editing and how to add one: `frontend/innovo-frontend/CLAUDE.md` §3.
+
 ---
 
 ## 5. Data model
@@ -1658,10 +1743,10 @@ Excel**, three steps and then the create:
 | `service_levels` | admin-managed carriage types | `name` unique; `active`; `sortOrder`; index `(active, sortOrder)` |
 | `drivers` | the roster | `active`, `onShift`, `shiftStartedAt`, `shiftEndedAt`, `mapColorIndex` (0–7, not unique); at most one `users` row |
 | `users` | profile for a Supabase login | `id` **is** `auth.users.id`; `email` unique; `role`; `active`; `driverId` unique |
-| `consignments` | the job | snapshots of sender and receiver (never references); `orderNo` unique; `(clientId, clientReference)` unique; `serviceLevelId` FK **Restrict**; `clientId`/`driverId` FK **Restrict**; four NOT NULL windows; `assignedAt`/`pickedUpAt`/`deliveredAt`; `formerScanCodes` text[] (§4.18, `proofHistory.sql`); `importKey` unique, null for an order that was not imported (§4.19, `bulkOrders.sql`); indexes on `(clientId,status)`, `(driverId,status)`, `serviceLevelId`, `status`, `createdAt`, `deliverBefore` |
+| `consignments` | the job | snapshots of sender and receiver (never references); `orderNo` unique; `(clientId, clientReference)` unique; `serviceLevelId` FK **Restrict**; `clientId`/`driverId` FK **Restrict**; four NOT NULL windows; `assignedAt`/`pickedUpAt`/`deliveredAt`; `formerScanCodes` text[] (§4.18, `proofHistory.sql`); `importKey` unique, null for an order that was not imported (§4.19, `bulkOrders.sql`); indexes on `(clientId,status)`, `(driverId,status)`, `serviceLevelId`, `status`, `createdAt`, `deliverBefore`, and two partial ones over delivered orders (§4.20, `dashboard.sql`) |
 | `items` | lines on a job | `barcode` (the "Reference"), `description`, `qty`, `weightLb` Decimal(10,3), `lengthIn`/`widthIn`/`heightIn` Decimal(8,2); **no cubic column** |
 | `proofs_of_delivery` | photo + signature per leg, kept when replaced | one **current** row per `(consignmentId, leg)` (partial unique where `supersededAt IS NULL`); `(consignmentId, leg, idempotencyKey)` unique; `supersededAt` / `supersededReason`, nullable `lateAs` `COUNTED` \| `HISTORY` and `lateTimeKnown` (`proofHistory.sql`, §4.6); file paths, mimes, byte counts; `signedByName`; `capturedByDriverId` (SetNull), `capturedByUserId`, `idempotencyKey`, `replacedAt`; nullable `scanCode` / `scanMethod` / `batchId` (§4.18) |
-| `tracking_events` | audit trail | `fromStatus?` → `toStatus`, `driverId` (SetNull), `actorUserId`, `actorEmail` (plain columns so history survives account deletion), `note`, `isOverride` (set by hand by an operator, never the driver's own tap), `recordedAt` |
+| `tracking_events` | audit trail | `fromStatus?` → `toStatus`, `driverId` (SetNull), `actorUserId`, `actorEmail` (plain columns so history survives account deletion), `note`, `isOverride` (set by hand by an operator, never the driver's own tap), `recordedAt`; a partial index over the FAILED events (§4.20, `dashboard.sql`) |
 | `order_counters` | order-number sequence | PK `(clientId, dateKey)`, `lastSeq`; one atomic upsert per create |
 | `driver_positions` | live position, one row per driver | PK `driverId`, overwritten forever; `consignmentId` has **no FK** on purpose (a stale job id is better than losing the position); `recordedAt` is device time |
 | `chat_conversations` | DM, space, or the chat of an order | `type` DIRECT \| SPACE \| ORDER; `directKey` unique for DIRECT (sorted member ids), else NULL; `consignmentId` unique, only for ORDER (FK **Cascade**); `opsLastReadAt`, how far the operators have read an ORDER chat; `lastMessageAt`. A CHECK keeps the three shapes apart (`chat.sql`) |
@@ -1673,6 +1758,7 @@ Excel**, three steps and then the create:
 | `quotes` | one saved quote version (`quotes.sql`, §4.16) | `ref` `Q-000123` + `version` unique; one `isCurrent` per ref and per order (partial unique indexes); `consignmentId` null for a quick quote; snapshots of client, level, addresses, card values and final values, totals (`total` after `discountPct` / `discountAmount`, `discounts.sql`), `match`/`matchReason`, `inputsKey`, `calcHash`, creator name + email |
 | `quote_services` · `quote_changes` | a quote's services; its changed values | changes: `(quoteId, field)` unique, `reason` ≥ 3 characters, `automatic` for NO_MATCH values |
 | `price_log` | immutable price history | no FKs; events `QUOTE_SAVED` \| `VALUE_CHANGED` \| `LINE_SOURCE_SWITCHED`; a trigger refuses UPDATE, DELETE and TRUNCATE |
+| `dashboard_layouts` | one person's arrangement of the dashboard (`dashboard.sql`, §4.20) | PK `userId` (FK → `users`, **Cascade**); `widgets` jsonb `[{ id, x, y, w, h }]`; no row = the console's default |
 
 Enums: `ConsignmentStatus` (10), `PodLeg` PICKUP \| DELIVERY, `Priority` NORMAL \| HIGH \| LOW,
 `TaskType` DELIVERY \| PICKUP \| PICKUP_AND_DELIVERY (the last is what a job actually is; the first two
@@ -1958,6 +2044,8 @@ zone (Render runs in UTC, which made a 5 PM Toronto pickup read as 10 PM):
 - **Calendar days** — rate-card `validFrom`/`validTo` and invoice `invoiceDate`/`dueDate` are days,
   stored as midnight UTC and compared as days: a job delivered at 8 PM on a card's last day is still
   that card's. A new invoice is dated the business's today.
+- **The dashboard** (`utils/orderBoard.ts`) — today, overdue and the last four days are business days, each end
+  worked out on its own, so a day of 23 or 25 hours is right too (§4.20).
 
 `/api/auth/me` returns the zone and both apps format and accept every time in it, so a laptop or
 phone set to another zone still shows Toronto time. Switching the business to Pakistan is
@@ -2023,7 +2111,7 @@ switches stay off until the phones are updated.
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `orderStatuses.sql` and `orderChatType.sql` (new enum values, alone and first: Postgres cannot use one in the transaction that adds it) `→ constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql → multiRoute.sql → bulkOrders.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Run it before deploying this backend**, which reads the columns of `proofHistory.sql`, `multiRoute.sql`, `bulkOrders.sql` and `chat.sql`. `multiRoute.sql` also numbers the routes there are, closes the finished ones and drops the one-route-per-driver index, so **run it once more after the deploy**: a route the old backend made in between has no number yet. **Skips** the opt-in `backfillCancelled.sql`, `clearDriverPasswords.sql`, `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `orderStatuses.sql` and `orderChatType.sql` (new enum values, alone and first: Postgres cannot use one in the transaction that adds it) `→ constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql → multiRoute.sql → bulkOrders.sql → dashboard.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Run it before deploying this backend**, which reads the columns of `proofHistory.sql`, `multiRoute.sql`, `bulkOrders.sql` and `chat.sql` and the table of `dashboard.sql`. `multiRoute.sql` also numbers the routes there are, closes the finished ones and drops the one-route-per-driver index, so **run it once more after the deploy**: a route the old backend made in between has no number yet. **Skips** the opt-in `backfillCancelled.sql`, `clearDriverPasswords.sql`, `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `db:backfillCancelled` | the same applier with `--backfill-cancelled`: everything above, then `backfillCancelled.sql` (gives orders with an old standing customer cancellation the `CANCELLED` status, and takes every cancelled order off its driver's ACTIVE route and `sentStops`). Run it once, **after** this backend is live: an older one fails on every list holding such a row — §4.17 |
@@ -2076,6 +2164,9 @@ src/
   utils/orderNumber.ts      pure: mainNumber (External ID, else ours), hasExternalId, fitsBarcode
   utils/geo.ts              haversineMetres, plottable (fallback only; the engine for anything an operator acts on);
                             arrivalVerdict, the 100 m rule
+  utils/orderBoard.ts       ORDER_BOARDS, boardDay, boardWhere: what overdue, due today, delivered today … mean,
+                            for the dashboard and for the list its numbers open (§4.20)
+  utils/shareRun.ts         shareRun(load): any number of callers share one read, never an old one (§4.20)
   utils/pagination.ts       paginate, buildPageMeta { total, page, pageSize, totalPages }
   utils/httpError.ts        AppError factories; utils/asyncHandler.ts
   schemas/*.schema.ts       every request shape (all .strict())
@@ -2091,6 +2182,7 @@ src/
                             consignments.notify (every push about a driver's jobs; none throws)
   modules/chat/             also chat.order.{routes,service,repository}: the chat inside an order (§4.11)
   modules/alerts/           alerts.rules, alerts.evaluate, alerts.updates (pure) · alerts.checker (the sweep)
+  modules/dashboard/        the numbers in one shared read, and saved card layouts (§4.20)
   modules/clients/clientCode.ts   pure: generated codes for operator quick-create, reserved codes
   modules/routes/           routes.plan (pure: groupByPin, routeProgress, sortPlanOrders, workAhead,
                             departureFor, lateStops, hiddenOrderIds, routeForOldApp, pickupModeFor) ·
@@ -2104,7 +2196,7 @@ src/
   schemas/quote.schema.ts, quoteReports.schema.ts, consignmentNote.schema.ts,
           documents.schema.ts (labelsQuerySchema)
 prisma/
-  schema.prisma             42 models, 16 enums, documented inline
+  schema.prisma             43 models, 16 enums, documented inline
   sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, manual reset_driver_shifts(); no pg_cron jobs
   sql/chat.sql              chat RLS policy, broadcast triggers, chat table lockdown; the columns, shape
                             CHECK and read trigger of order chats
@@ -2143,7 +2235,9 @@ prisma/
                             firstSentAt; numbers the open routes, closes the finished ones, drops the
                             one-active index
   sql/bulkOrders.sql        consignments.importKey; one change signal per statement on consignments and
-                            items, in place of map.sql's one per row; last of the ordinary files
+                            items, in place of map.sql's one per row
+  sql/dashboard.sql         dashboard_layouts, and three partial indexes over delivered orders and FAILED
+                            events (§4.20); additive; last of the ordinary files
   sql/backfillCancelled.sql one-time CANCELLED for old customer cancellations, off their routes; opt-in
                             (`npm run db:backfillCancelled`), after this backend is live
   sql/clearDriverPasswords.sql  empties the unused users."appPasswordEnc"; opt-in
@@ -2157,7 +2251,7 @@ prisma/
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
   seedBuildings.ts          +72 orders at 58 real GTA buildings (BLD-), --clean
 scripts/pdfSpike.ts         label + POD sheet PDF for one order (spike; superseded by §4.15)
-tests/                      82 Vitest files (incl. consignmentNotes.rules, pure, and consignmentNotes,
+tests/                      85 Vitest files (incl. consignmentNotes.rules, pure, and consignmentNotes,
                             which uses the database); helpers/api.ts, factory.ts, files.ts
 ```
 
@@ -2211,7 +2305,7 @@ delivered orders with no proof.
 
 ## 11. Tests
 
-82 Vitest files under `tests/` (the table lists the main ones), run serially against one database (`vitest.config.ts`,
+85 Vitest files under `tests/` (the table lists the main ones), run serially against one database (`vitest.config.ts`,
 `fileParallelism: false`). Cases as Vitest counts them:
 
 | File | Cases | Covers |
@@ -2242,6 +2336,7 @@ delivered orders with no proof.
 | `orderChat` | 46 | the chat inside an order: who may read and write, change of driver, unread, the switch |
 | `alertsRules` · `alertsSweep` · `alertsAccess` · `alertsUpdates` | 43 · 22 · 9 · 10 | the seven rules (pure), the sweep, who may act, today's completions and unread chats |
 | `chat` · `chatAttachments` · `chatRealtime` · `chatRls` | 36 · 18 · 10 · 11 | rules, uploads, broadcasts, topic policies |
+| `dashboard` · `orderBoard` · `shareRun` | 19 · 32 · 8 | the numbers and lists, 304, layouts, who may read; every `board`, and every number against the list it opens; the shared read (pure) |
 | `releaseLetter` | 11 | upload/replace/clear, PDF accepted and POD still image-only, driver reads only its own |
 | `documents` | 22 | label page count = pieces, docket is one sheet, `%PDF-` magic, no-store, operator-only |
 | `auth` | 8 | token and profile handling |
@@ -2288,6 +2383,7 @@ credentials for the user's and break every later Storage upload.
 | Upload a PDF renamed `.png` | 400 (magic bytes) |
 | Upload the same leg twice without the same `Idempotency-Key` | 409 |
 | Driver token on `GET /consignments` | 403 |
+| Driver token on any `/dashboard` route | 403 |
 | Driver token on another driver's order, or on a nonexistent id | 403 (never 404) |
 | Operator token on `POST /users` | 403 |
 | Delete a driver with any consignment or proof | 409 |
@@ -2309,6 +2405,8 @@ credentials for the user's and break every later Storage upload.
 | `GET /labels.pdf` with an unknown id or route | 404 |
 | `GET /labels.pdf` with both `ids` and `routeId`, or neither | 400 |
 | `GET /consignments?pageSize=501`, or 501 orders in one bulk assign | 400 |
+| `GET /consignments?board=` with a word that is not a board | 400 |
+| `PUT /dashboard/layout` with a card twice, a card outside the 12 columns, or more than 30 cards | 400 |
 | `POST /import` with `keys` that are too few, too many or not all different | 400 |
 | `POST /import` with a key that already made an order | 200, that row in `created` with the order it made |
 | `POST /pins-bulk` for an order that has a delivery pin | 200, that id in `skipped` |

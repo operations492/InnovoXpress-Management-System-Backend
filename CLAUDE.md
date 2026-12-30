@@ -64,6 +64,7 @@ Everything below is real and shipped. Nothing here is a plan.
 | Ops Log | Signed, timestamped, append-only internal notes per order (Note, Customer contact, Exception, Cancellation) at `/api/consignments/:id/notes`, operator+ only (drivers 403); resolve / withdraw ("Reinstate") / retract with a reason, nothing else; a standing customer cancellation refuses assignment (409 `CANCELLATION_ON_FILE`) and is skipped by the alerts sweep; it also sets the order `CANCELLED`, and "Reinstate" reopens it; list rows carry an `opsLog` summary and filter by `opsFlag` |
 | Route run | A driver works a Sent route from the app: bulk manual steps (`POST /api/consignments/status-bulk`, no role gate, a driver only for their own orders, partial success); load scan of our piece label / docket / the External ID / an item Reference (`utils/scanMatch.ts`, typed codes recorded `KEYED`); **one** signature + photo picks up every scanned order (`POST /api/consignments/pickup-batch`, `Idempotency-Key` required — each order gets its own proof row, the files are stored once and shared, `batchId` shared); both bulk calls take up to 1,000 orders in one transaction; scan-to-deliver sends `scanCode` / `scanMethod` with the ordinary capture (409 `SCAN_MISMATCH`); `GET /api/consignments/labels.pdf?routeId=` prints a route's labels in sequence (`?ids=` for up to 95 chosen orders); the phone's route has the frozen `line`, `progress.pickedUp`, and per stop `pickupMode`, `sender`, `pieces`, `clientReference`, `itemCodes`. README §4.18 |
 | Excel import | Many orders from one spreadsheet: `POST /api/consignments/import` (operator+, `{ rows, keys? }` strict, 1–`MAX_IMPORT_ROWS` = 200 a request; the console sends 1,000 rows a file in requests of 100), each row an ordinary create body validated one by one (a bad row never 400s the batch), the good ones saved **together** in a fixed number of statements, and one by one only if that block is refused; order numbers follow row order, a duplicate External ID later in the file is caught; partial success (`created[]` / `failed[]` by 0-based row `index`). A row's key is stored (`importKey`), so sending rows again never makes an order twice. Billable distance measured afterwards, one order at a time. `POST /pins-bulk` brings the delivery pins found after creating and never replaces one. The console reads the file (SheetJS), auto-matches columns (`importFields.ts`), takes times and service level per row from optional columns and looks up addresses with TomTom — still no server-side geocoding; an unpinned row is still created. README §4.19 |
+| Dashboard | The console's first page. `GET /api/dashboard` (operator+) answers every number at once; whoever asks during a read shares the next one (`utils/shareRun.ts`), so it is never old and **has no time-based cache, on purpose**; `ETag` / 304. What overdue, due today, delivered today … mean is defined **once**, in `utils/orderBoard.ts`: the dashboard counts with it and `GET /api/consignments?board=…` lists with it, so a number equals the list it opens (`tests/orderBoard.test.ts` compares them all). `GET` / `PUT /api/dashboard/layout` is the caller's own card layout (`dashboard_layouts`, `null` = the console's default). README §4.20 |
 | Reference | One call that fills every console dropdown |
 
 Not built, on purpose: no order delete, no COD or fee columns on an order (pricing lives in rate cards, quotes and invoices),
@@ -217,7 +218,7 @@ routes → controller → service → repository → Prisma
 - Routes wire middleware; controllers only read the request and send the response; services hold every
   rule; repositories hold every query.
 
-**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · drivers · locations · map
+**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · dashboard · drivers · locations · map
 · pod · quotes · reference · documents · routes · routing · serviceLevels · users`.
 
 - **`routing`** owns both Google clients, `routing.google.ts` (ranking, distances) and
@@ -254,8 +255,9 @@ routes → controller → service → repository → Prisma
   test never starts a timer. No existing service calls into it.
 
 Cross-module imports that exist and are tolerated: `locations.service → drivers.repository`,
-`users.service → map.service` (for `nextColorIndex`), `consignments.distance → routing.google` (an
-order's billable distance is measured once, when it is logged),
+`users.service → map.service` (for `nextColorIndex`), `dashboard.service → locations.repository`
+(`findLivePositions`), `consignments.distance → routing.google`
+(an order's billable distance is measured once, when it is logged),
 `documents.service → pod.storage` (the POD report embeds proof files; a second Supabase download
 helper aimed at the same bucket would be worse), `consignments.repository` has its own
 `findDriverById`, `signatureTemplates.service → orderDocs.storage` (template samples live in the order-docs
@@ -272,7 +274,7 @@ consignments.repository` (`lockOrdersTx`, `changeStatusManyTx`). For an order's 
 (`hiddenFromDriver`). `alerts.rules → routes.plan` (`pickupModeFor`, pure). Do not add more.
 
 **Request pipeline** (`src/app.ts`): CORS allowlist from `CORS_ORIGINS` (open in test) → JSON body limit
-1 MB → `GET /health` (runs `SELECT 1`) → the nine routers → `notFound` → `errorHandler`. Every error leaves
+1 MB → `GET /health` (runs `SELECT 1`) → the routers → `notFound` → `errorHandler`. Every error leaves
 as `{ error: { code, message, details? } }`. Zod failures are 400 with `fieldErrors`; multer size limits
 are 413; Prisma unique violations are 409, missing rows 404, FK failures 400; anything unknown is 500 and
 logged.
@@ -478,7 +480,7 @@ logged.
   map.sql → positions.sql → routes.sql`, then the later feature files, ending `invoiceBillTo.sql →
   ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql
   → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql
-  → multiRoute.sql → bulkOrders.sql`
+  → multiRoute.sql → bulkOrders.sql → dashboard.sql`
   (`waitBasis.sql`, `rateCardHours.sql` and `walkIn.sql` are gone; `routeRun.sql` is additive — POD
   `scanCode` / `scanMethod` / `batchId`, `routes.sentLine`). `sharedRateCards.sql` moves each
   card's old `clientId` into `rate_card_clients` once, replaces `financeGuards.sql`'s per-card overlap
@@ -490,7 +492,7 @@ logged.
   GPS trail table `driver_locations` and is **opt-in** the same way: only `npm run db:dropTrail`
   runs it, after the backend that no longer writes the trail is deployed.
   **Run `db:constraints` before deploying this backend** (it reads the columns of `proofHistory.sql`,
-  `multiRoute.sql`, `bulkOrders.sql` and `chat.sql`) and once more after it, to number a route the old backend made in between. **Before
+  `multiRoute.sql`, `bulkOrders.sql` and `chat.sql` and the table of `dashboard.sql`) and once more after it, to number a route the old backend made in between. **Before
   that, Send or cancel every unsent route**: its orders disappear from the phones. Then run
   the opt-in `npm run db:backfillCancelled` once, after it is live. So too `npm run
   db:clearDriverPasswords` (`clearDriverPasswords.sql`: empties the unused `users.appPasswordEnc`), once the

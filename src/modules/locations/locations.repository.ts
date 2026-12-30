@@ -11,6 +11,8 @@ export interface LatestLocationRow {
   speedMps: number | null;
   headingDeg: number | null;
   recordedAt: Date;
+  /** The driver's colour on the maps, an index into the console's palette. */
+  mapColorIndex: number | null;
 }
 
 /**
@@ -33,7 +35,7 @@ export function findLivePositions(cutoff: Date, onShiftOnly = true) {
   return prisma.$queryRaw<LatestLocationRow[]>`
     SELECT
       p."driverId", d.name, p.lat, p.lng, p."accuracyM", p."speedMps",
-      p."headingDeg", p."recordedAt"
+      p."headingDeg", p."recordedAt", d."mapColorIndex"
     FROM driver_positions p
     JOIN drivers d ON d.id = p."driverId"
     WHERE p."recordedAt" >= ${cutoff}

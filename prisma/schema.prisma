@@ -423,6 +423,9 @@ model User {
   invoicesApproved Invoice[] @relation("InvoiceApprovedBy")
   invoicesSent     InvoiceSend[] @relation("InvoiceSentBy")
 
+  /// Their own arrangement of the dashboard; none = the default one.
+  dashboardLayout DashboardLayout?
+
   @@index([role])
   @@map("users")
 }
@@ -584,6 +587,7 @@ model Consignment {
   @@index([createdAt])
   /// The dispatch map bounds itself by delivery deadline, not creation date.
   @@index([deliverBefore])
+  /// Two partial indexes over delivered orders live in dashboard.sql only.
   @@map("consignments")
 }
 
@@ -752,6 +756,7 @@ model TrackingEvent {
 
   @@index([consignmentId, recordedAt])
   @@index([driverId])
+  /// A partial index over failures lives in dashboard.sql only.
   @@map("tracking_events")
 }
 
@@ -2028,4 +2033,24 @@ model ConsignmentNote {
 
   @@index([consignmentId, createdAt])
   @@map("consignment_notes")
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard. The table and its lockdown are created by prisma/sql/dashboard.sql,
+// with three partial indexes on consignments and tracking_events that only live
+// there; this model mirrors it so `prisma db push` never wants to drop the table.
+// ---------------------------------------------------------------------------
+
+/// Which cards one person has on their dashboard, and where. No row = the
+/// default layout, which the console owns.
+model DashboardLayout {
+  userId String @id
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  /// [{ id, x, y, w, h }] on a 12-column grid, checked by dashboard.schema.ts.
+  widgets Json
+
+  updatedAt DateTime @updatedAt
+
+  @@map("dashboard_layouts")
 }

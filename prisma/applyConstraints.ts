@@ -69,6 +69,9 @@ const SQL_FILES = [
   // Orders written in blocks: consignments."importKey", and one change signal per
   // statement on consignments and items. After map.sql, whose old triggers it drops.
   'bulkOrders.sql',
+  // Dashboard: indexes over delivered and failed rows, and each person's saved
+  // card layout; additive only.
+  'dashboard.sql',
   // One-time: gives orders with an old customer cancellation the CANCELLED
   // status. Opt-in (see OPT_IN below): an older backend cannot read that status.
   'backfillCancelled.sql',
