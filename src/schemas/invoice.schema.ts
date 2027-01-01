@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { hourlyRate } from './client.schema.js';
 
 /**
  * Money arrives as a number and is stored as Decimal(12,2). Two decimals is
@@ -239,6 +240,28 @@ export const listInvoicesQuerySchema = z
 
 export const invoiceIdParamSchema = z.object({ id }).strict();
 export const invoiceLineParamSchema = z.object({ id, lineId: id }).strict();
+
+/* Driver shifts billed by the hour. */
+
+const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-10-19');
+
+export const shiftCandidatesQuerySchema = z
+  .object({ clientId: id, from: day.optional(), to: day.optional() })
+  .strict();
+export type ShiftCandidatesQuery = z.infer<typeof shiftCandidatesQuerySchema>;
+
+export const addShiftLinesSchema = z.object({ shiftIds: ids }).strict();
+export type AddShiftLinesInput = z.infer<typeof addShiftLinesSchema>;
+
+/** The service asks for the reason; filling in a rate nobody had set needs none. */
+export const editShiftLineSchema = z
+  .object({
+    billedSeconds: z.number().int().min(0).max(14 * 24 * 3600).optional(),
+    hourlyRate: hourlyRate.optional(),
+    reason: z.string().trim().min(3, 'Say why, in a few words').max(500).optional(),
+  })
+  .strict();
+export type EditShiftLineInput = z.infer<typeof editShiftLineSchema>;
 
 /**
  * Emailing an approved invoice. Up to 50 addresses each in To and Cc: the most

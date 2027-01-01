@@ -17,6 +17,9 @@ import {
   sendInvoiceSchema,
   updateFinanceSettingsSchema,
   updateInvoiceSchema,
+  addShiftLinesSchema,
+  editShiftLineSchema,
+  shiftCandidatesQuerySchema,
 } from '../../schemas/invoice.schema.js';
 import * as controller from './invoices.controller.js';
 
@@ -50,6 +53,13 @@ router.post('/preview', validate(previewInvoiceSchema), controller.preview);
  */
 router.post('/candidates', validate(invoiceCandidatesSchema), controller.candidates);
 router.post('/price-jobs', validate(priceJobsSchema), controller.priceJobs);
+
+/** Ended driver shifts of a customer that no invoice has yet. Before /:id. */
+router.get(
+  '/shift-candidates',
+  validate(shiftCandidatesQuerySchema, 'query'),
+  controller.shiftCandidates,
+);
 
 router.post('/', validate(createInvoiceSchema), controller.create);
 
@@ -137,5 +147,24 @@ router.get(
  * No `/:id/:x` route exists, so nothing above can swallow this path.
  */
 router.post('/:id/use-card-price', validate(invoiceIdParamSchema, 'params'), controller.useCardPrices);
+
+/* ------------------------------------------------------- driver shifts */
+router.post(
+  '/:id/shift-lines',
+  validate(invoiceIdParamSchema, 'params'),
+  validate(addShiftLinesSchema),
+  controller.addShifts,
+);
+router.patch(
+  '/:id/shift-lines/:lineId',
+  validate(invoiceLineParamSchema, 'params'),
+  validate(editShiftLineSchema),
+  controller.editShift,
+);
+router.delete(
+  '/:id/shift-lines/:lineId',
+  validate(invoiceLineParamSchema, 'params'),
+  controller.removeShift,
+);
 
 export default router;

@@ -29,6 +29,7 @@ import quoteRoutes from './modules/quotes/quotes.routes.js';
 import consignmentQuoteRoutes from './modules/quotes/consignmentQuotes.routes.js';
 import quoteReportRoutes from './modules/quotes/quoteReports.routes.js';
 import consignmentNoteRoutes from './modules/consignmentNotes/consignmentNotes.routes.js';
+import customerShiftRoutes from './modules/customerShifts/customerShifts.routes.js';
 
 const app = express();
 
@@ -67,6 +68,7 @@ app.use('/api/consignments/:id/quotes', consignmentQuoteRoutes); // before /api/
 app.use('/api/consignments/:id/chat', orderChatRoutes); // before /api/consignments
 app.use('/api/consignments', consignmentRoutes);
 app.use('/api/drivers', driverRoutes);
+app.use('/api/customer-shifts', customerShiftRoutes);
 app.use('/api/users', userRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/map', mapRoutes);

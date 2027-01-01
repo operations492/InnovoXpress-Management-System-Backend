@@ -56,6 +56,7 @@ export const invoiceListSelect = {
   baseTotal: true,
   serviceTotal: true,
   levyTotal: true,
+  shiftTotal: true,
   taxTotal: true,
   grandTotal: true,
   // Invoice-level discount (% off the total after tax) and the money it took
@@ -91,7 +92,7 @@ export const invoiceListSelect = {
   },
   createdBy: { select: { id: true, email: true } },
   approvedBy: { select: { id: true, email: true } },
-  _count: { select: { lines: true } },
+  _count: { select: { lines: true, shiftLines: true } },
 } satisfies Prisma.InvoiceSelect;
 
 const lineSelect = {
@@ -199,9 +200,51 @@ const lineSelect = {
   },
 } satisfies Prisma.InvoiceLineSelect;
 
+/** Who allowed a shift, and whether anything was wrong with it. */
+export const shiftBackgroundSelect = {
+  origin: true,
+  approvedByName: true,
+  startTappedAt: true,
+  endTappedAt: true,
+  correctedAt: true,
+  correctedByName: true,
+  correctReason: true,
+  issueAt: true,
+  issueFrom: true,
+  issueText: true,
+  issueResolvedAt: true,
+  issueResolvedByName: true,
+  issueResolution: true,
+} satisfies Prisma.CustomerShiftSelect;
+
+const shiftLineSelect = {
+  id: true,
+  shiftId: true,
+  driverName: true,
+  startedAt: true,
+  endedAt: true,
+  startLat: true,
+  startLng: true,
+  endLat: true,
+  endLng: true,
+  workedSeconds: true,
+  breakSeconds: true,
+  billedSeconds: true,
+  hourlyRate: true,
+  amount: true,
+  taxPct: true,
+  taxAmount: true,
+  grandTotal: true,
+  editedAt: true,
+  editedByName: true,
+  editReason: true,
+  shift: { select: { driverId: true, ...shiftBackgroundSelect } },
+} satisfies Prisma.InvoiceShiftLineSelect;
+
 export const invoiceDetailSelect = {
   ...invoiceListSelect,
   lines: { orderBy: { createdAt: 'asc' }, select: lineSelect },
+  shiftLines: { orderBy: [{ startedAt: 'asc' }, { id: 'asc' }], select: shiftLineSelect },
   sends: {
     orderBy: { sentAt: 'desc' },
     select: {
@@ -252,6 +295,23 @@ export function updateInvoice(id: string, data: Prisma.InvoiceUpdateInput) {
 }
 
 /**
+ * False when a shift without a rate is on it. Under the same lock that adding a shift
+ * takes, so one that is added at this moment is either seen here or refused there.
+ */
+export function approveInvoice(id: string, actorId: string): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM invoices WHERE "id" = ${id} FOR UPDATE`;
+    if (await tx.invoiceShiftLine.count({ where: { invoiceId: id, hourlyRate: null } })) return false;
+    await tx.invoice.update({
+      where: { id },
+      data: { status: 'APPROVED', approvedBy: { connect: { id: actorId } }, approvedAt: new Date() },
+      select: { id: true },
+    });
+    return true;
+  });
+}
+
+/**
  * Save a header change that moves the headline total (the discount) and
  * recompute the totals in the same transaction, so `discountPct`,
  * `discountAmount` and `grandTotal` always commit together.
@@ -263,8 +323,31 @@ export function updateInvoiceAndRefreshTotals(id: string, data: Prisma.InvoiceUp
   });
 }
 
-export function deleteInvoice(id: string) {
-  return prisma.invoice.delete({ where: { id }, select: { id: true } });
+/**
+ * The jobs and shifts on it go back to "not billed". `released` writes that into each
+ * shift's own history, in the same transaction. False when it was approved meanwhile.
+ */
+export function deleteInvoice(
+  id: string,
+  released: (line: {
+    shiftId: string;
+    billedSeconds: number;
+    hourlyRate: Prisma.Decimal | null;
+    amount: Prisma.Decimal;
+  }) => Prisma.CustomerShiftEventCreateManyInput,
+): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    const [invoice] = await tx.$queryRaw<Array<{ status: string }>>`
+      SELECT "status"::text AS "status" FROM invoices WHERE "id" = ${id} FOR UPDATE`;
+    if (invoice?.status === 'APPROVED') return false;
+    const shifts = await tx.invoiceShiftLine.findMany({
+      where: { invoiceId: id },
+      select: { shiftId: true, billedSeconds: true, hourlyRate: true, amount: true },
+    });
+    if (shifts.length > 0) await tx.customerShiftEvent.createMany({ data: shifts.map(released) });
+    await tx.invoice.delete({ where: { id }, select: { id: true } });
+    return true;
+  });
 }
 
 /** One email of an invoice, written only after the mail server accepted it. */
@@ -445,7 +528,13 @@ export async function refreshTotals(
   // base / service / levy / tax totals) stay at full price, and only the
   // headline grand total is reduced. `grandTotal + discountAmount` is the
   // sum of the lines again.
-  const linesTotal = Number(sum._sum.grandTotal ?? 0);
+  const shifts = await tx.invoiceShiftLine.aggregate({
+    where: { invoiceId },
+    _sum: { amount: true, taxAmount: true, grandTotal: true },
+  });
+  const plus = (a: Prisma.Decimal | null, b: Prisma.Decimal | null) =>
+    new Prisma.Decimal(a ?? 0).plus(b ?? 0);
+  const linesTotal = Number(plus(sum._sum.grandTotal, shifts._sum.grandTotal));
   const d = applyDiscount(linesTotal, Number(head?.discountPct ?? 0));
 
   return tx.invoice.update({
@@ -454,7 +543,8 @@ export async function refreshTotals(
       baseTotal: sum._sum.baseAmount ?? 0,
       serviceTotal: sum._sum.serviceAmount ?? 0,
       levyTotal: sum._sum.levyAmount ?? 0,
-      taxTotal: sum._sum.taxAmount ?? 0,
+      shiftTotal: shifts._sum.amount ?? 0,
+      taxTotal: plus(sum._sum.taxAmount, shifts._sum.taxAmount),
       grandTotal: d.total,
       discountAmount: d.discountAmount,
     },

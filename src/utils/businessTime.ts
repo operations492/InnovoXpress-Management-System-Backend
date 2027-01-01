@@ -96,6 +96,23 @@ export const startOfBusinessDay = (day: string) => businessTimeToMoment(day, 0, 
 /** The last moment of a business day, so "to the 7th" includes all of the 7th. */
 export const endOfBusinessDay = (day: string) => businessTimeToMoment(day, 23, 59, 59, 999);
 
+/* ------------------------------------------- the exact time, for people */
+
+const two = (n: number) => String(n).padStart(2, '0');
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** `9:02:13 AM` */
+export function clock(at: Date): string {
+  const { hour, minute, second } = zonedParts(at);
+  return `${hour % 12 || 12}:${two(minute)}:${two(second)} ${hour >= 12 ? 'PM' : 'AM'}`;
+}
+
+/** `Jan 4, 9:02:13 AM` */
+export function dayClock(at: Date): string {
+  const { month, day } = zonedParts(at);
+  return `${MONTHS[month - 1]} ${day}, ${clock(at)}`;
+}
+
 /* ------------------------------------------------------- calendar days */
 
 /** A calendar day as stored: midnight UTC of "YYYY-MM-DD". */

@@ -1,8 +1,9 @@
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { getValidatedQuery } from '../../middleware/validate.js';
 import { AppError } from '../../utils/httpError.js';
-import type { ListInvoicesQuery } from '../../schemas/invoice.schema.js';
+import type { ListInvoicesQuery, ShiftCandidatesQuery } from '../../schemas/invoice.schema.js';
 import * as service from './invoices.service.js';
+import * as shifts from './invoices.shifts.service.js';
 import * as pdf from './invoices.pdf.js';
 import { sendInvoice } from './invoices.send.js';
 
@@ -55,7 +56,7 @@ export const update = asyncHandler(async (req, res) => {
 });
 
 export const remove = asyncHandler(async (req, res) => {
-  await service.deleteInvoice(req.params.id as string);
+  await service.deleteInvoice(req.params.id as string, actor(req));
   res.status(204).end();
 });
 
@@ -182,4 +183,28 @@ export const print = asyncHandler(async (req, res) => {
       'Cache-Control': 'no-store',
     })
     .send(doc.body);
+});
+
+/* Driver shifts billed by the hour. */
+
+export const shiftCandidates = asyncHandler(async (req, res) => {
+  res.status(200).json(await shifts.listShiftsToBill(getValidatedQuery<ShiftCandidatesQuery>(req)));
+});
+
+export const addShifts = asyncHandler(async (req, res) => {
+  res.status(200).json(await shifts.addShifts(req.params.id as string, req.body, actor(req)));
+});
+
+export const editShift = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(
+      await shifts.editShift(req.params.id as string, req.params.lineId as string, req.body, actor(req)),
+    );
+});
+
+export const removeShift = asyncHandler(async (req, res) => {
+  res
+    .status(200)
+    .json(await shifts.removeShift(req.params.id as string, req.params.lineId as string, actor(req)));
 });
