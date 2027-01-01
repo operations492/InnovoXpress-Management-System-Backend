@@ -581,6 +581,9 @@ async function main() {
   await prisma.quote.deleteMany();
   await prisma.consignment.deleteMany();
   await prisma.orderCounter.deleteMany();
+  // Shifts hold on to their driver and client (Restrict).
+  await prisma.invoiceShiftLine.deleteMany();
+  await prisma.customerShift.deleteMany();
   await prisma.user.deleteMany();
   await prisma.driver.deleteMany();
   await prisma.client.deleteMany();

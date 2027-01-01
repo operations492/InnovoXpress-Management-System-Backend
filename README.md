@@ -86,7 +86,7 @@ routes → controller → service → repository → Prisma
 
 `grep -r "config/prisma" backend/src/modules/*/*.service.ts` must print nothing.
 
-**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · dashboard · documents · drivers
+**Modules** (`src/modules/`): `alerts · auth · chat · clients · consignmentNotes · consignments · customerShifts · dashboard · documents · drivers
 · locations · map · pod · quotes · reference · routes · routing · serviceLevels · users`. `locations` has no routes
 file; `drivers.routes.ts` mounts its handlers. `pod` is mounted under `/api/consignments/:id/pod` with `mergeParams`. `routing` owns the
 Google Routes client (`routing.google.ts`); `routes` imports that client for geometry. `quotes` has three
@@ -126,7 +126,7 @@ for a quoted job).
 3. `GET /health` → runs `SELECT 1`, returns `{ status: "ok" }`.
 4. Routers: `/api/auth`, `/api/reference`, `/api/clients`, `/api/service-levels`, `/api/quotes`,
    `/api/quote-reports`, `/api/consignments/:id/quotes` and `/api/consignments/:id/chat` (**before** `/api/consignments`), `/api/consignments`,
-   `/api/drivers`, `/api/users`, `/api/chat`, `/api/map`, `/api/dashboard`, `/api/routes`.
+   `/api/drivers`, `/api/customer-shifts`, `/api/users`, `/api/chat`, `/api/map`, `/api/dashboard`, `/api/routes`.
 5. `notFound` → 404 `Route not found: METHOD /path`.
 6. `errorHandler` → every error leaves as `{ error: { code, message, details? } }`.
 
@@ -1041,7 +1041,7 @@ the client is ever given. The stored address is no longer copied into a consignm
 | GET | `/:id` | admin | | 404 if unknown |
 | POST | `/` | admin | `{ name (1–120), code (2–6 alphanumeric), address? }` | 201; name and code unique case-insensitively → 409; the code is upper-cased |
 | PATCH | `/:id` | admin | `{ name?, code?, active?, address? }` (at least one) | **409 on a code change once the client has orders** |
-| DELETE | `/:id` | admin | | 204; **409 if any order references it** ("deactivate it instead") |
+| DELETE | `/:id` | admin | | 204; **409 if any order or customer shift references it** ("deactivate it instead") |
 
 DTO: `{ id, name, code, active, address, usageCount, createdAt, updatedAt }`. `usageCount` is the
 number of consignments referencing the client; the console offers Delete only at zero.
@@ -1757,6 +1757,109 @@ Alerts card shows the alerts the console has loaded already ("Operator alerts").
 
 ---
 
+### 4.21 Customer shifts — `/customer-shifts`
+
+A driver works a whole shift at a customer who pays **by the hour** (Dynacare), and the customer is invoiced for the
+hours, not for orders. Any customer can be one: an admin ticks **Bill by driver hours** (`clients.billByHours`) and
+types the hourly rate (`clients.shiftHourlyRate`, at most 2 decimals) under Finance → Clients. No name is in the code.
+
+**This is not `drivers.onShift`.** That only says "signed in on the phone", closes and opens by itself, and is neither
+read for a rule nor written here. Module `src/modules/customerShifts/`, SQL `prisma/sql/customerShifts.sql`.
+
+```
+Way A, dispatch asks:   ASKED   ──driver accepts────► READY ──start──► RUNNING ──end──► ENDED ──► on an invoice
+Way B, driver asks:     WAITING ──operator approves──^
+Closed, never billed:   DECLINED · REFUSED · CANCELLED · EXPIRED
+```
+
+**Operators and admins** (`requireMinRole('operator')`). Every move answers `{ data: shift, outcome }`.
+
+| Method | Path | Body / query | Notes |
+|---|---|---|---|
+| GET | `/live` | — | Everything open, in one answer: `{ now, shifts[], updates[], toBill }`. Also closes what ran out of time |
+| GET | `/` | `state=ended\|closed`, `billed=yes\|no`, `clientId`, `driverId`, `from`, `to` (business days), `q`, `cursor`, `limit` (≤ 100) | `{ data, nextCursor }`, newest first |
+| GET | `/customers` | — | `[{ id, name }]` billed by the hour, without a rate (`/clients` is admin-only) |
+| GET | `/:id` | — | The shift with its history. `invoice`, and the rate and amount in the history, for an admin only |
+| POST | `/ask` | `{ clientId, driverId, plannedStartAt?, note? }` | Way A. At most 14 days ahead |
+| POST | `/manual` | `{ clientId, driverId, startedAt, endedAt?, breakSeconds?, reason }` | A whole shift by hand, or one that runs now |
+| POST | `/:id/approve` · `/:id/refuse` | — · `{ reason }` | Way B |
+| POST | `/:id/remind` | — | Another push to a driver who was asked or may start; once a minute at most |
+| POST | `/:id/start` · `/:id/end` | `{ at?, reason }` · `{ at?, breakSeconds?, reason, version? }` | By hand; no `at` means now |
+| POST | `/:id/correct` | `{ startedAt?, endedAt?, breakSeconds?, reason, version? }` | The phone's own times stay (`startTappedAt`, `endTappedAt`) |
+| POST | `/:id/reopen` | `{ reason }` | Ended too early: it runs on from its own start |
+| POST | `/:id/cancel` | `{ reason? }` | The reason is required once it was started |
+| POST | `/:id/resolve-issue` | `{ resolution?, version? }` | The driver reads the answer |
+
+**The driver's own** (`requireDriver`; a missing shift and somebody else's are both 403).
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| GET | `/mine` | — | `{ now, customers[], current \| null, recent[] }` (two weeks after a shift is over). Never a rate |
+| POST | `/mine` | `{ clientId, note? }` | Way B. Pressed twice: the same request, `alreadyDone` |
+| POST | `/mine/:id/accept` · `/decline` · `/withdraw` | — · `{ reason? }` · `{ reason? }` | |
+| POST | `/mine/:id/start` · `/end` | `{ occurredAt?, fix? }` | `occurredAt`: when it was pressed. `fix`: where |
+| POST | `/mine/:id/report` | `{ text }` | "I forgot to end, I left at 5". Dispatch has to settle it |
+
+**Rules** (`customerShifts.rules.ts`, pure: no database, no clock of its own).
+
+- **Exact to the second, never rounded.** Times are stored as whole seconds; only money is rounded, once, to the cent
+  (`utils/shiftMoney.ts`: seconds × rate ÷ 3600 in whole numbers, no floating point).
+- **No start before permission.** The driver must have accepted, or been approved. The permission runs out 12 hours after
+  the later of that moment and the agreed start. `EXPIRED` is written when somebody looks (`/live`) or the driver gets a
+  new shift; no timer.
+- **One open shift per driver** (partial unique index, 409 `OPEN_SHIFT`), and **worked times of one driver never overlap**
+  (EXCLUDE, 409 `SHIFT_OVERLAP`). Touching ones are fine.
+- **Two people at once:** each write names the `version` it was decided on, so the first counts and the other gets a 409
+  `SHIFT_CHANGED` that says who did what and when. An end, a correction and an answer to a problem also send the `version`
+  the operator was looking at, so a window left open never overwrites what a colleague changed meanwhile.
+- **A tap from a phone without signal** counts from when it was pressed, as elsewhere (`utils/lateTap.ts`). Sent again it
+  is `alreadyDone`. One that no longer fits, because dispatch typed the time or the time is taken, is
+  `keptAsHistory`: the times stay, and a problem is raised when the two differ by a minute or more. Never an error the
+  phone's queue could stick on.
+- **Where it started and ended:** the tap's `fix`, else the live row in `driver_positions` when it is from about that
+  moment (`POSITION_LIVE_SECONDS`), else nothing ("Location not recorded"). Never a guess.
+- **A deactivated driver** cannot be asked, ask, accept, be approved or start, but can end what runs. A Start pressed a
+  minute or more earlier, without signal, is kept as history with a problem, so dispatch can add those hours.
+- **Never ended by itself:** a guess would be billed. The console warns after 12 hours.
+- **On an invoice** a shift cannot be corrected, reopened or cancelled (409 `SHIFT_ON_INVOICE`): the admin changes the
+  billed hours there.
+- Ordinary orders are untouched by a shift: the driver can be given work during one.
+- Every step is a row in `customer_shift_events`, append-only by trigger: who, when, why, and the times before and after.
+
+**Pushes** (`customerShifts.notify.ts`): one per operator action, after it is saved and never waited for, channel `jobs`,
+data `{ kind: 'customer-shift', shiftId, news }`. None for what the driver did himself. An app older than 1.3.0 opens Tasks.
+
+**Invoicing** (admin, `invoices.shifts.*`). `GET /invoices/shift-candidates?clientId&from&to` lists the ended shifts that
+are on no invoice; `POST /invoices/:id/shift-lines { shiftIds }` adds them and `DELETE …/:lineId` takes one off (both only
+while `OPEN`); `PATCH …/:lineId { billedSeconds?, hourlyRate?, reason? }` until `APPROVED`. The reason may be left out only
+when filling in a missing rate. All answer the whole invoice.
+
+- (end − start − break) × rate + the invoice's tax. No fuel levy. Driver, times, places and rate are **copied** to
+  `invoice_shift_lines`, so a later change of rate never moves an invoice.
+- A table of its own, because an `invoice_lines` row must have an order. `shiftId` is unique: a shift is billed once.
+  A deleted invoice or line frees it (`customer_shifts."onInvoice"` is kept by a trigger, never by hand).
+- `invoices."shiftTotal"` is part of the total before the discount; `refreshTotals` is still the only writer of totals. An
+  invoice may hold shifts, orders or both. Without a rate it cannot be approved.
+- The PDF prints a "Driver shifts" table: driver, day, start and end with seconds and latitude / longitude, hours, rate,
+  amount, tax. Not who approved it, and no problems or corrections.
+
+**Why it stays fast** (measured on a laptop with 100,000 shifts and 400,000 history lines: every read and write has a
+median of 1 to 14 ms; 200 consoles asking at the same moment took 6 ms in all).
+
+- **One change is one statement**: update, history line and the answer together, no transaction held open and no lock
+  while deciding (`saveMove`). When somebody was faster, it reads again and decides again.
+- **Reads meet a partial index** that holds only open shifts, or only what can still be billed, so the history can grow.
+- **`/live` is one shared read** for everyone who asks at the same moment (`utils/shareRun.ts`, §4.20), and no cache.
+- **Realtime says only which shifts to read again**: `shifts.changed` `{ id, op, ids }` on `ops:alerts`, one per
+  statement. The console polls every 60 s underneath, the phone every 45 s.
+- The alerts sweep knows nothing of shifts: its own tables and rules are as before.
+
+**Deploy.** `npm run db:constraints` before this backend (it reads the new columns of `clients` and `invoices`), then the
+console, then app 1.3.0. An older backend works on the new database. **Once a shift is on an invoice do not go back to one**:
+its `refreshTotals` would drop the shifts from the total at the next edit.
+
+---
+
 ## 5. Data model
 
 `prisma/schema.prisma` (Prisma 7, driver adapter). Table names are the `@@map` values.
@@ -1782,6 +1885,9 @@ Alerts card shows the alerts the console has loaded already ("Operator alerts").
 | `quotes` | one saved quote version (`quotes.sql`, §4.16) | `ref` `Q-000123` + `version` unique; one `isCurrent` per ref and per order (partial unique indexes); `consignmentId` null for a quick quote; snapshots of client, level, addresses, card values and final values, totals (`total` after `discountPct` / `discountAmount`, `discounts.sql`), `match`/`matchReason`, `inputsKey`, `calcHash`, creator name + email |
 | `quote_services` · `quote_changes` | a quote's services; its changed values | changes: `(quoteId, field)` unique, `reason` ≥ 3 characters, `automatic` for NO_MATCH values |
 | `price_log` | immutable price history | no FKs; events `QUOTE_SAVED` \| `VALUE_CHANGED` \| `LINE_SOURCE_SWITCHED`; a trigger refuses UPDATE, DELETE and TRUNCATE |
+| `customer_shifts` | a whole shift of a driver at a customer billed by the hour (`customerShifts.sql`, §4.21) | `status` + `origin` text under CHECKs; `startedAt`/`endedAt` are billed, `startTappedAt`/`endTappedAt` what the phone said; start and end coordinates; `breakSeconds`; `version`; `onInvoice` kept by a trigger; one open per driver (partial unique), no overlap per driver (EXCLUDE); `clientId`/`driverId` FK **Restrict** |
+| `customer_shift_events` | its history | append-only by trigger; `actorName` and `actorRole` copied; `before`/`after` jsonb; FK Cascade |
+| `invoice_shift_lines` | a shift on an invoice | `shiftId` unique (FK **Restrict**), `invoiceId` FK Cascade; driver, times and places copied; `workedSeconds`, `billedSeconds`, `hourlyRate` nullable, `amount`, tax; sums into `invoices."shiftTotal"` |
 | `dashboard_layouts` | one person's arrangement of the dashboard (`dashboard.sql`, §4.20) | PK `userId` (FK → `users`, **Cascade**); `widgets` jsonb `[{ id, x, y, w, h }]`; no row = the console's default |
 
 Enums: `ConsignmentStatus` (10), `PodLeg` PICKUP \| DELIVERY, `Priority` NORMAL \| HIGH \| LOW,
@@ -1828,7 +1934,7 @@ topic:
 `is_ops_user()` is `SECURITY DEFINER`, reads `public.users` by `auth.uid()` (not the JWT claim, which is
 stale until refresh), and is revoked from PUBLIC. There are no INSERT policies: only triggers publish.
 
-### Realtime triggers (`chat.sql`, `bulkOrders.sql`, `consignmentNotes.sql`, `positions.sql`, `alerts.sql`)
+### Realtime triggers (`chat.sql`, `bulkOrders.sql`, `consignmentNotes.sql`, `positions.sql`, `alerts.sql`, `customerShifts.sql`)
 
 | Trigger | On | Publishes |
 |---|---|---|
@@ -1839,6 +1945,7 @@ stale until refresh), and is revoked from PUBLIC. There are no INSERT policies: 
 | `map_items_ins_stmt`, `…_upd_stmt`, `…_del_stmt` | `items`, once per statement | the same, `op: 'upsert'`, with the ids of the orders the items are on |
 | `consignment_notes_changed` | `consignment_notes` (§4.17) | `map.task.changed` `{ id: consignmentId, op: 'upsert' }` on `dispatch:tasks` |
 | `driver_position_changed` | INSERT/UPDATE `driver_positions` | `driver.position` `{ driverId, name, colorIndex, lat, lng, accuracyM, speedMps, headingDeg, recordedAt }` on `dispatch:drivers`; silent for inactive or off-shift drivers |
+| `customer_shifts_broadcast_ins`, `…_upd` | `customer_shifts`, once per statement | `shifts.changed` `{ id, op, ids }` on `ops:alerts`; an update only when `version` moved |
 
 Why the shapes differ: Realtime computes channel authorization **when a socket joins and caches it for
 the socket's life**, so nobody can be promptly revoked from a shared topic. `dispatch:tasks` therefore
@@ -2051,6 +2158,8 @@ Pricing a job costs a paid Google Routes lookup, so the console never prices a w
   36 min x $10.00/min = $360.00" — and name the job's customer, never the card's (Generic has none).
   Price-row detail strings are unchanged: the PDF parses them.
 
+**Driver shifts** of a customer billed by the hour are on the same invoices, in `invoice_shift_lines`: §4.21.
+
 ### Time zone — one variable, read everywhere
 
 The database stores **moments** (UTC). Every rule that cares about a *time of day* or a *calendar
@@ -2136,7 +2245,7 @@ switches stay off until the phones are updated.
 | `build` / `start` | `tsc` → `node dist/server.js` |
 | `postinstall`, `prisma:generate` | `prisma generate` |
 | `db:push` | `prisma db push` — the only schema-apply mechanism; **there is no `prisma/migrations` directory** |
-| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `orderStatuses.sql` and `orderChatType.sql` (new enum values, alone and first: Postgres cannot use one in the transaction that adds it) `→ constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql → multiRoute.sql → bulkOrders.sql → dashboard.sql → inHouseDrivers.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Run it before deploying this backend**, which reads the columns of `proofHistory.sql`, `multiRoute.sql`, `bulkOrders.sql`, `chat.sql` and `inHouseDrivers.sql` and the table of `dashboard.sql`. `multiRoute.sql` also numbers the routes there are, closes the finished ones and drops the one-route-per-driver index, so **run it once more after the deploy**: a route the old backend made in between has no number yet. **For this release do not run `db:push` first**: `inHouseDrivers.sql` marks who has the default password today only in the run that adds `users."defaultPassword"`. **Skips** the opt-in `backfillCancelled.sql`, `clearDriverPasswords.sql`, `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
+| `db:constraints` (and the identical `db:chat`, `db:map`, `db:positions`, `db:routes`) | `tsx prisma/applyConstraints.ts` — applies `orderStatuses.sql` and `orderChatType.sql` (new enum values, alone and first: Postgres cannot use one in the transaction that adds it) `→ constraints.sql → chat.sql → map.sql → positions.sql → routes.sql`, then the later feature files ending `… → invoiceBillTo.sql → ratingV2.sql → ratingV3.sql → quotes.sql → invoiceLineChoices.sql → sharedRateCards.sql → alerts.sql → discounts.sql → routeDispatch.sql → routeLine.sql → consignmentNotes.sql → routeRun.sql → proofHistory.sql → multiRoute.sql → bulkOrders.sql → dashboard.sql → inHouseDrivers.sql → customerShifts.sql`, in that order, idempotently, over `pg` (`walkIn.sql` is gone). **Run it before deploying this backend**, which reads the columns of `proofHistory.sql`, `multiRoute.sql`, `bulkOrders.sql`, `chat.sql`, `inHouseDrivers.sql` and `customerShifts.sql` and the table of `dashboard.sql`. `multiRoute.sql` also numbers the routes there are, closes the finished ones and drops the one-route-per-driver index, so **run it once more after the deploy**: a route the old backend made in between has no number yet. **For this release do not run `db:push` first**: `inHouseDrivers.sql` marks who has the default password today only in the run that adds `users."defaultPassword"`. **Skips** the opt-in `backfillCancelled.sql`, `clearDriverPasswords.sql`, `removeWalkIn.sql` and `dropDriverLocations.sql`. `sharedRateCards.sql` needs `btree_gist` (from `financeGuards.sql`) and the `invoice_lines` table; it also seeds the Generic card, so re-run it after anything that TRUNCATEs `rate_cards` (row triggers do not fire on TRUNCATE) |
 | `db:removeWalkIn` | the same applier with `--remove-walk-in`: everything above, then `removeWalkIn.sql` (drops `consignments."customerName"`). Run only once the backend that no longer uses the column is live — §4.12 |
 | `db:dropTrail` | the same applier with `--drop-trail`: everything above, then `dropDriverLocations.sql` (drops the GPS trail table `driver_locations`). Run only once the backend that no longer writes the trail is live — §4.7 |
 | `db:backfillCancelled` | the same applier with `--backfill-cancelled`: everything above, then `backfillCancelled.sql` (gives orders with an old standing customer cancellation the `CANCELLED` status, and takes every cancelled order off its driver's ACTIVE route and `sentStops`). Run it once, **after** this backend is live: an older one fails on every list holding such a row — §4.17 |
@@ -2192,6 +2301,8 @@ src/
   utils/orderBoard.ts       ORDER_BOARDS, boardDay, boardWhere: what overdue, due today, delivered today … mean,
                             for the dashboard and for the list its numbers open (§4.20)
   utils/shareRun.ts         shareRun(load): any number of callers share one read, never an old one (§4.20)
+  utils/shiftMoney.ts       pure: wholeSecond, secondsBetween, shiftAmount (seconds × rate to the cent) — §4.21
+  utils/sqlState.ts         hasSqlState(err, '23505'): which database rule refused a write
   utils/pagination.ts       paginate, buildPageMeta { total, page, pageSize, totalPages }
   utils/httpError.ts        AppError factories; utils/asyncHandler.ts
   schemas/*.schema.ts       every request shape (all .strict())
@@ -2208,6 +2319,9 @@ src/
   modules/chat/             also chat.order.{routes,service,repository}: the chat inside an order (§4.11)
   modules/alerts/           alerts.rules, alerts.evaluate, alerts.updates (pure) · alerts.checker (the sweep)
   modules/dashboard/        the numbers in one shared read, and saved card layouts (§4.20)
+  modules/customerShifts/   customerShifts.rules (pure: every move, and what a late tap means) · service ·
+                            repository (one statement per change) · dto · notify (pushes) — §4.21;
+                            the invoice side is modules/invoices/invoices.shifts.{service,repository,dto}
   modules/clients/clientCode.ts   pure: generated codes for operator quick-create, reserved codes
   modules/routes/           routes.plan (pure: groupByPin, routeProgress, sortPlanOrders, workAhead,
                             departureFor, lateStops, hiddenOrderIds, routeForOldApp, pickupModeFor) ·
@@ -2221,7 +2335,7 @@ src/
   schemas/quote.schema.ts, quoteReports.schema.ts, consignmentNote.schema.ts,
           documents.schema.ts (labelsQuerySchema)
 prisma/
-  schema.prisma             43 models, 16 enums, documented inline
+  schema.prisma             46 models, 16 enums, documented inline
   sql/constraints.sql       CHECKs, RLS lockdown, REVOKEs, manual reset_driver_shifts(); no pg_cron jobs
   sql/chat.sql              chat RLS policy, broadcast triggers, chat table lockdown; the columns, shape
                             CHECK and read trigger of order chats
@@ -2264,7 +2378,10 @@ prisma/
   sql/dashboard.sql         dashboard_layouts, and three partial indexes over delivered orders and FAILED
                             events (§4.20); additive
   sql/inHouseDrivers.sql    drivers.inHouse and users.defaultPassword (§4.13); the run that adds the second
-                            marks the logins that have the default password today; last of the ordinary files
+                            marks the logins that have the default password today
+  sql/customerShifts.sql    customer_shifts, customer_shift_events, invoice_shift_lines, clients.billByHours and
+                            shiftHourlyRate, invoices.shiftTotal, the shifts.changed signal (§4.21); additive;
+                            last of the ordinary files
   sql/backfillCancelled.sql one-time CANCELLED for old customer cancellations, off their routes; opt-in
                             (`npm run db:backfillCancelled`), after this backend is live
   sql/clearDriverPasswords.sql  empties the unused users."appPasswordEnc"; opt-in
@@ -2278,7 +2395,7 @@ prisma/
   seedGta.ts                +200 unassigned Mississauga deliveries (GTA-), --clean
   seedBuildings.ts          +72 orders at 58 real GTA buildings (BLD-), --clean
 scripts/pdfSpike.ts         label + POD sheet PDF for one order (spike; superseded by §4.15)
-tests/                      85 Vitest files (incl. consignmentNotes.rules, pure, and consignmentNotes,
+tests/                      90 Vitest files (incl. consignmentNotes.rules, pure, and consignmentNotes,
                             which uses the database); helpers/api.ts, factory.ts, files.ts
 ```
 
@@ -2332,7 +2449,7 @@ delivered orders with no proof.
 
 ## 11. Tests
 
-85 Vitest files under `tests/` (the table lists the main ones), run serially against one database (`vitest.config.ts`,
+90 Vitest files under `tests/` (the table lists the main ones), run serially against one database (`vitest.config.ts`,
 `fileParallelism: false`). Cases as Vitest counts them:
 
 | File | Cases | Covers |
@@ -2367,6 +2484,7 @@ delivered orders with no proof.
 | `chat` · `chatAttachments` · `chatRealtime` · `chatRls` | 36 · 18 · 10 · 11 | rules, uploads, broadcasts, topic policies |
 | `dashboard` · `orderBoard` · `shareRun` | 19 · 32 · 8 | the numbers and lists, 304, layouts, who may read; every `board`, and every number against the list it opens; the shared read (pure) |
 | `releaseLetter` | 11 | upload/replace/clear, PDF accepted and POD still image-only, driver reads only its own |
+| `customerShifts.rules` · `customerShifts` · `customerShiftInvoices` | 58 · 60 · 26 | shifts at a customer: the rules (pure); who may do what, two people at once, taps sent later, overlaps, pushes; on an invoice: exact seconds to the cent, billed once, totals, approving |
 | `documents` | 22 | label page count = pieces, docket is one sheet, `%PDF-` magic, no-store, operator-only |
 | `auth` | 8 | token and profile handling |
 | `quoteEngine` · `quoteRules` | 37 · 21 | pure: quote and quoted-job formulas, card parity, source switching; precision, required reasons, hashes, changed-since-quote |
@@ -2425,6 +2543,13 @@ credentials for the user's and break every later Storage upload.
 | `DELETE /routes/driver/:driverId` | 404 — a route is cancelled by its own id |
 | Send a route that is not ACTIVE | 409 |
 | Remove a route's only stop, or with a stale `version` | 409 |
+| Two operators approve a shift at once, or the driver accepts one that was just cancelled | the second: 409 `SHIFT_CHANGED`, saying who was first |
+| Driver starts a shift nobody approved | 409 `NOT_APPROVED` |
+| Driver sends a Start or End again | 200 `alreadyDone` |
+| Driver sends one that no longer fits | 200 `keptAsHistory`, and dispatch is told |
+| A second open shift for a driver, or one over another's hours | 409 `OPEN_SHIFT` · `SHIFT_OVERLAP` |
+| Correct, reopen or cancel a shift that is on an invoice | 409 `SHIFT_ON_INVOICE` |
+| Approve an invoice with a shift that has no hourly rate | 400 |
 | Operator token on `GET /routes/mine` or `/routes/me` | 403 |
 | Operator token on `GET /routes/me` | 403 |
 | Capture proof with a `scanCode` that is not that order's | 409 `SCAN_MISMATCH` (before any upload) |

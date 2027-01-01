@@ -16,7 +16,7 @@ import { invoicePdf } from './invoices.pdf.js';
  * The rules, in the order they are checked:
  *  1. Approved & Locked only — a customer should only ever receive numbers
  *     that can no longer change underneath them.
- *  2. At least one consignment — an invoice for nothing is not worth sending.
+ *  2. At least one consignment or driver shift — an invoice for nothing is not worth sending.
  *  3. Email configured on the server — otherwise a 503 that says so, rather
  *     than a generic failure.
  * Every successful send is recorded (to, cc, by whom, when). Re-sending is
@@ -56,7 +56,7 @@ export async function sendInvoice(id: string, input: SendInvoiceInput, actorId: 
       `Invoice ${inv.number} must be approved and locked before it is sent, so the customer only ever receives final numbers.`,
     );
   }
-  if (!inv.lines || inv.lines.length === 0) {
+  if (!inv.lines?.length && !inv.shiftLines?.length) {
     throw AppError.conflict(`Invoice ${inv.number} has no consignments on it, so there is nothing to send.`);
   }
   if (!mailConfigured()) {

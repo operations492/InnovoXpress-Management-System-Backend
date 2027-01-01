@@ -111,6 +111,11 @@ model Client {
   taxExempt        Boolean @default(false)
   /// Days from invoice date to due date. 30 unless agreed otherwise.
   paymentTermsDays Int     @default(30)
+  /// This customer is billed for a driver's hours (see CustomerShift). Both
+  /// columns are added by prisma/sql/customerShifts.sql.
+  billByHours      Boolean  @default(false)
+  /// CAD an hour. Admins only: never add it to a select an operator can reach.
+  shiftHourlyRate  Decimal? @db.Decimal(12, 2)
 
   consignments  Consignment[]
   orderCounters OrderCounter[]
@@ -123,6 +128,7 @@ model Client {
   /// Where this customer's own release letter / BOL wants its signature, name
   /// and date stamped. One per document kind. See ClientSignatureTemplate.
   signatureTemplates ClientSignatureTemplate[]
+  customerShifts     CustomerShift[]
 
   @@map("clients")
 }
@@ -307,6 +313,8 @@ model Driver {
   position       DriverPosition?
   /// Planned delivery runs. At most one ACTIVE at a time.
   routes         Route[]
+  /// Shifts worked at a customer. Nothing to do with onShift above.
+  customerShifts CustomerShift[]
 
   @@index([name])
   @@index([active, onShift])
@@ -1500,6 +1508,8 @@ model Invoice {
   levyTotal    Decimal @default(0) @db.Decimal(12, 2)
   taxTotal     Decimal @default(0) @db.Decimal(12, 2)
   grandTotal   Decimal @default(0) @db.Decimal(12, 2)
+  /// Driver hours, before tax. Added by prisma/sql/customerShifts.sql.
+  shiftTotal   Decimal @default(0) @db.Decimal(12, 2)
 
   /// Discount % on the total (after tax), 0–100 with two decimals, and the
   /// money it took off. Existing rows read 0. Added by prisma/sql/discounts.sql.
@@ -1523,7 +1533,8 @@ model Invoice {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  lines InvoiceLine[]
+  lines      InvoiceLine[]
+  shiftLines InvoiceShiftLine[]
   /// Every time the invoice was emailed, newest first when read.
   sends InvoiceSend[]
 
@@ -2061,4 +2072,144 @@ model DashboardLayout {
   updatedAt DateTime @updatedAt
 
   @@map("dashboard_layouts")
+}
+
+/// A driver works a whole shift at a customer, and the customer is billed for the
+/// hours. prisma/sql/customerShifts.sql creates this table and holds what Prisma
+/// cannot say: one open shift per driver, no overlapping hours, the checks, and the
+/// triggers. Not Driver.onShift, which only means clocked in on the phone.
+model CustomerShift {
+  id       String @id @default(cuid())
+  clientId String
+  client   Client @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  driverId String
+  driver   Driver @relation(fields: [driverId], references: [id], onDelete: Restrict)
+
+  /// DISPATCH (an operator asked) | DRIVER (the driver asked) | MANUAL (added by hand)
+  origin String
+  /// ASKED | WAITING | READY | RUNNING | ENDED | DECLINED | REFUSED | CANCELLED | EXPIRED
+  status String
+
+  plannedStartAt DateTime?
+  expiresAt      DateTime?
+  note           String?
+
+  requestedAt       DateTime
+  requestedByUserId String
+  requestedByName   String
+  approvedAt        DateTime?
+  approvedByUserId  String?
+  approvedByName    String?
+  readyAt           DateTime?
+
+  /// What is billed. The Tapped pair is what the phone said and is never corrected.
+  startedAt      DateTime?
+  startTappedAt  DateTime?
+  startedBy      String?
+  startedByName  String?
+  startLat       Float?
+  startLng       Float?
+  startAccuracyM Float?
+  startFixAt     DateTime?
+
+  endedAt      DateTime?
+  endTappedAt  DateTime?
+  endedBy      String?
+  endedByName  String?
+  endLat       Float?
+  endLng       Float?
+  endAccuracyM Float?
+  endFixAt     DateTime?
+
+  breakSeconds Int @default(0)
+
+  correctedAt     DateTime?
+  correctedByName String?
+  correctReason   String?
+
+  closedAt     DateTime?
+  /// DRIVER | DISPATCH; null when it ran out.
+  closedBy     String?
+  closedByName String?
+  closeReason  String?
+
+  issueAt             DateTime?
+  issueFrom           String?
+  issueText           String?
+  issueResolvedAt     DateTime?
+  issueResolvedByName String?
+  issueResolution     String?
+
+  remindedAt DateTime?
+  /// Kept by a trigger on invoice_shift_lines.
+  onInvoice  Boolean   @default(false)
+  version    Int       @default(1)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @default(now())
+
+  events      CustomerShiftEvent[]
+  invoiceLine InvoiceShiftLine?
+
+  @@index([driverId, requestedAt(sort: Desc)])
+  @@index([clientId])
+  @@map("customer_shifts")
+}
+
+/// Everything that happened to a shift, written once (a trigger refuses changes).
+model CustomerShiftEvent {
+  id          String        @id @default(cuid())
+  shiftId     String
+  shift       CustomerShift @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  at          DateTime
+  kind        String
+  actorUserId String?
+  actorName   String
+  actorRole   String
+  reason      String?
+  before      Json?
+  after       Json?
+
+  @@index([shiftId, at])
+  @@index([at])
+  @@map("customer_shift_events")
+}
+
+/// One worked shift on an invoice. Its own table because an InvoiceLine must have an
+/// order. Driver, times and places are copied, so an approved invoice never changes.
+model InvoiceShiftLine {
+  id        String        @id @default(cuid())
+  invoiceId String
+  invoice   Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  /// Unique: a shift is billed once.
+  shiftId   String        @unique
+  shift     CustomerShift @relation(fields: [shiftId], references: [id], onDelete: Restrict)
+
+  driverName String
+  startedAt  DateTime
+  endedAt    DateTime
+  startLat   Float?
+  startLng   Float?
+  endLat     Float?
+  endLng     Float?
+
+  /// Whole seconds. Worked is end - start; billed is worked - break unless an admin changed it.
+  workedSeconds Int
+  breakSeconds  Int      @default(0)
+  billedSeconds Int
+  /// Null until someone types it; the invoice cannot be approved without it.
+  hourlyRate    Decimal? @db.Decimal(12, 2)
+  amount        Decimal  @default(0) @db.Decimal(12, 2)
+  taxPct        Decimal  @default(0) @db.Decimal(5, 2)
+  taxAmount     Decimal  @default(0) @db.Decimal(12, 2)
+  grandTotal    Decimal  @default(0) @db.Decimal(12, 2)
+
+  editedAt     DateTime?
+  editedByName String?
+  editReason   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now())
+
+  @@index([invoiceId])
+  @@map("invoice_shift_lines")
 }

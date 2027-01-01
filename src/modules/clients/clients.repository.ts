@@ -11,6 +11,8 @@ export const clientSelect = {
   phone: true,
   email: true,
   ccEmails: true,
+  billByHours: true,
+  shiftHourlyRate: true,
   line1: true,
   city: true,
   province: true,
@@ -20,7 +22,7 @@ export const clientSelect = {
   instructions: true,
   createdAt: true,
   updatedAt: true,
-  _count: { select: { consignments: true } },
+  _count: { select: { consignments: true, customerShifts: true } },
 } satisfies Prisma.ClientSelect;
 
 export type ClientRow = Prisma.ClientGetPayload<{ select: typeof clientSelect }>;

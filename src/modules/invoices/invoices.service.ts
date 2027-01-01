@@ -27,6 +27,8 @@ import {
   rangeStart,
 } from '../../utils/businessTime.js';
 import { priceMany, waitsOf, type PricedJob, type PricedLine } from './pricing.service.js';
+import { billed, toShiftLineDto } from './invoices.shifts.dto.js';
+import { findActor } from './invoices.shifts.repository.js';
 import {
   reapplySources,
   round2 as engineRound2,
@@ -494,6 +496,8 @@ function toInvoiceDto(
     baseTotal: Number(row.baseTotal),
     serviceTotal: Number(row.serviceTotal),
     levyTotal: Number(row.levyTotal),
+    /** Driver shifts billed by the hour, before tax. */
+    shiftTotal: Number(row.shiftTotal ?? 0),
     taxTotal: Number(row.taxTotal),
     /** Net of the invoice discount: what the customer pays. */
     grandTotal: Number(row.grandTotal),
@@ -508,6 +512,7 @@ function toInvoiceDto(
     approvedBy: row.approvedBy,
     approvedAt: row.approvedAt,
     consignmentCount: row._count.lines,
+    shiftCount: row._count.shiftLines ?? 0,
     /** Quoted prices changed from the rate card with a reason (the list's tag). */
     priceChangeCount: changes,
     /**
@@ -518,6 +523,7 @@ function toInvoiceDto(
     ...(detail
       ? {
           lines: detail.map((l) => toLineDto(l, row.taxPct, waits?.get(l.consignment.id), ahKey)),
+          shiftLines: 'shiftLines' in row ? row.shiftLines.map(toShiftLineDto) : [],
           sends:
             'sends' in row
               ? row.sends.map((s) => ({
@@ -581,7 +587,7 @@ async function invoiceOr404(id: string) {
  * APPROVED freezes everything, and is the only state with a person's name
  * against it — which is the whole reason it cannot be edited through.
  */
-function mustBeOpen(row: { status: string; number: string }) {
+export function mustBeOpen(row: { status: string; number: string }) {
   if (row.status !== 'OPEN') {
     throw AppError.conflict(
       row.status === 'APPROVED'
@@ -591,7 +597,7 @@ function mustBeOpen(row: { status: string; number: string }) {
   }
 }
 
-function mustBeEditable(row: { status: string; number: string }) {
+export function mustBeEditable(row: { status: string; number: string }) {
   if (row.status === 'APPROVED') {
     throw AppError.conflict(
       `Invoice ${row.number} is approved and locked. Un-approve it first.`,
@@ -2220,7 +2226,7 @@ export async function approveInvoice(id: string, actorId: string) {
   if (row.status === 'APPROVED') {
     throw AppError.conflict(`Invoice ${row.number} is already approved.`);
   }
-  if (row.lines.length === 0) {
+  if (row.lines.length === 0 && row.shiftLines.length === 0) {
     throw AppError.conflict('An invoice with no jobs on it cannot be approved.');
   }
   // A job added with no rate card goes on with its carriage at $0 for a person
@@ -2239,11 +2245,9 @@ export async function approveInvoice(id: string, actorId: string) {
     );
   }
 
-  await repo.updateInvoice(id, {
-    status: 'APPROVED',
-    approvedBy: { connect: { id: actorId } },
-    approvedAt: new Date(),
-  });
+  if (!(await repo.approveInvoice(id, actorId))) {
+    throw AppError.conflict('A driver shift on this invoice has no hourly rate yet. Type it before approving.');
+  }
   return detailDto(id);
 }
 
@@ -2269,12 +2273,19 @@ export async function unapproveInvoice(id: string) {
   return detailDto(id);
 }
 
-export async function deleteInvoice(id: string) {
+export async function deleteInvoice(id: string, actorId: string) {
   const row = await invoiceOr404(id);
-  if (row.status === 'APPROVED') {
+  const actor = await findActor(actorId);
+  const deleted = await repo.deleteInvoice(id, (l) => ({
+    ...actor,
+    shiftId: l.shiftId,
+    kind: 'UNBILLED',
+    reason: `Invoice ${row.number} was deleted`,
+    before: billed(row.number, l),
+  }));
+  if (!deleted) {
     throw AppError.conflict(
       `Invoice ${row.number} is approved and locked and cannot be deleted. Un-approve it first.`,
     );
   }
-  await repo.deleteInvoice(id);
 }

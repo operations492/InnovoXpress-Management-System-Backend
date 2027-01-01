@@ -40,6 +40,9 @@ function toDto(row: repo.ClientRow) {
     email: row.email,
     /** Extra invoice recipients, filled into Cc when an invoice is sent. */
     ccEmails: row.ccEmails,
+    /** Pays for a driver's hours (customer shifts, README §4.21). */
+    billByHours: row.billByHours,
+    shiftHourlyRate: row.shiftHourlyRate === null ? null : Number(row.shiftHourlyRate),
     /** Null until it is complete enough to prefill an order and route it. */
     address: toClientAddress(row),
     /** How many orders reference it. Zero means Delete is allowed. */
@@ -63,6 +66,13 @@ function recipientColumns(
     ...(input.ccEmails !== undefined
       ? { ccEmails: [...new Set(input.ccEmails)].filter((e) => e !== main) }
       : {}),
+  };
+}
+
+function hourlyColumns(input: { billByHours?: boolean; shiftHourlyRate?: number | null }) {
+  return {
+    ...(input.billByHours !== undefined ? { billByHours: input.billByHours } : {}),
+    ...(input.shiftHourlyRate !== undefined ? { shiftHourlyRate: input.shiftHourlyRate } : {}),
   };
 }
 
@@ -128,6 +138,7 @@ export async function createClient(input: CreateClientInput) {
       name: input.name,
       code: input.code,
       ...recipientColumns(input, null),
+      ...hourlyColumns(input),
       ...(input.address !== undefined ? addressColumns(input.address) : {}),
     }),
   );
@@ -154,6 +165,7 @@ export async function updateClient(id: string, input: UpdateClientInput) {
       ...(input.code !== undefined ? { code: input.code } : {}),
       ...(input.active !== undefined ? { active: input.active } : {}),
       ...recipientColumns(input, existing.email),
+      ...hourlyColumns(input),
       ...(input.address !== undefined ? addressColumns(input.address) : {}),
     }),
   );
@@ -301,6 +313,11 @@ export async function deleteClient(id: string) {
   if (existing._count.consignments > 0) {
     throw AppError.conflict(
       `"${existing.name}" is used by ${existing._count.consignments} order(s) — deactivate it instead`,
+    );
+  }
+  if (existing._count.customerShifts > 0) {
+    throw AppError.conflict(
+      `"${existing.name}" has ${existing._count.customerShifts} driver shift(s) — deactivate it instead`,
     );
   }
   await repo.remove(id);

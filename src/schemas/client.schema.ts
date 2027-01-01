@@ -76,11 +76,27 @@ const invoiceRecipients = {
   ccEmails: z.array(emailAddress).max(50, 'At most 50 Cc addresses').optional(),
 };
 
+/** Money per hour. More than two decimals is refused, never rounded. */
+export const hourlyRate = z
+  .number()
+  .positive('Type a rate above zero')
+  .max(9999.99)
+  .refine((n) => Math.abs(Math.round(n * 100) - n * 100) < 1e-6, {
+    message: 'Use at most two decimal places',
+  });
+
+/** Customers who pay for a driver's hours, not for orders. */
+const hourlyBilling = {
+  billByHours: z.boolean().optional(),
+  shiftHourlyRate: hourlyRate.nullable().optional(),
+};
+
 export const createClientSchema = z
   .object({
     name,
     code,
     ...invoiceRecipients,
+    ...hourlyBilling,
     address: clientAddressSchema.nullable().optional(),
   })
   .strict();
@@ -92,6 +108,7 @@ export const updateClientSchema = z
     code: code.optional(),
     active: z.boolean().optional(),
     ...invoiceRecipients,
+    ...hourlyBilling,
     address: clientAddressSchema.nullable().optional(),
   })
   .strict()

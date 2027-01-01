@@ -13,6 +13,8 @@ import {
   wordmark,
 } from '../documents/documents.brand.js';
 import { A4, flow, rule } from '../documents/documents.render.js';
+import { clock, dayClock } from '../../utils/businessTime.js';
+import { hms } from '../../utils/shiftMoney.js';
 import * as service from './invoices.service.js';
 
 export interface RenderedPdf {
@@ -378,6 +380,85 @@ function drawRow(doc: PDFKit.PDFDocument, line: Line, y: number, h: ReturnType<t
   rule(doc, M, y + h.total - 5, RIGHT, 0.3, true);
 }
 
+/* Driver shifts: who, when and where it started and ended, and the exact hours. */
+type ShiftLine = NonNullable<Invoice['shiftLines']>[number];
+
+const SHIFT_COLS: Array<{ label: string; w: number; align: Align }> = [
+  { label: 'Driver', w: 105, align: 'left' },
+  { label: 'Start', w: 93, align: 'left' },
+  { label: 'End', w: 93, align: 'left' },
+  { label: 'Hours', w: 50, align: 'right' },
+  { label: 'Rate / h', w: 42, align: 'right' },
+  { label: 'Amount', w: 44, align: 'right' },
+  { label: 'Tax', w: 40, align: 'right' },
+  { label: 'Total', w: 48, align: 'right' },
+];
+const SHIFT_ROW_H = LINE * 2 + 9;
+
+/** One line of a shift row, every column in its place. */
+function shiftCells(
+  doc: PDFKit.PDFDocument,
+  y: number,
+  cells: string[],
+  size: number,
+  font: string,
+  color: string,
+) {
+  let x = M;
+  SHIFT_COLS.forEach((c, i) => {
+    const text = cells[i];
+    if (text) one(doc, text, x, y, c.align === 'left' ? c.w - 6 : c.w, size, font, color, c.align);
+    x += c.w;
+  });
+}
+
+function shiftHeads(doc: PDFKit.PDFDocument, y: number): number {
+  one(doc, 'DRIVER SHIFTS', M, y, 200, 7, BOLD, MUTED);
+  shiftCells(doc, y + 12, SHIFT_COLS.map((c) => c.label), 7.5, BOLD, NAVY);
+  rule(doc, M, y + 24, RIGHT, 0.8);
+  return y + 30;
+}
+
+const placeText = (p: { lat: number; lng: number } | null) =>
+  p ? `${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}` : 'Location not recorded';
+
+function drawShift(doc: PDFKit.PDFDocument, s: ShiftLine, y: number) {
+  const from = new Date(s.startedAt);
+  const to = new Date(s.endedAt);
+  const overnight = fmtDate(from) !== fmtDate(to);
+  shiftCells(
+    doc,
+    y,
+    [
+      s.driver.name,
+      clock(from),
+      overnight ? dayClock(to) : clock(to),
+      hms(s.billedSeconds),
+      s.hourlyRate === null ? '' : money(s.hourlyRate),
+      money(s.amount),
+      money(s.taxAmount),
+      money(s.grandTotal),
+    ],
+    8,
+    REG,
+    INK,
+  );
+  shiftCells(
+    doc,
+    y + LINE + 1,
+    [
+      fmtDate(from),
+      placeText(s.startPoint),
+      placeText(s.endPoint),
+      s.breakSeconds > 0 ? `${hms(s.breakSeconds)} break` : '',
+    ],
+    7,
+    REG,
+    MUTED,
+  );
+  rule(doc, M, y + SHIFT_ROW_H - 5, RIGHT, 0.3, true);
+}
+
 function totals(doc: PDFKit.PDFDocument, inv: Invoice, y: number): number {
   const lx = RIGHT - 240;
   const vx = RIGHT - 100;
@@ -401,16 +482,24 @@ function totals(doc: PDFKit.PDFDocument, inv: Invoice, y: number): number {
    * that mixes rates would be false. Each job's breakdown names its own rate.
    */
   const lines = inv.lines ?? [];
-  const taxRates = new Set(lines.map((l) => l.taxPct));
-  const taxPct = lines.length === 0 ? inv.taxPct : taxRates.size === 1 ? lines[0]!.taxPct : null;
-  row(`Freight (${inv.lines?.length ?? 0} consignment${inv.lines?.length === 1 ? '' : 's'})`, money(inv.baseTotal));
-  row('Additional services', money(inv.serviceTotal));
-  if ((inv.levyBreakdown ?? []).length === 0) row('Levy', money(0));
-  for (const l of inv.levyBreakdown ?? []) row(l.label, money(l.amount));
+  const shifts = inv.shiftLines ?? [];
+  const taxRates = new Set([...lines, ...shifts].map((l) => l.taxPct));
+  const taxPct = taxRates.size === 0 ? inv.taxPct : taxRates.size === 1 ? [...taxRates][0]! : null;
+  if (lines.length > 0 || shifts.length === 0) {
+    row(`Freight (${lines.length} consignment${lines.length === 1 ? '' : 's'})`, money(inv.baseTotal));
+    row('Additional services', money(inv.serviceTotal));
+    if ((inv.levyBreakdown ?? []).length === 0) row('Levy', money(0));
+    for (const l of inv.levyBreakdown ?? []) row(l.label, money(l.amount));
+  }
+  if (shifts.length > 0) {
+    const seconds = shifts.reduce((sum, s) => sum + s.billedSeconds, 0);
+    row(`Driver shifts (${shifts.length}), ${hms(seconds)}`, money(inv.shiftTotal));
+  }
 
   cy += 2;
   rule(doc, lx, cy - 3, RIGHT, 0.5);
-  row('Sub total', money(inv.baseTotal + inv.serviceTotal + inv.levyTotal), true);
+  const shiftTotal = shifts.length > 0 ? inv.shiftTotal : 0;
+  row('Sub total', money(inv.baseTotal + inv.serviceTotal + inv.levyTotal + shiftTotal), true);
   row(taxPct === null ? 'Tax' : taxPct > 0 ? `Tax ${taxPct}%` : 'Tax (exempt)', money(inv.taxTotal));
   const discount = discountOf(inv);
   if (discount) row(`Discount (${pctText(discount.pct)}%)`, `-${money(discount.amount)}`);
@@ -452,19 +541,23 @@ const REMITTANCE_H = 150;
 const TOTALS_H = 130;
 /** One 9pt totals row (size + 5, as `row` in `totals` advances). */
 const TOTALS_ROW_H = 14;
-/** The totals block's height, with room for the Discount row when it prints. */
-const totalsHeight = (inv: Invoice) => TOTALS_H + (discountOf(inv) ? TOTALS_ROW_H : 0);
+/** The totals block's height, with room for the rows that print only sometimes. */
+const totalsHeight = (inv: Invoice) =>
+  TOTALS_H + (discountOf(inv) ? TOTALS_ROW_H : 0) + (inv.shiftLines?.length ? TOTALS_ROW_H : 0);
 
 export function drawInvoice(doc: PDFKit.PDFDocument, inv: Invoice) {
   const rows = inv.lines ?? [];
+  const shifts = inv.shiftLines ?? [];
+  const shiftsOnly = rows.length === 0 && shifts.length > 0;
 
   doc.addPage({ size: A4, margin: 0 });
-  let y = columnHeads(doc, letterhead(doc, inv));
+  let y = letterhead(doc, inv);
+  if (!shiftsOnly) y = columnHeads(doc, y);
 
-  const newPage = () => {
+  const newPage = (heads = columnHeads) => {
     doc.addPage({ size: A4, margin: 0 });
     one(doc, `Invoice ${inv.number} — continued`, M, M - 8, 300, 8, BOLD, NAVY);
-    return columnHeads(doc, M + 8);
+    return heads(doc, M + 8);
   };
 
   for (const line of rows) {
@@ -474,14 +567,28 @@ export function drawInvoice(doc: PDFKit.PDFDocument, inv: Invoice) {
     y += h.total;
   }
 
-  if (rows.length === 0) {
+  if (rows.length === 0 && !shiftsOnly) {
     y = flow(doc, 'No consignments on this invoice.', M, y + 4, 300, 9, REG, MUTED) + 8;
+  }
+
+  if (shifts.length > 0) {
+    // The heads never stand alone at the foot of a page.
+    y = shiftsOnly
+      ? shiftHeads(doc, y)
+      : y + 40 + SHIFT_ROW_H > PAGE_BOTTOM
+        ? newPage(shiftHeads)
+        : shiftHeads(doc, y + 10);
+    for (const s of shifts) {
+      if (y + SHIFT_ROW_H > PAGE_BOTTOM) y = newPage(shiftHeads);
+      drawShift(doc, s, y);
+      y += SHIFT_ROW_H;
+    }
   }
 
   // Totals and remittance each stay whole: a Grand total stranded alone at the
   // top of a page, or bank details split over two, is how a payment goes wrong.
   y += 8;
-  if (y + totalsHeight(inv) > PAGE_BOTTOM) y = newPage() + 8;
+  if (y + totalsHeight(inv) > PAGE_BOTTOM) y = newPage(shifts.length > 0 ? shiftHeads : columnHeads) + 8;
   y = totals(doc, inv, y) + 18;
 
   if (y + REMITTANCE_H > PAGE_BOTTOM) {

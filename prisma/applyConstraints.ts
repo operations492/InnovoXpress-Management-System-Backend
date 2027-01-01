@@ -75,6 +75,10 @@ const SQL_FILES = [
   // In-house drivers, and which logins still have the default password. Two flags;
   // additive only.
   'inHouseDrivers.sql',
+  // Driver shifts billed by the hour: customer_shifts, its history, invoice_shift_lines,
+  // and two columns on clients. Needs btree_gist (financeGuards.sql) and alerts.sql's
+  // topic; additive only. The backend that reads it must come after it.
+  'customerShifts.sql',
   // One-time: gives orders with an old customer cancellation the CANCELLED
   // status. Opt-in (see OPT_IN below): an older backend cannot read that status.
   'backfillCancelled.sql',
